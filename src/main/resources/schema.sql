@@ -31,3 +31,20 @@ CREATE TABLE IF NOT EXISTS ingest_session (
     last_sent_at VARCHAR(40),
     FOREIGN KEY (host_id) REFERENCES host(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS heartbeat_receipt (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    host_id CHAR(36) NOT NULL,
+    session_id CHAR(36) NOT NULL,
+    seq BIGINT NOT NULL,
+    received_at DATETIME(6) NOT NULL,
+    result VARCHAR(20) NOT NULL,
+    FOREIGN KEY (host_id) REFERENCES host(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS replaced_startup (
+    host_id CHAR(36) NOT NULL,
+    startup_id CHAR(36) NOT NULL,
+    PRIMARY KEY (host_id, startup_id),
+    FOREIGN KEY (host_id) REFERENCES host(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

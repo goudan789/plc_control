@@ -13,6 +13,17 @@ import java.util.*;
 class ApiError extends RuntimeException {
     final int status;
     final String code;
+    private final Map<String, String> fields = new HashMap<>();
+
+    static ApiError field(String name, String description) {
+        var error = new ApiError(400, "INVALID_PARAMETERS", description);
+        error.fields.put(name, description);
+        return error;
+    }
+
+    Map<String, String> fields() {
+        return fields;
+    }
 
     ApiError(int status, String code, String message) {
         super(message);
@@ -33,7 +44,9 @@ class ApiErrors {
 
     @ExceptionHandler(ApiError.class)
     ResponseEntity<?> business(ApiError error) {
-        return ResponseEntity.status(error.status).body(details(error.code, error.getMessage()));
+        var body = new HashMap<>(details(error.code, error.getMessage()));
+        if (!error.fields().isEmpty()) body.put("fields", error.fields());
+        return ResponseEntity.status(error.status).body(body);
     }
 
     @ExceptionHandler({MethodArgumentNotValidException.class, MethodArgumentTypeMismatchException.class,

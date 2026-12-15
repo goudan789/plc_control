@@ -75,7 +75,7 @@
     <dialog ref="modal" @cancel.prevent="dismiss" aria-labelledby="dialog-title">
       <form v-if="mode === 'register'" @submit.prevent="register">
         <h2 id="dialog-title">登记工控机</h2>
-        <label>工控机编码<input v-model="draft.code" required maxlength="32" pattern="[A-Za-z0-9_\-]{1,32}" placeholder="如 IPC-01" title="仅限英文字母、数字、连字符和下划线"></label>
+        <label>工控机编码<input v-model.trim="draft.code" required pattern="\s*[A-Za-z0-9_\-]{1,32}\s*" placeholder="如 IPC-01" title="1 到 32 个英文字母、数字、连字符或下划线"></label>
         <label>工控机名称<input v-model.trim="draft.name" required maxlength="80" placeholder="如 总装工控机"></label>
         <label>所属产线<input v-model.trim="draft.lineName" required maxlength="80" placeholder="如 装配一线"></label>
         <p v-if="formError" role="alert">{{ formError }}</p>

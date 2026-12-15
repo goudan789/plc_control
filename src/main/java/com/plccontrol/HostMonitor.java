@@ -6,6 +6,7 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 
 final class HostMonitor {
@@ -15,13 +16,13 @@ final class HostMonitor {
         String port = System.getenv().getOrDefault("PORT", "8080");
         RestClient client = RestClient.builder().baseUrl("http://127.0.0.1:" + port + "/api/v1/ingest")
                 .defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + token.strip()).build();
-        var startup = new Ingest.Startup(UUID.randomUUID(), Instant.now());
+        var startup = Map.of("startupId", UUID.randomUUID(), "startedAt", Instant.now().toString());
         var session = client.post().uri("/sessions").body(startup).retrieve().body(Ingest.Opened.class);
         UUID sessionId = UUID.fromString(session.sessionId());
         long sequence = 1;
         while (!Thread.currentThread().isInterrupted()) {
             try {
-                var pulse = new Ingest.Pulse(sessionId, sequence++, Instant.now());
+                var pulse = Map.of("sessionId", sessionId, "seq", sequence++, "sentAt", Instant.now().toString());
                 var receipt = client.post().uri("/heartbeats").body(pulse).retrieve().body(Ingest.Receipt.class);
                 System.out.println(receipt.serverTime() + " " + receipt.heartbeatResult());
             } catch (RestClientException exception) {

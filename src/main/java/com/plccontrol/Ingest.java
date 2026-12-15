@@ -60,12 +60,20 @@ class Ingest {
             }
             return ResponseEntity.ok(new Opened(current.sessionId(), now, 5));
         }
+        if (db.sql("SELECT 1 FROM replaced_startup WHERE host_id=? AND startup_id=?")
+                .params(hostId, startup).query(Integer.class).optional().isPresent()) {
+            throw new ApiError(409, "SESSION_REPLACED", "该启动会话已被替换");
+        }
         checkTime(request.startedAt(), now, 30);
         if (current != null && !request.startedAt().isAfter(Instant.parse(current.startedAt()))) {
             throw new ApiError(409, "STARTUP_STALE", "启动时间早于当前会话或与其相同");
         }
         String session = UUID.randomUUID().toString();
-        db.sql("DELETE FROM ingest_session WHERE host_id=?").param(hostId).update();
+        if (current != null) {
+            db.sql("INSERT INTO replaced_startup(host_id, startup_id) VALUES (?, ?)")
+                    .params(hostId, current.startupId()).update();
+            db.sql("DELETE FROM ingest_session WHERE host_id=?").param(hostId).update();
+        }
         db.sql("INSERT INTO ingest_session(host_id, session_id, startup_id, started_at) VALUES (?, ?, ?, ?)")
                 .params(hostId, session, startup, request.startedAt().toString()).update();
         return ResponseEntity.status(201).body(new Opened(session, now, 5));
@@ -86,18 +94,25 @@ class Ingest {
             throw new ApiError(409, "SESSION_REPLACED", "会话已失效");
         }
         Instant received = now();
-        if (pulse.seq() < session.lastSeq()) return new Receipt(received, "STALE", "NOT_EVALUATED");
+        if (pulse.seq() < session.lastSeq()) return recordReceipt(hostId, pulse, received, "STALE");
         if (pulse.seq() == session.lastSeq()) {
             if (!pulse.sentAt().toString().equals(session.lastSentAt())) {
                 throw new ApiError(409, "SEQUENCE_REUSED", "心跳序号已用于其他报文");
             }
-            return new Receipt(received, "DUPLICATE", "NOT_EVALUATED");
+            return recordReceipt(hostId, pulse, received, "DUPLICATE");
         }
         checkTime(pulse.sentAt(), received, 10);
         db.sql("UPDATE ingest_session SET last_seq=?, last_sent_at=? WHERE host_id=?")
                 .params(pulse.seq(), pulse.sentAt().toString(), hostId).update();
         db.sql("UPDATE host SET last_heartbeat=? WHERE id=?")
                 .params(LocalDateTime.ofInstant(received, ZoneOffset.UTC), hostId).update();
-        return new Receipt(received, "ACCEPTED", "NO_PROGRESS");
+        return recordReceipt(hostId, pulse, received, "ACCEPTED");
+    }
+
+    private Receipt recordReceipt(String hostId, Pulse pulse, Instant received, String result) {
+        db.sql("INSERT INTO heartbeat_receipt(host_id, session_id, seq, received_at, result) VALUES (?, ?, ?, ?, ?)")
+                .params(hostId, pulse.sessionId().toString(), pulse.seq(),
+                        LocalDateTime.ofInstant(received, ZoneOffset.UTC), result).update();
+        return new Receipt(received, result, "ACCEPTED".equals(result) ? "NO_PROGRESS" : "NOT_EVALUATED");
     }
 }

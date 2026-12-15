@@ -76,9 +76,9 @@ class Hosts {
                              @RequestParam(defaultValue = "1") int page,
                              @RequestParam(defaultValue = "20") int size) {
         access.role(header);
-        if (page < 1 || size < 1 || size > 100 || !Set.of("", "PENDING", "ONLINE").contains(state)) {
-            throw new ApiError(400, "INVALID_PARAMETERS", "分页或状态筛选参数错误");
-        }
+        if (page < 1) throw ApiError.field("page", "页码至少为 1");
+        if (size < 1 || size > 100) throw ApiError.field("size", "每页数量应在 1 到 100 之间");
+        if (!Set.of("", "PENDING", "ONLINE").contains(state)) throw ApiError.field("state", "未知监控状态");
         String where = " FROM host WHERE (LOCATE(:q,code)>0 OR LOCATE(:q,name)>0 OR LOCATE(:q,line_name)>0)";
         if (state.equals("PENDING")) where += " AND last_heartbeat IS NULL";
         if (state.equals("ONLINE")) where += " AND last_heartbeat IS NOT NULL";

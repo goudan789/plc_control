@@ -7,6 +7,7 @@ import org.springframework.boot.ApplicationRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
 import java.nio.charset.StandardCharsets;
@@ -25,8 +26,8 @@ class Access {
     }
 
     @Bean
-    ApplicationRunner bootstrapUsers(@Value("${workshop.initial-password}") String password) {
-        return args -> {
+    ApplicationRunner bootstrapUsers(@Value("${workshop.initial-password}") String password, TransactionTemplate tx) {
+        return args -> tx.executeWithoutResult(status -> {
             if (db.sql("SELECT COUNT(*) FROM workshop_user").query(Integer.class).single() > 0) return;
             if (password.isBlank() || password.getBytes(StandardCharsets.UTF_8).length > 72) {
                 throw new IllegalStateException("Set WORKSHOP_INITIAL_PASSWORD (1-72 bytes) on first startup");
@@ -35,7 +36,7 @@ class Access {
             roles.forEach((name, role) -> db.sql("""
                     INSERT IGNORE INTO workshop_user(id, username, password_hash, user_role) VALUES (?, ?, ?, ?)
                     """).params(UUID.randomUUID().toString(), name, passwords.encode(password), role).update());
-        };
+        });
     }
 
     static String issueToken() {
@@ -65,7 +66,8 @@ class Access {
     Map<String, Object> login(@RequestBody @Valid Credentials input) {
         var user = db.sql("SELECT id, password_hash, user_role FROM workshop_user WHERE username=?")
                 .param(input.username()).query(Account.class).optional().orElseThrow(ApiError::unauthorized);
-        if (!passwords.matches(input.password(), user.passwordHash())) throw ApiError.unauthorized();
+        if (input.password().getBytes(StandardCharsets.UTF_8).length > 72
+                || !passwords.matches(input.password(), user.passwordHash())) throw ApiError.unauthorized();
         String token = issueToken();
         Instant expires = Instant.now().plus(Duration.ofHours(8));
         db.sql("DELETE FROM access_session WHERE expires_at <= UTC_TIMESTAMP(6)").update();
