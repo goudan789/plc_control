@@ -4,6 +4,41 @@
 
 第一版以一台工控机和两个采集程序为演示范围。通过在本机启停程序和暂停数据上报，可以验证主机失联、程序失联、业务数据停更，以及告警恢复后的工单结单流程。
 
-项目目前处于设计阶段，开发和验收以 [V1 正式规格](docs/specs/0001-workshop-monitoring.md) 为准。业务讨论见[项目设计](项目设计.md)。
+任务 01 已实现工控机登记、首次上线和心跳去重。当前页面以收到首条有效心跳标记在线，后续的失联判定及恢复观察由任务 02 实现。开发和验收以 [V1 正式规格](docs/specs/0001-workshop-monitoring.md) 为准。业务讨论见[项目设计](项目设计.md)。
 
 [V1 开发任务](docs/tickets/README.md)列出了任务文档、对应的 GitHub Issue 和前置关系。
+
+## 在 Windows 本机运行
+
+使用 Java 17、Maven 3.9 和 MySQL Server 8.0。Vue 随应用一起打包。以下命令在项目根目录的 PowerShell 中执行，要求 `mysql.exe` 和 `mysqld.exe` 位于同一个 MySQL 安装目录，且能通过 PATH 找到 `mysql.exe`。
+
+### 1. 启动数据库并打包
+
+```powershell
+. .\scripts\local-mysql.ps1
+mvn.cmd package
+```
+
+脚本在本机回环地址的 13316 端口启动单独的 MySQL 实例，数据和随机凭据保存在已忽略的 `.local` 目录。应用使用 `plc_control`，HTTP 集成测试使用 `plc_control_test`。每次打开新的 PowerShell 运行平台或测试前，先执行上面的点调用以载入连接信息。使用自备数据库时，可预建同名的两个空库，设置 `MYSQL_PORT`、`MYSQL_USER` 和 `MYSQL_PASSWORD` 后直接打包。
+
+### 2. 登录并登记
+
+```powershell
+$env:WORKSHOP_INITIAL_PASSWORD = Read-Host '设置首次登录密码' -MaskInput
+java -jar target/workshop-0.1.0.jar
+```
+
+首次启动在空库创建演示账号 `admin`、`duty`、`repair1` 和 `repair2`，共用你输入的初始密码。后续启动使用已存密码。上述隐藏输入命令适用于 PowerShell 7。
+
+打开 [工控机总览](http://127.0.0.1:8080/)，用 `admin` 登录。点击「登记工控机」，输入编码、名称和所属产线。确认登记后复制仅本次显示的上报凭据，保留详情窗口。
+
+### 3. 启动主机监控
+
+在项目目录另开一个 PowerShell 7 窗口，输入上一步复制的凭据。
+
+```powershell
+$env:INGEST_TOKEN = Read-Host '粘贴主机上报凭据' -MaskInput
+java -jar target/workshop-0.1.0.jar monitor
+```
+
+首条心跳有效后，详情和总览显示「在线」及北京时间。监控进程每 5 秒上报，页面每 2 秒刷新。两个进程可分别用 Ctrl+C 停止。应用端口默认为 8080，调整端口时，在两个终端设置相同的 `PORT` 环境变量。

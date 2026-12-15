@@ -1,0 +1,33 @@
+CREATE TABLE IF NOT EXISTS workshop_user (
+    id CHAR(36) PRIMARY KEY,
+    username VARCHAR(64) NOT NULL UNIQUE,
+    password_hash VARCHAR(100) NOT NULL,
+    user_role VARCHAR(20) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS access_session (
+    token_hash CHAR(64) PRIMARY KEY,
+    user_id CHAR(36) NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES workshop_user(id),
+    expires_at DATETIME(6) NOT NULL,
+    INDEX (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS host (
+    id CHAR(36) PRIMARY KEY,
+    code VARCHAR(32) NOT NULL UNIQUE,
+    name VARCHAR(80) NOT NULL,
+    line_name VARCHAR(80) NOT NULL,
+    ingest_hash CHAR(64) NOT NULL UNIQUE,
+    last_heartbeat DATETIME(6)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS ingest_session (
+    host_id CHAR(36) PRIMARY KEY,
+    session_id CHAR(36) NOT NULL UNIQUE,
+    startup_id CHAR(36) NOT NULL,
+    started_at VARCHAR(40) NOT NULL,
+    last_seq BIGINT NOT NULL DEFAULT 0,
+    last_sent_at VARCHAR(40),
+    FOREIGN KEY (host_id) REFERENCES host(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

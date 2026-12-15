@@ -1,0 +1,83 @@
+package com.plccontrol;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.web.bind.annotation.*;
+
+import java.nio.charset.StandardCharsets;
+import java.security.*;
+import java.time.*;
+import java.util.*;
+
+@RestController
+class Access {
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
+    private final JdbcClient db;
+
+    Access(JdbcClient db) {
+        this.db = db;
+    }
+
+    @Bean
+    ApplicationRunner bootstrapUsers(@Value("${workshop.initial-password}") String password) {
+        return args -> {
+            if (db.sql("SELECT COUNT(*) FROM workshop_user").query(Integer.class).single() > 0) return;
+            if (password.isBlank() || password.getBytes(StandardCharsets.UTF_8).length > 72) {
+                throw new IllegalStateException("Set WORKSHOP_INITIAL_PASSWORD (1-72 bytes) on first startup");
+            }
+            var roles = Map.of("admin", "ADMIN", "duty", "DUTY", "repair1", "REPAIR", "repair2", "REPAIR");
+            roles.forEach((name, role) -> db.sql("""
+                    INSERT IGNORE INTO workshop_user(id, username, password_hash, user_role) VALUES (?, ?, ?, ?)
+                    """).params(UUID.randomUUID().toString(), name, passwords.encode(password), role).update());
+        };
+    }
+
+    static String issueToken() {
+        byte[] bytes = new byte[32];
+        RANDOM.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    static String hash(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    static String bearerHash(String header) {
+        if (header == null || !header.startsWith("Bearer ")) throw ApiError.unauthorized();
+        return hash(header.substring(7));
+    }
+
+    record Credentials(@NotBlank String username, @NotBlank String password) {}
+    record Account(String id, String passwordHash, String userRole) {}
+
+    @PostMapping("/api/v1/auth/login")
+    Map<String, Object> login(@RequestBody @Valid Credentials input) {
+        var user = db.sql("SELECT id, password_hash, user_role FROM workshop_user WHERE username=?")
+                .param(input.username()).query(Account.class).optional().orElseThrow(ApiError::unauthorized);
+        if (!passwords.matches(input.password(), user.passwordHash())) throw ApiError.unauthorized();
+        String token = issueToken();
+        Instant expires = Instant.now().plus(Duration.ofHours(8));
+        db.sql("DELETE FROM access_session WHERE expires_at <= UTC_TIMESTAMP(6)").update();
+        db.sql("INSERT INTO access_session(token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+                .params(hash(token), user.id(), LocalDateTime.ofInstant(expires, ZoneOffset.UTC)).update();
+        return Map.of("userId", user.id(), "roles", List.of(user.userRole()), "accessToken", token, "expiresAt", expires);
+    }
+
+    String role(String header) {
+        return db.sql("""
+                SELECT u.user_role FROM access_session s JOIN workshop_user u ON u.id = s.user_id
+                WHERE s.token_hash = ? AND s.expires_at > UTC_TIMESTAMP(6)
+                """).param(bearerHash(header)).query(String.class).optional().orElseThrow(ApiError::unauthorized);
+    }
+}
