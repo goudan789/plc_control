@@ -49,6 +49,55 @@ class Hosts {
         return Map.of("hostId", id, "code", code, "ingestToken", token);
     }
 
+    record Program(@NotNull @Pattern(regexp="[A-Za-z0-9_-]{1,32}") String code,
+                   @NotBlank @Size(max=80) String name) {
+        Program {
+            if (code != null) code = code.strip();
+            if (name != null) name = name.strip();
+        }
+    }
+
+    @PostMapping("/{hostId}/collectors")
+    @ResponseStatus(HttpStatus.CREATED)
+    @org.springframework.transaction.annotation.Transactional
+    Map<String,String> registerCollector(@RequestHeader(value="Authorization",required=false) String header,
+                                         @PathVariable UUID hostId, @Valid @RequestBody Program input) {
+        if (!access.role(header).equals("ADMIN")) throw new ApiError(403,"FORBIDDEN","仅管理员可登记");
+        db.sql("SELECT id FROM host WHERE id=? FOR UPDATE").param(hostId.toString()).query(String.class).optional()
+                .orElseThrow(() -> new ApiError(404,"NOT_FOUND","未找到工控机"));
+        String id = UUID.randomUUID().toString();
+        String code = input.code().toUpperCase(Locale.ROOT);
+        String token = Access.issueToken();
+        try {
+            db.sql("INSERT INTO collector(id,host_id,code,name,ingest_hash) VALUES(?,?,?,?,?)")
+                    .params(id,hostId.toString(),code,input.name(),Access.hash(token)).update();
+        } catch (DuplicateKeyException ex) {
+            throw new ApiError(409,"CODE_EXISTS","该工控机已登记此采集程序编码");
+        }
+        return Map.of("collectorId",id,"hostId",hostId.toString(),"code",code,"ingestToken",token);
+    }
+
+    record Collector(String collectorId,String code,String name,String state,Instant lastHeartbeatAt,
+                     int recoveryHeartbeatCount,List<String> activeAlertIds,List<String> effectivePauses) {}
+
+    private List<Collector> collectors(UUID hostId) {
+        return db.sql("""
+                SELECT c.*, a.id AS alert_id,a.first_at,a.second_at,
+                   CASE WHEN c.last_heartbeat IS NULL THEN 'PENDING' WHEN c.unconfirmed THEN 'UNCONFIRMED'
+                        WHEN c.resume_since IS NOT NULL THEN 'RESUMING' WHEN a.id IS NULL THEN 'ONLINE'
+                        WHEN a.first_at IS NULL THEN 'OFFLINE' ELSE 'RECOVERING' END AS state
+                FROM collector c LEFT JOIN collector_alert a ON a.active_collector=c.id
+                WHERE c.host_id=? ORDER BY c.code
+                """).param(hostId.toString()).query((rs,n) -> {
+                    var last = rs.getObject("last_heartbeat",LocalDateTime.class);
+                    var alert = rs.getString("alert_id");
+                    return new Collector(rs.getString("id"),rs.getString("code"),rs.getString("name"),rs.getString("state"),
+                            last == null ? null : last.toInstant(ZoneOffset.UTC),
+                            rs.getObject("second_at") != null ? 2 : rs.getObject("first_at") != null ? 1 : 0,
+                            alert == null ? List.of() : List.of(alert),List.of());
+                }).list();
+    }
+
     record Host(String hostId, String code, String name, String lineName, String state,
                 Instant lastHeartbeatAt, int collectorCount, int activeAlertCount, int recoveryHeartbeatCount,
                 List<String> effectivePauses, List<String> activeAlertIds) {}
@@ -58,23 +107,28 @@ class Hosts {
                  WHEN a.first_at IS NULL THEN 'OFFLINE' ELSE 'RECOVERING' END
             """;
     private static final String SOURCE = " FROM host h LEFT JOIN host_alert a ON a.active_host=h.id AND a.alert_type='HOST_HEARTBEAT_LOST'";
-    private static final String COLUMNS = "SELECT h.*,a.id AS alert_id,a.first_at,a.second_at," + STATE + " AS state";
+    private static final String COLUMNS = """
+            SELECT h.*,a.id AS alert_id,a.first_at,a.second_at,
+              (SELECT COUNT(*) FROM collector c WHERE c.host_id=h.id) AS collector_count,
+              (SELECT COUNT(*) FROM collector c JOIN collector_alert ca ON ca.active_collector=c.id WHERE c.host_id=h.id) AS child_alert_count,
+            """ + STATE + " AS state";
     private static final RowMapper<Host> ROW = (rs, index) -> {
         var time = rs.getObject("last_heartbeat", LocalDateTime.class);
         return new Host(rs.getString("id"), rs.getString("code"), rs.getString("name"), rs.getString("line_name"),
                 rs.getString("state"), time == null ? null : time.toInstant(ZoneOffset.UTC),
-                0, rs.getString("alert_id") == null ? 0 : 1,
+                rs.getInt("collector_count"), rs.getInt("child_alert_count") + (rs.getString("alert_id") == null ? 0 : 1),
                 rs.getObject("second_at") != null ? 2 : rs.getObject("first_at") != null ? 1 : 0,
                 List.of(), rs.getString("alert_id") == null ? List.of() : List.of(rs.getString("alert_id")));
     };
 
+    @org.springframework.transaction.annotation.Transactional(readOnly=true)
     @GetMapping("/{hostId}")
     Map<String, Object> detail(@RequestHeader(value = "Authorization", required = false) String header,
                                @PathVariable UUID hostId) {
         access.role(header);
         Host host = db.sql(COLUMNS + SOURCE + " WHERE h.id=?").param(hostId.toString()).query(ROW).optional()
                 .orElseThrow(() -> new ApiError(404, "NOT_FOUND", "未找到工控机"));
-        return Map.of("host", host, "collectors", List.of());
+        return Map.of("host", host, "collectors", collectors(hostId));
     }
 
     @GetMapping

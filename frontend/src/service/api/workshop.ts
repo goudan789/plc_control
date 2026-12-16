@@ -2,6 +2,8 @@ import { request } from '../request';
 
 export interface WorkshopHost {
   hostId: string;
+  collectorCount: number;
+  activeAlertCount: number;
   code: string;
   name: string;
   lineName: string;
@@ -11,7 +13,25 @@ export interface WorkshopHost {
   lastHeartbeatAt: string | null;
 }
 
+export interface Collector {
+  collectorId: string;
+  code: string;
+  name: string;
+  state: string;
+  recoveryHeartbeatCount: number;
+  activeAlertIds: string[];
+  lastHeartbeatAt: string | null;
+}
+
+export function registerCollector(hostId: string, data: Pick<HostInput, 'code' | 'name'>) {
+  return request<{ hostId: string; collectorId: string; code: string; ingestToken: string }>({
+    url: `/hosts/${encodeURIComponent(hostId)}/collectors`, method: 'post', data
+  });
+}
+
 export interface HostAlert {
+  subjectId: string;
+  subjectType: 'HOST' | 'COLLECTOR';
   alertId: string;
   status: 'ACTIVE' | 'RECOVERED';
   detectedAt: string;
@@ -46,7 +66,7 @@ export function fetchHosts(params: { page: number; size: number; keyword?: strin
 }
 
 export function fetchHost(hostId: string, signal: AbortSignal) {
-  return request<{ host: WorkshopHost }>({ url: `/hosts/${encodeURIComponent(hostId)}`, signal });
+  return request<{ host: WorkshopHost; collectors: Collector[] }>({ url: `/hosts/${encodeURIComponent(hostId)}`, signal });
 }
 
 export function registerHost(data: HostInput) {

@@ -152,6 +152,113 @@ class HostApiTest {
     @Autowired org.springframework.transaction.support.TransactionTemplate transactions;
     @Autowired org.springframework.jdbc.core.simple.JdbcClient jdbc;
 
+    @Test
+    void collectorRegistrationRequiresAdminAndCodesAreUniqueWithinOneHost() {
+        var host = connectHost();
+        var url = host.hostPath() + "/collectors";
+        var data = Map.of("code"," sensor_1 ","name"," 温度 ");
+        request(HttpMethod.POST,url,login("duty"),data,403);
+        var created = request(HttpMethod.POST,url,host.admin(),data,201);
+        assertThat(created.path("code").asText()).isEqualTo("SENSOR_1");
+        request(HttpMethod.POST,url,host.admin(),Map.of("code","SENSOR_1","name","温度"),409);
+        var other = connectHost();
+        request(HttpMethod.POST,other.hostPath()+"/collectors",other.admin(),data,201);
+        var detail = request(HttpMethod.GET,host.hostPath(),login("duty"),null,200);
+        assertThat(detail.at("/collectors/0/state").asText()).isEqualTo("PENDING");
+        assertThat(detail.at("/collectors/0/collectorId")).isEqualTo(created.get("collectorId"));
+        assertThat(detail.at("/host/collectorCount").asInt()).isOne();
+        assertThat(detail.toString()).doesNotContain("ingestToken");
+    }
+
+    @Test
+    void freshCollectorStaysOnlineWhileHostIsOfflineAndAllSilentSignalsYieldOnlyHostAlert() {
+        var host = connectHost();
+        var a = collector(host,"A");
+        var b = collector(host,"B");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            TimeConfig.fixed = base;
+            pulse(host,1); pulse(a,1); pulse(b,1);
+            TimeConfig.fixed = base.plusSeconds(19);
+            pulse(a,2); pulse(b,2);
+            TimeConfig.fixed = base.plusSeconds(20);
+            monitoring.scan();
+            var detail = request(HttpMethod.GET,host.hostPath(),host.admin(),null,200);
+            assertThat(detail.at("/host/state").asText()).isEqualTo("OFFLINE");
+            assertThat(detail.at("/collectors/0/state").asText()).isEqualTo("ONLINE");
+            assertThat(detail.at("/collectors/1/state").asText()).isEqualTo("ONLINE");
+            TimeConfig.fixed = base.plusSeconds(39);
+            monitoring.scan();
+            detail = request(HttpMethod.GET,host.hostPath(),host.admin(),null,200);
+            assertThat(detail.at("/collectors/0/state").asText()).isEqualTo("UNCONFIRMED");
+            assertThat(detail.at("/collectors/1/state").asText()).isEqualTo("UNCONFIRMED");
+            var alerts = request(HttpMethod.GET,"/alerts?hostId="+host.hostPath().substring(7),host.admin(),null,200);
+            assertThat(alerts.path("total").asInt()).isOne();
+            assertThat(alerts.at("/items/0/type").asText()).isEqualTo("HOST_HEARTBEAT_LOST");
+        } finally { TimeConfig.fixed = null; }
+    }
+
+    private ConnectedHost collector(ConnectedHost host, String code) {
+        var registration = request(HttpMethod.POST, host.hostPath() + "/collectors", host.admin(),
+                Map.of("code", code, "name", "采集程序 " + code), 201);
+        var token = registration.get("ingestToken").asText();
+        var session = request(HttpMethod.POST, "/ingest/sessions", token,
+                Map.of("startupId", UUID.randomUUID(), "startedAt", Instant.now()), 201);
+        return new ConnectedHost(host.admin(),host.hostPath(),token,session.get("sessionId").asText());
+    }
+
+    @Test
+    void collectorsAreIndependentButSimultaneousLossPrioritizesHost() {
+        var host = connectHost();
+        var a = collector(host,"A");
+        var b = collector(host,"B");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var viewer = login("duty");
+        try {
+            TimeConfig.fixed = base;
+            pulse(host,1); pulse(a,1); pulse(b,1);
+            TimeConfig.fixed = base.plusSeconds(19);
+            pulse(host,2); pulse(a,2);
+            request(HttpMethod.POST, "/ingest/heartbeats", a.token(),
+                    Map.of("sessionId",b.id(),"sentAt",TimeConfig.fixed,"seq",2),403);
+            TimeConfig.fixed = base.plusSeconds(20);
+            monitoring.scan();
+            var detail = request(HttpMethod.GET,host.hostPath(),viewer,null,200);
+            assertThat(detail.at("/host/state").asText()).isEqualTo("ONLINE");
+            assertThat(detail.at("/collectors/0/state").asText()).isEqualTo("ONLINE");
+            assertThat(detail.at("/collectors/1/state").asText()).isEqualTo("OFFLINE");
+            String original = detail.at("/collectors/1/activeAlertIds/0").asText();
+            assertThat(request(HttpMethod.GET,"/alerts/"+original,viewer,null,200).path("subjectId"))
+                    .isEqualTo(detail.at("/collectors/1/collectorId"));
+            TimeConfig.fixed = base.plusSeconds(39);
+            monitoring.scan();
+            detail = request(HttpMethod.GET,host.hostPath(),viewer,null,200);
+            assertThat(detail.at("/host/state").asText()).isEqualTo("OFFLINE");
+            assertThat(detail.at("/collectors/0/state").asText()).isEqualTo("UNCONFIRMED");
+            assertThat(detail.at("/collectors/0/activeAlertIds").size()).isZero();
+            assertThat(detail.at("/collectors/1/state").asText()).isEqualTo("UNCONFIRMED");
+            assertThat(detail.at("/collectors/1/activeAlertIds/0").asText()).isEqualTo(original);
+            pulse(b,2); pulse(host,3);
+            TimeConfig.fixed = base.plusSeconds(44);
+            pulse(b,3); pulse(host,4);
+            TimeConfig.fixed = base.plusSeconds(49);
+            pulse(b,4); pulse(host,5);
+            detail = request(HttpMethod.GET,host.hostPath(),viewer,null,200);
+            assertThat(detail.at("/host/state").asText()).isEqualTo("ONLINE");
+            assertThat(detail.at("/collectors/0/state").asText()).isEqualTo("RESUMING");
+            assertThat(detail.at("/collectors/1/state").asText()).isEqualTo("ONLINE");
+            TimeConfig.fixed = base.plusMillis(68999);
+            pulse(host,6); pulse(b,5);
+            monitoring.scan();
+            assertThat(request(HttpMethod.GET,host.hostPath(),viewer,null,200).at("/collectors/0/activeAlertIds").size()).isZero();
+            TimeConfig.fixed = base.plusSeconds(69);
+            monitoring.scan();
+            detail = request(HttpMethod.GET,host.hostPath(),viewer,null,200);
+            assertThat(detail.at("/collectors/0/state").asText()).isEqualTo("OFFLINE");
+            assertThat(detail.at("/host/activeAlertCount").asInt()).isOne();
+        } finally { TimeConfig.fixed = null; }
+    }
+
     private void pulse(ConnectedHost host, long seq) {
         request(HttpMethod.POST, "/ingest/heartbeats", host.token(),
                 Map.of("seq",seq,"sessionId",host.id(),"sentAt",TimeConfig.fixed), 200);

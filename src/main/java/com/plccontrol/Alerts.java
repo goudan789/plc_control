@@ -8,6 +8,14 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/api/v1/alerts")
 class Alerts {
+    private static final String ALL_ALERTS = """
+             FROM (SELECT id,host_id,host_id AS subject_id,alert_type,last_valid_at,detected_at,recovered_at,
+                          recovery_session,first_at,second_at FROM host_alert
+                   UNION ALL
+                   SELECT a.id,c.host_id,c.id,a.alert_type,a.last_valid_at,a.detected_at,a.recovered_at,
+                          a.recovery_session,a.first_at,a.second_at FROM collector_alert a JOIN collector c ON c.id=a.collector_id
+             ) alerts
+            """;
     private final JdbcClient db;
     private final Access access;
 
@@ -20,7 +28,7 @@ class Alerts {
     Map<String,Object> detail(@RequestHeader(value="Authorization",required=false) String header,
                               @PathVariable UUID alertId) {
         access.role(header);
-        return db.sql("SELECT * FROM host_alert WHERE id=?").param(alertId.toString()).query(HostAlert.ROW)
+        return db.sql("SELECT *" + ALL_ALERTS + " WHERE id=?").param(alertId.toString()).query(HostAlert.ROW)
                 .optional().orElseThrow(() -> new ApiError(404,"NOT_FOUND","未找到告警")).details();
     }
 
@@ -37,7 +45,7 @@ class Alerts {
             throw ApiError.field("type","未知告警类型");
         if (status != null && !Set.of("ACTIVE","RECOVERED").contains(status)) throw ApiError.field("status","未知告警状态");
         if (from != null && to != null && !from.isBefore(to)) throw ApiError.field("to","结束时间须晚于开始时间");
-        var where = new StringBuilder(" FROM host_alert WHERE 1=1");
+        var where = new StringBuilder(ALL_ALERTS).append(" WHERE 1=1");
         var params = new HashMap<String,Object>();
         if (hostId != null) { where.append(" AND host_id=:host"); params.put("host",hostId.toString()); }
         if (type != null) { where.append(" AND alert_type=:type"); params.put("type",type); }

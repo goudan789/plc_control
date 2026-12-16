@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ref, watch, onUnmounted } from 'vue';
 import { fetchAlert, fetchHostAlerts } from '@/service/api/workshop';
-import type { HostAlert, WorkshopHost } from '@/service/api/workshop';
+import type { Collector, HostAlert, WorkshopHost } from '@/service/api/workshop';
 
-const props = defineProps<{ host: WorkshopHost }>();
+const props = defineProps<{ host: WorkshopHost; collectors: Collector[] }>();
 const page = ref(1);
 const rows = ref<HostAlert[]>([]);
 const total = ref(0);
@@ -39,6 +39,7 @@ async function refresh() {
 }
 
 watch([page, selectedId, () => props.host.state, () => props.host.recoveryHeartbeatCount,
+  () => props.collectors.map(c => [c.collectorId, c.state, c.recoveryHeartbeatCount, ...c.activeAlertIds].join(':')).join(','),
   () => props.host.activeAlertIds.join(',')], refresh, { immediate: true });
 onUnmounted(() => { current?.abort(); current = undefined; });
 
@@ -50,14 +51,14 @@ function select(id: string) {
 
 <template>
   <section class="mt-20px">
-    <h3 class="mb-8px font-600">主机失联告警</h3>
+    <h3 class="mb-8px font-600">失联告警</h3>
     <div v-if="error" role="alert">{{ error }} <NButton text @click="refresh">重试</NButton></div>
     <div v-else-if="loading">正在读取告警…</div>
     <div v-else-if="!rows.length">暂无失联记录</div>
     <NList v-if="rows.length">
       <NListItem v-for="alert in rows" :key="alert.alertId">
         <NButton text type="primary" @click="select(alert.alertId)">
-          {{ stamp(alert.detectedAt) }} · {{ alert.status === 'ACTIVE' ? '活动告警' : '已恢复' }}
+          {{ alert.subjectType === 'HOST' ? '主机' : props.collectors.find(c => c.collectorId === alert.subjectId)?.code || '采集程序' }} · {{ stamp(alert.detectedAt) }} · {{ alert.status === 'ACTIVE' ? '活动告警' : '已恢复' }}
         </NButton>
         <NDescriptions v-if="detail && detail.alertId === alert.alertId" class="mt-8px" :column="1" bordered label-placement="top">
           <NDescriptionsItem label="告警编号">{{ detail.alertId }}</NDescriptionsItem>

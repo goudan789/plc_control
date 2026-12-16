@@ -3,8 +3,8 @@ import { computed, h, nextTick, onMounted, onUnmounted, reactive, ref, watch } f
 import { NButton, NTag } from 'naive-ui';
 import HostAlerts from './modules/host-alerts.vue';
 import type { DataTableColumns } from 'naive-ui';
-import { fetchHost, fetchHosts, registerHost } from '@/service/api/workshop';
-import type { HostInput, WorkshopHost } from '@/service/api/workshop';
+import { fetchHost, fetchHosts, registerCollector, registerHost } from '@/service/api/workshop';
+import type { Collector, HostInput, WorkshopHost } from '@/service/api/workshop';
 import { useAppStore } from '@/store/modules/app';
 import { useAuthStore } from '@/store/modules/auth';
 
@@ -26,6 +26,9 @@ const selected = ref<WorkshopHost | null>(null);
 const showDrawer = ref(false);
 const detailError = ref('');
 
+const collectors = ref<Collector[]>([]);
+const registrationParent = ref<WorkshopHost | null>(null);
+const subjectLabel = computed(() => registrationParent.value ? '采集程序' : '工控机');
 const dialog = ref(false);
 const draft = reactive<HostInput>({ code: '', name: '', lineName: '' });
 const formErrors = ref<Record<string, string>>({});
@@ -45,10 +48,12 @@ const hhmmss = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', tim
 const dateTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
 
 function statusText(state: string) {
+  if (state === 'UNCONFIRMED') return '待确认';
+  if (state === 'RESUMING') return '等待上报';
   return stateLabels[state] || state;
 }
 
-function formatHeartbeat(host: WorkshopHost) {
+function formatHeartbeat(host: Pick<WorkshopHost, 'lastHeartbeatAt'>) {
   return host.lastHeartbeatAt ? dateTime.format(new Date(host.lastHeartbeatAt)) : '尚未收到有效心跳';
 }
 
@@ -62,6 +67,8 @@ const columns: DataTableColumns<WorkshopHost> = [
       h('div', { class: 'text-12px opacity-70' }, host.name)
     ])
   },
+  { title: '程序数', key: 'collectorCount', width: 72 },
+  { title: '活动告警', key: 'activeAlertCount', width: 90 },
   { title: '所属产线', key: 'lineName', minWidth: 130 },
   {
     title: '监控状态',
@@ -124,13 +131,17 @@ async function loadDetail() {
 
   detailRequest = undefined;
   detailError.value = error ? '设备详情刷新失败，请重试。' : '';
-  if (data) selected.value = data.host;
+  if (data) {
+    selected.value = data.host;
+    collectors.value = data.collectors;
+  }
 }
 
 function viewHost(host: WorkshopHost) {
   detailRequest?.abort();
   detailRequest = undefined;
   detailError.value = '';
+  collectors.value = [];
   selected.value = host;
   showDrawer.value = true;
   void loadDetail();
@@ -142,7 +153,8 @@ watch(showDrawer, visible => {
   detailRequest = undefined;
 });
 
-function openRegistration() {
+function openRegistration(parent: WorkshopHost | null = null) {
+  registrationParent.value = parent;
   Object.assign(draft, { code: '', name: '', lineName: '' });
   formErrors.value = {};
   formError.value = '';
@@ -152,14 +164,15 @@ function openRegistration() {
 async function save() {
   if (saving.value) return;
   const input = { code: draft.code.trim(), name: draft.name.trim(), lineName: draft.lineName.trim() };
-  if (!/^[A-Za-z0-9_-]{1,32}$/.test(input.code) || !input.name || !input.lineName) {
-    formError.value = '请填写设备名称和产线。编码须为 1 到 32 位英文字母、数字、连字符或下划线。';
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(input.code) || !input.name || (!registrationParent.value && !input.lineName)) {
+    formError.value = '请填写必填项。编码须为 1 到 32 位英文字母、数字、连字符或下划线。';
     return;
   }
   formError.value = '';
   formErrors.value = {};
   saving.value = true;
-  const { data, error } = await registerHost(input);
+  const parent = registrationParent.value;
+  const { data, error } = parent ? await registerCollector(parent.hostId, { code: input.code, name: input.name }) : await registerHost(input);
   saving.value = false;
   if (error) {
     const payload = error.response?.data;
@@ -168,7 +181,7 @@ async function save() {
     else formError.value = payload?.message || '登记失败，请稍后重试。';
     return;
   }
-  registeredHost.value = { ...input, hostId: data.hostId, code: data.code, state: 'PENDING', lastHeartbeatAt: null, recoveryHeartbeatCount: 0, activeAlertIds: [] };
+  registeredHost.value = parent ?? { ...input, collectorCount: 0, activeAlertCount: 0, hostId: data.hostId, code: data.code, state: 'PENDING', lastHeartbeatAt: null, recoveryHeartbeatCount: 0, activeAlertIds: [] };
   credential.value = data.ingestToken;
   copied.value = false;
   copyMessage.value = '';
@@ -218,7 +231,7 @@ onUnmounted(() => {
     <NCard :bordered="false" size="small" class="card-wrapper">
       <template #header><span class="host-title">工控机总览</span></template>
       <template #header-extra>
-        <NButton v-if="isAdmin" type="primary" @click="openRegistration">
+        <NButton v-if="isAdmin" type="primary" @click="openRegistration()">
           <template #icon><icon-ic-round-plus class="text-18px" /></template>
           登记工控机
         </NButton>
@@ -240,7 +253,7 @@ onUnmounted(() => {
         :description="filters.keyword || filters.state ? '没有符合条件的工控机' : '暂无工控机'" class="table-empty">
         <template #extra>
           <NButton v-if="filters.keyword || filters.state" size="small" @click="clearFilters">清除筛选</NButton>
-          <NButton v-else-if="isAdmin" size="small" @click="openRegistration">登记第一台工控机</NButton>
+          <NButton v-else-if="isAdmin" size="small" @click="openRegistration()">登记第一台工控机</NButton>
           <span v-else>请联系管理员登记设备。</span>
         </template>
       </NEmpty>
@@ -276,21 +289,38 @@ onUnmounted(() => {
           <NDescriptionsItem v-if="selected.state === 'RECOVERING'" label="恢复进度">{{ selected.recoveryHeartbeatCount }} / 3 次有效心跳</NDescriptionsItem>
           <NDescriptionsItem label="所属产线">{{ selected.lineName }}</NDescriptionsItem>
         </NDescriptions>
-        <HostAlerts :key="selected.hostId" :host="selected" />
+        <section class="mt-20px">
+          <div class="flex items-center justify-between mb-8px">
+            <h3 class="font-600">采集程序</h3>
+            <NButton v-if="isAdmin" size="small" @click="openRegistration(selected)">登记采集程序</NButton>
+          </div>
+          <p v-if="!collectors.length">暂无登记的采集程序</p>
+          <NList v-else bordered>
+            <NListItem v-for="c in collectors" :key="c.collectorId">
+              <div class="flex items-center justify-between">
+                <strong>{{ c.name }} · {{ c.code }}</strong>
+                <NTag :type="c.state === 'ONLINE' ? 'success' : 'warning'">{{ statusText(c.state) }}</NTag>
+              </div>
+              <div class="refresh-note">最近有效心跳（北京时间） {{ formatHeartbeat(c) }}</div>
+              <div v-if="c.state === 'RECOVERING'">恢复进度 {{ c.recoveryHeartbeatCount }} / 3</div>
+            </NListItem>
+          </NList>
+        </section>
+        <HostAlerts :key="selected.hostId" :host="selected" :collectors="collectors" />
       </NDrawerContent>
     </NDrawer>
 
-    <NModal v-model:show="dialog" preset="card" :title="credential ? '工控机已登记' : '登记工控机'"
+    <NModal v-model:show="dialog" preset="card" :title="credential ? subjectLabel + '已登记' : '登记' + subjectLabel"
       :style="{ width: 'min(480px, calc(100vw - 32px))' }" :mask-closable="false" :close-on-esc="!credential && !saving"
       :closable="!credential && !saving">
       <NForm v-if="!credential" :model="draft" @submit.prevent="save">
-        <NFormItem label="工控机编码" label-for="host-code" :validation-status="formErrors.code ? 'error' : undefined" :feedback="formErrors.code">
+        <NFormItem  :label="subjectLabel + '编码'" label-for="host-code" :validation-status="formErrors.code ? 'error' : undefined" :feedback="formErrors.code">
           <NInput v-model:value="draft.code" :maxlength="32" placeholder="如 IPC-01" :input-props="{ id: 'host-code', required: true }" />
         </NFormItem>
-        <NFormItem label="工控机名称" label-for="host-name" :validation-status="formErrors.name ? 'error' : undefined" :feedback="formErrors.name">
+        <NFormItem  :label="subjectLabel + '名称'" label-for="host-name" :validation-status="formErrors.name ? 'error' : undefined" :feedback="formErrors.name">
           <NInput v-model:value="draft.name" :maxlength="80" :input-props="{ id: 'host-name', required: true }" />
         </NFormItem>
-        <NFormItem label="所属产线" label-for="host-line" :validation-status="formErrors.lineName ? 'error' : undefined" :feedback="formErrors.lineName">
+        <NFormItem v-if="!registrationParent" label="所属产线" label-for="host-line" :validation-status="formErrors.lineName ? 'error' : undefined" :feedback="formErrors.lineName">
           <NInput v-model:value="draft.lineName" :maxlength="80" :input-props="{ id: 'host-line', required: true }" />
         </NFormItem>
         <NAlert v-if="formError" type="error" role="alert" class="mb-12px">{{ formError }}</NAlert>
@@ -301,12 +331,12 @@ onUnmounted(() => {
       </NForm>
 
       <NSpace v-else vertical :size="14">
-        <span>{{ registeredHost?.code }} · {{ registeredHost?.name }} · 待接入</span>
+        <span>{{ draft.code.trim().toUpperCase() }} · {{ draft.name.trim() }} · 待接入</span>
         <div class="credential-field">
           <label for="workshop-token">上报凭据（仅本次显示）</label>
           <input id="workshop-token" ref="tokenInput" :value="credential" readonly @focus="tokenInput?.select()">
         </div>
-        <span>保存凭据后，在目标机启动主机监控进程，再回到详情确认首条心跳。</span>
+        <span>保存凭据后，在目标机启动对应的上报进程，再回到详情确认首条心跳。</span>
         <span v-if="copyMessage" role="status">{{ copyMessage }}</span>
         <NAlert v-if="confirmDismiss && !copied" type="warning">关闭后无法再次查看，请确认已保存凭据。</NAlert>
         <NSpace justify="end">
