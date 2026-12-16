@@ -108,6 +108,50 @@ class HostApiTest {
         }
     }
 
+    @Test
+    void heartbeatWinningAtDeadlinePreventsAnAlertAndScannerSkipsBusyHost() throws Exception {
+        var first = connectHost();
+        var second = connectHost();
+        var busy = first.hostPath().compareTo(second.hostPath()) < 0 ? first : second;
+        var free = busy == first ? second : first;
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            TimeConfig.fixed = base;
+            pulse(busy, 1);
+            pulse(free, 1);
+            TimeConfig.fixed = base.plusSeconds(20);
+            pulse(busy, 2);
+            monitoring.scan();
+            assertThat(readHost(busy, busy.admin()).path("state").asText()).isEqualTo("ONLINE");
+            assertThat(readHost(free, free.admin()).path("state").asText()).isEqualTo("OFFLINE");
+            TimeConfig.fixed = base.plusSeconds(21);
+            var late = request(HttpMethod.POST, "/ingest/heartbeats", free.token(),
+                    Map.of("seq",2,"sessionId",free.id(),"sentAt",base.plusSeconds(19)), 200);
+            assertThat(late.path("heartbeatResult").asText()).isEqualTo("ACCEPTED");
+            assertThat(readHost(free, free.admin()).path("recoveryHeartbeatCount").asInt()).isOne();
+
+            TimeConfig.fixed = base.plusSeconds(40);
+            transactions.executeWithoutResult(tx -> {
+                jdbc.sql("SELECT id FROM host WHERE id=? FOR UPDATE").param(busy.hostPath().substring(7))
+                        .query(String.class).single();
+                try {
+                    worker.submit(monitoring::scan).get(3, TimeUnit.SECONDS);
+                } catch (Exception e) { throw new AssertionError("Scanner blocked on a busy host", e); }
+            });
+            assertThat(readHost(busy, busy.admin()).path("state").asText()).isEqualTo("ONLINE");
+            assertThat(readHost(free, free.admin()).path("recoveryHeartbeatCount").asInt()).isZero();
+            monitoring.scan();
+            assertThat(readHost(busy, busy.admin()).path("state").asText()).isEqualTo("OFFLINE");
+        } finally {
+            worker.shutdownNow();
+            TimeConfig.fixed = null;
+        }
+    }
+
+    @Autowired org.springframework.transaction.support.TransactionTemplate transactions;
+    @Autowired org.springframework.jdbc.core.simple.JdbcClient jdbc;
+
     private void pulse(ConnectedHost host, long seq) {
         request(HttpMethod.POST, "/ingest/heartbeats", host.token(),
                 Map.of("seq",seq,"sessionId",host.id(),"sentAt",TimeConfig.fixed), 200);

@@ -108,7 +108,7 @@ class Ingest {
         checkTime(pulse.sentAt(), received, 10);
         db.sql("UPDATE ingest_session SET last_seq=?, last_sent_at=? WHERE host_id=?")
                 .params(pulse.seq(), pulse.sentAt().toString(), hostId).update();
-        if (!monitoring.accept(hostId, pulse, received)) return recordReceipt(hostId, pulse, received, "OBSERVED_ONLY");
+        monitoring.observeRecovery(hostId, pulse.sessionId(), received);
         db.sql("UPDATE host SET last_heartbeat=? WHERE id=?")
                 .params(LocalDateTime.ofInstant(received, ZoneOffset.UTC), hostId).update();
         return recordReceipt(hostId, pulse, received, "ACCEPTED");

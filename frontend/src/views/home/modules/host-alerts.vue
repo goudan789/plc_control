@@ -13,6 +13,11 @@ const error = ref('');
 const loading = ref(true);
 const formatter = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
 const stamp = (iso: string) => formatter.format(new Date(iso));
+function duration(alert: HostAlert) {
+  const end = alert.recoveredAt ? Date.parse(alert.recoveredAt) : Date.now();
+  const seconds = Math.max(0, Math.floor((end - Date.parse(alert.detectedAt)) / 1000));
+  return `${Math.floor(seconds / 3600)} 小时 ${Math.floor(seconds % 3600 / 60)} 分 ${seconds % 60} 秒`;
+}
 let current: AbortController | undefined;
 
 async function refresh() {
@@ -58,6 +63,7 @@ function select(id: string) {
           <NDescriptionsItem label="告警编号">{{ detail.alertId }}</NDescriptionsItem>
           <NDescriptionsItem label="最后有效上报（北京时间）">{{ stamp(detail.triggerEvidence.lastHeartbeatAt) }}</NDescriptionsItem>
           <NDescriptionsItem label="平台发现时间">{{ stamp(detail.detectedAt) }}</NDescriptionsItem>
+          <NDescriptionsItem label="持续时长">{{ duration(detail) }}</NDescriptionsItem>
           <NDescriptionsItem label="恢复心跳">{{ detail.recoveryEvidence.heartbeatTimes.map(stamp).join('、') || '尚无恢复证据' }}</NDescriptionsItem>
           <NDescriptionsItem label="确认恢复时间">{{ detail.recoveredAt ? stamp(detail.recoveredAt) : '等待恢复' }}</NDescriptionsItem>
         </NDescriptions>

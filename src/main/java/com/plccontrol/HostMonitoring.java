@@ -11,6 +11,9 @@ import org.springframework.stereotype.Component;
 
 @Service
 class HostMonitoring {
+    private static final Duration OFFLINE_AFTER = Duration.ofSeconds(20);
+    private static final Duration MIN_RECOVERY_INTERVAL = Duration.ofSeconds(3);
+    private static final Duration MAX_RECOVERY_INTERVAL = Duration.ofSeconds(10);
     private final JdbcClient db;
     private final MonitorTime time;
     private final TransactionTemplate transactions;
@@ -29,32 +32,37 @@ class HostMonitoring {
                 WHERE (a.id IS NULL AND h.last_heartbeat <= ?)
                    OR (a.first_at IS NOT NULL AND COALESCE(a.second_at,a.first_at) < ?)
                 ORDER BY h.id
-                """).params(MonitorTime.utc(snapshot.minusSeconds(20)), MonitorTime.utc(snapshot.minusSeconds(10)))
+                """).params(MonitorTime.utc(snapshot.minus(OFFLINE_AFTER)), MonitorTime.utc(snapshot.minus(MAX_RECOVERY_INTERVAL)))
                 .query(String.class).list();
         for (var id : ids) {
             transactions.executeWithoutResult(status -> {
-                var last = db.sql("SELECT last_heartbeat FROM host WHERE id=? FOR UPDATE").param(id)
-                        .query(LocalDateTime.class).single().toInstant(ZoneOffset.UTC);
-                detect(id, last, time.now());
+                db.sql("SELECT last_heartbeat FROM host WHERE id=? FOR UPDATE SKIP LOCKED").param(id)
+                        .query(LocalDateTime.class).optional()
+                        .ifPresent(last -> detect(id, last.toInstant(ZoneOffset.UTC), time.now()));
             });
         }
     }
 
-    private HostAlert detect(String host, Instant last, Instant now) {
-        var active = db.sql("SELECT * FROM host_alert WHERE active_host=? AND alert_type=?")
+    private Optional<HostAlert> activeAlert(String host) {
+        return db.sql("SELECT * FROM host_alert WHERE active_host=? AND alert_type=?")
                 .params(host, HostAlert.TYPE).query(HostAlert.ROW).optional();
+    }
+
+    private boolean expired(Instant previous, Instant now) {
+        return previous != null && now.isAfter(previous.plus(MAX_RECOVERY_INTERVAL));
+    }
+
+    private void detect(String host, Instant last, Instant now) {
+        var active = activeAlert(host);
         if (active.isPresent()) {
-            var alert = active.get();
-            if (alert.lastCounted() != null && now.isAfter(alert.lastCounted().plusSeconds(10))) {
-                resetRecovery(host);
-            }
-            return alert;
+            if (expired(active.get().lastCounted(), now)) resetRecovery(host);
+            return;
         }
-        if (last == null || now.isBefore(last.plusSeconds(20))) return null;
+        if (now.isBefore(last.plus(OFFLINE_AFTER))) return;
         String id = UUID.randomUUID().toString();
         db.sql("INSERT INTO host_alert(id,host_id,alert_type,last_valid_at,detected_at) VALUES(?,?,?,?,?)")
                 .params(id, host, HostAlert.TYPE, MonitorTime.utc(last), MonitorTime.utc(now)).update();
-        return new HostAlert(id, host, last, now, null, null, null, null);
+
     }
 
     void resetRecovery(String host) {
@@ -62,22 +70,19 @@ class HostMonitoring {
                 .param(host).update();
     }
 
-    boolean accept(String host, Ingest.Pulse pulse, Instant now) {
-        var last = db.sql("SELECT last_heartbeat FROM host WHERE id=?").param(host).query(LocalDateTime.class).optional()
-                .map(value -> value.toInstant(ZoneOffset.UTC));
-        var alert = detect(host, last.orElse(null), now);
-        if (alert == null) return true;
-        if (pulse.sentAt().isBefore(alert.lastValidAt().plusSeconds(20))) return false;
+    void observeRecovery(String host, UUID sessionId, Instant now) {
+        var alert = activeAlert(host).orElse(null);
+        if (alert == null) return;
         Instant previous = alert.lastCounted();
         var received = MonitorTime.utc(now);
-        if (previous == null || now.isAfter(previous.plusSeconds(10))) {
+        if (previous == null || expired(previous, now)) {
             db.sql("UPDATE host_alert SET recovery_session=?,first_at=?,second_at=NULL WHERE id=?")
-                    .params(pulse.sessionId().toString(), received, alert.id()).update();
-        } else if (!now.isBefore(previous.plusSeconds(3))) {
+                    .params(sessionId.toString(), received, alert.id()).update();
+        } else if (!now.isBefore(previous.plus(MIN_RECOVERY_INTERVAL))) {
             String field = alert.secondAt() == null ? "second_at" : "recovered_at";
             db.sql("UPDATE host_alert SET " + field + "=? WHERE id=?").params(received, alert.id()).update();
         }
-        return true;
+
     }
 }
 
