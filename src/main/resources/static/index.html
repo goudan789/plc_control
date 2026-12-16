@@ -10,97 +10,195 @@
 </head>
 <body>
 <div id="app" v-cloak>
-  <main class="login" v-if="!user">
-    <div class="feature">
-      <div class="brand"><span class="mark"></span>车间运维</div>
-      <div class="art" aria-hidden="true">
-        <div v-for="n in 3" class="unit"><i></i><b></b><em></em></div>
+  <header class="topbar">
+    <span class="brand">车间运维</span>
+    <template v-if="user">
+      <span class="section-name">工控机监测</span>
+      <div class="account">
+        <span>{{ user.name }} <span class="account-role">{{ role }}</span></span>
+        <button type="button" class="text-button" @click="logout()">退出</button>
       </div>
-      <div class="caption">工控机监测</div>
-    </div>
+    </template>
+  </header>
+
+  <main v-if="!user" class="login">
     <form class="signin" @submit.prevent="login">
-      <h1>登录工作台</h1>
-      <label>账号<input v-model.trim="username" autocomplete="username" required placeholder="请输入账号"></label>
-      <label>密码<input v-model="password" type="password" autocomplete="current-password" required placeholder="请输入密码"></label>
-      <p role="alert" v-if="formError">{{ formError }}</p>
-      <button class="primary" :disabled="saving">{{ saving ? '登录中…' : '登录' }}</button>
+      <h1>登录工控机监测</h1>
+      <label for="username">账号</label>
+      <input id="username" ref="username" v-model.trim="username" autocomplete="username"
+             required placeholder="请输入账号">
+      <label for="password">密码</label>
+      <div class="password-field">
+        <input id="password" ref="password" v-model="password" :type="showPassword ? 'text' : 'password'"
+               autocomplete="current-password" required placeholder="请输入密码">
+        <button type="button" class="text-button" aria-controls="password" @click="showPassword = !showPassword">
+          {{ showPassword ? '隐藏密码' : '显示密码' }}
+        </button>
+      </div>
+      <p v-if="formError" class="error" role="alert">{{ formError }}</p>
+      <button class="primary sign-in-button" :disabled="saving">{{ saving ? '正在登录…' : '登录' }}</button>
     </form>
   </main>
-  <template v-else>
-    <header>
-      <div class="bar">
-        <div class="brand"><span class="mark"></span>车间运维</div>
-        <div class="user">{{ user.name }} · {{ role }} <button @click="logout">退出</button></div>
+
+  <main v-else class="workspace" :class="{ 'has-detail': selected }">
+    <section class="inventory" aria-labelledby="overview-heading">
+      <div class="page-heading">
+        <h1 id="overview-heading" ref="overview" tabindex="-1">工控机总览</h1>
+        <button v-if="isAdmin" type="button" class="primary" @click="openForm">登记工控机</button>
       </div>
-    </header>
-    <main class="content">
-      <div class="heading"><h1>工控机总览</h1>
-        <button v-if="user.roles.includes('ADMIN')" class="primary" @click="openForm">＋ 登记工控机</button>
-      </div>
-      <p v-if="error" role="alert">{{ error }}</p>
-      <section class="panel">
-        <div class="tools">
-          <input type="search" placeholder="搜索编码、名称或产线" aria-label="搜索工控机" v-model="keyword">
-          <select aria-label="监控状态" v-model="state">
-            <option value="">全部状态</option><option value="PENDING">待接入</option><option value="ONLINE">在线</option>
+
+      <div class="inventory-panel">
+        <div class="toolbar">
+          <input type="search" v-model.trim="keyword" placeholder="搜索编码、名称或产线"
+                 aria-label="搜索工控机" @input="page = 1">
+          <select aria-label="监控状态" v-model="state" @change="page = 1">
+            <option value="">全部状态</option>
+            <option value="PENDING">待接入</option>
+            <option value="ONLINE">在线</option>
           </select>
-          <span class="timestamp" v-if="updated">更新于 {{ time(updated).slice(-8) }}</span>
+          <span class="freshness" v-if="listIsCurrent">
+            最近刷新 <span class="time">{{ timeOfDay(listUpdated) }}</span>
+          </span>
         </div>
-        <div class="table-scroll">
-          <table>
-            <thead><tr><th>工控机</th><th>所属产线</th><th>监控状态</th><th>最近有效心跳（北京时间）</th><th>操作</th></tr></thead>
-            <tbody>
-              <tr v-for="host in items" :key="host.hostId">
-                <td><strong>{{ host.name }}</strong><small>{{ host.code }}</small></td>
-                <td>{{ host.lineName }}</td>
-                <td><span class="status" :class="host.state">{{ status(host) }}</span></td>
-                <td class="time">{{ time(host.lastHeartbeatAt) }}</td>
-                <td><button class="link" @click="showHost(host)">详情 →</button></td>
+
+        <div v-if="listError" class="notice notice-error" role="alert">
+          <span>{{ listIsCurrent ? '刷新失败，当前显示上次成功获取的数据。' : listError }}</span>
+          <button type="button" class="text-button" @click="refreshList()">重试</button>
+        </div>
+        <div class="query-state" v-if="!listIsCurrent && listPending && !listError" role="status">正在查询工控机…</div>
+
+        <template v-if="listIsCurrent">
+          <table v-if="items.length" role="table" aria-label="工控机列表">
+            <thead role="rowgroup">
+              <tr role="row">
+                <th scope="col" role="columnheader">工控机</th>
+                <th scope="col" role="columnheader" class="line-cell">所属产线</th>
+                <th scope="col" role="columnheader" class="status-cell">监控状态</th>
+                <th scope="col" role="columnheader">最近有效心跳（北京时间）</th>
+              </tr>
+            </thead>
+            <tbody role="rowgroup">
+              <tr v-for="host in items" :key="host.hostId" role="row"
+                  :class="{ 'selected-row': selected?.hostId === host.hostId }">
+                <td role="cell" class="identity">
+                  <button type="button" class="text-button device-code" :aria-label="'查看详情：' + host.code + ' ' + host.name"
+                          :aria-expanded="selected?.hostId === host.hostId" @click="showHost(host, $event.currentTarget)">
+                    {{ host.code }}
+                  </button>
+                  <span class="device-name">{{ host.name }}</span>
+                  <span class="mobile-line">{{ host.lineName }}</span>
+                </td>
+                <td role="cell" class="line-cell">{{ host.lineName }}</td>
+                <td role="cell" class="status-cell">
+                  <span class="status" :class="host.state">{{ status(host.state) }}</span>
+                </td>
+                <td role="cell" class="heartbeat-cell">
+                  <span class="mobile-heartbeat-label">最近心跳（北京时间）</span>
+                  <time v-if="host.lastHeartbeatAt" class="time" :datetime="host.lastHeartbeatAt"
+                        :title="time(host.lastHeartbeatAt)">{{ shortTime(host.lastHeartbeatAt) }}</time>
+                  <span v-else class="no-heartbeat">尚未收到有效心跳</span>
+                </td>
               </tr>
             </tbody>
           </table>
-        </div>
-        <div class="empty" v-if="!items.length">
-          {{ !updated ? '正在读取设备…' : keyword || state ? '没有符合筛选条件的工控机' : '暂无工控机' }}
-        </div>
-        <footer>共 {{ total }} 台
-          <div v-if="total > 20">
-            <button :disabled="page === 1" @click="page--">上一页</button>
-            {{ page }} / {{ Math.ceil(total / 20) }}
-            <button :disabled="page * 20 >= total" @click="page++">下一页</button>
+          <div v-else-if="!listError" class="query-state">
+            <template v-if="keyword || state">
+              <span>没有符合条件的工控机</span>
+              <button type="button" class="text-button" @click="clearFilters">清除筛选</button>
+            </template>
+            <template v-else>
+              <span>暂无工控机</span>
+              <button v-if="isAdmin" type="button" class="text-button" @click="openForm">登记第一台工控机</button>
+              <span v-else class="secondary">请联系管理员登记设备。</span>
+            </template>
           </div>
-        </footer>
-      </section>
-    </main>
-    <dialog ref="modal" @cancel.prevent="dismiss" aria-labelledby="dialog-title">
-      <form v-if="mode === 'register'" @submit.prevent="register">
-        <h2 id="dialog-title">登记工控机</h2>
-        <label>工控机编码<input v-model.trim="draft.code" required pattern="\s*[A-Za-z0-9_\-]{1,32}\s*" placeholder="如 IPC-01" title="1 到 32 个英文字母、数字、连字符或下划线"></label>
-        <label>工控机名称<input v-model.trim="draft.name" required maxlength="80" placeholder="如 总装工控机"></label>
-        <label>所属产线<input v-model.trim="draft.lineName" required maxlength="80" placeholder="如 装配一线"></label>
-        <p v-if="formError" role="alert">{{ formError }}</p>
-        <div class="actions"><button type="button" @click="dismiss" :disabled="saving">取消</button>
-          <button class="primary" :disabled="saving">{{ saving ? '登记中…' : '确认登记' }}</button>
+          <footer class="table-footer">
+            <span>共 {{ total }} 台</span>
+            <nav v-if="total > pageSize" aria-label="工控机列表分页">
+              <button type="button" :disabled="page === 1" @click="page--">上一页</button>
+              <span class="time">{{ page }} / {{ Math.ceil(total / pageSize) }}</span>
+              <button type="button" :disabled="page * pageSize >= total" @click="page++">下一页</button>
+            </nav>
+          </footer>
+        </template>
+      </div>
+    </section>
+
+    <aside v-if="selected" class="detail-panel" aria-labelledby="detail-name">
+      <div class="detail-heading">
+        <span class="secondary">工控机详情</span>
+        <button type="button" class="text-button" @click="closeDetail">关闭</button>
+      </div>
+      <h2 id="detail-name" ref="detailHeading" tabindex="-1">{{ selected.name }}</h2>
+      <p class="device-code detail-code">{{ selected.code }}</p>
+
+      <div v-if="detailError" class="notice notice-error" role="alert">
+        <span>{{ detailError }}</span>
+        <button type="button" class="text-button" @click="refreshDetail()">重试</button>
+      </div>
+
+      <section class="detail-section" aria-labelledby="heartbeat-heading">
+        <div class="detail-heading">
+          <h3 id="heartbeat-heading">主机心跳</h3>
+          <span class="status" :class="selected.state">{{ status(selected.state) }}</span>
         </div>
-      </form>
-      <template v-if="mode === 'detail' && selected">
-        <h2 id="dialog-title">{{ selected.name }}</h2>
-        <dl>
-          <dt>工控机编码</dt><dd>{{ selected.code }}</dd>
-          <dt>所属产线</dt><dd>{{ selected.lineName }}</dd>
-          <dt>监控状态</dt><dd><span class="status" :class="selected.state">{{ status(selected) }}</span></dd>
-          <dt>最近有效心跳</dt><dd class="time">{{ time(selected.lastHeartbeatAt) }}</dd>
-        </dl>
-        <section v-if="credential" class="credential">
-          <label>上报凭据 · 仅本次显示<input readonly :value="credential" @focus="$event.target.select()"></label>
-          <p>请先复制凭据，再启动主机监控进程。关闭后无法再次查看。</p>
-          <button @click="copyToken">{{ copyText }}</button>
-        </section>
-        <p v-if="error" role="alert">{{ error }}</p>
-        <div class="actions"><button class="primary" @click="dismiss">关闭</button></div>
-      </template>
-    </dialog>
-  </template>
+        <p class="secondary detail-label">最近有效心跳</p>
+        <template v-if="selected.lastHeartbeatAt">
+          <time class="detail-time time" :datetime="selected.lastHeartbeatAt">{{ time(selected.lastHeartbeatAt) }}</time>
+          <p class="secondary detail-meta">北京时间 <span v-if="heartbeatAge">· {{ heartbeatAge }}</span></p>
+        </template>
+        <p v-else class="missing-value">尚未收到有效心跳</p>
+        <p v-if="detailError && detailUpdated" class="secondary detail-meta">
+          最近刷新 <span class="time">{{ timeOfDay(detailUpdated) }}</span>
+        </p>
+      </section>
+
+      <dl class="detail-section">
+        <dt class="secondary">所属产线</dt>
+        <dd>{{ selected.lineName }}</dd>
+      </dl>
+    </aside>
+  </main>
+
+  <dialog v-if="user" ref="modal" @cancel.prevent="requestDialogClose" aria-labelledby="dialog-title">
+    <form v-if="mode === 'register'" @submit.prevent="register">
+      <h2 id="dialog-title">登记工控机</h2>
+      <label for="device-code">工控机编码</label>
+      <input id="device-code" v-model.trim="draft.code" required pattern="\s*[A-Za-z0-9_\-]{1,32}\s*"
+             placeholder="如 IPC-01" autofocus :aria-invalid="Boolean(fieldErrors.code)"
+             :aria-describedby="fieldErrors.code ? 'code-hint code-error' : 'code-hint'">
+      <p class="secondary field-hint" id="code-hint">1 到 32 个英文字母、数字、连字符或下划线。</p>
+      <p v-if="fieldErrors.code" id="code-error" class="error field-hint" role="alert">{{ fieldErrors.code }}</p>
+      <label for="device-name">工控机名称</label>
+      <input id="device-name" v-model.trim="draft.name" required maxlength="80" placeholder="如 总装工控机"
+             :aria-invalid="Boolean(fieldErrors.name)" :aria-describedby="fieldErrors.name ? 'name-error' : undefined">
+      <p v-if="fieldErrors.name" id="name-error" class="error field-hint" role="alert">{{ fieldErrors.name }}</p>
+      <label for="line-name">所属产线</label>
+      <input id="line-name" v-model.trim="draft.lineName" required maxlength="80" placeholder="如 装配一线"
+             :aria-invalid="Boolean(fieldErrors.lineName)" :aria-describedby="fieldErrors.lineName ? 'line-error' : undefined">
+      <p v-if="fieldErrors.lineName" id="line-error" class="error field-hint" role="alert">{{ fieldErrors.lineName }}</p>
+      <p v-if="formError" class="error" role="alert">{{ formError }}</p>
+      <div class="dialog-actions">
+        <button type="button" @click="requestDialogClose" :disabled="saving">取消</button>
+        <button class="primary" :disabled="saving">{{ saving ? '正在登记…' : '确认登记' }}</button>
+      </div>
+    </form>
+    <div v-else-if="mode === 'credential'">
+      <h2 id="dialog-title" ref="credentialHeading" tabindex="-1">工控机已登记</h2>
+      <p class="secondary">{{ newHost.code }} · {{ newHost.name }} · 待接入</p>
+      <label for="ingest-token">上报凭据（仅本次显示）</label>
+      <input id="ingest-token" ref="token" class="device-code" readonly :value="credential" @focus="$event.target.select()">
+      <p class="secondary">保存凭据后，在目标机启动主机监控进程，再回到详情确认首条心跳。</p>
+      <p v-if="copyMessage" role="status">{{ copyMessage }}</p>
+      <div v-if="confirmClose" class="notice notice-warning" role="alert">关闭后无法再查看凭据，请确认已保存。</div>
+      <div class="dialog-actions">
+        <button type="button" @click="confirmClose ? finishRegistration() : requestDialogClose()">
+          {{ confirmClose ? '已保存，查看设备' : '查看设备' }}
+        </button>
+        <button type="button" class="primary" @click="copyToken">{{ copied ? '再次复制' : '复制凭据' }}</button>
+      </div>
+    </div>
+  </dialog>
 </div>
 </body>
 </html>
