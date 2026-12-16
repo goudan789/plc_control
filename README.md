@@ -10,14 +10,20 @@
 
 ## 在 Windows 本机运行
 
-使用 Java 17、Maven 3.9 和 MySQL Server 8.0。Vue 随应用一起打包。以下命令在项目根目录的 PowerShell 中执行，要求 `mysql.exe` 和 `mysqld.exe` 位于同一个 MySQL 安装目录，且能通过 PATH 找到 `mysql.exe`。
+使用 Java 17、Maven 3.9 和 MySQL Server 8.0。前端采用 Naive UI，用 Node 24 和 pnpm 11.25.0 构建。[SoybeanAdmin v2.3.1](https://github.com/soybeanjs/soybean-admin/releases/tag/v2.3.1) · [模板许可证](frontend/LICENSE)。以下命令在项目根目录的 PowerShell 中执行，要求 `mysql.exe` 和 `mysqld.exe` 位于同一个 MySQL 安装目录，且能通过 PATH 找到 `mysql.exe`。
 
 ### 1. 启动数据库并打包
 
 ```powershell
+Set-Location frontend
+pnpm.cmd install --frozen-lockfile --ignore-scripts
+pnpm.cmd build
+Set-Location ..
 . .\scripts\local-mysql.ps1
-mvn.cmd package
+mvn.cmd clean package
 ```
+
+Spring Boot 把 `frontend/dist` 打包为静态页面。开发前端时，也可在 Spring Boot 运行于 8080 端口后，在 `frontend` 目录执行 `pnpm.cmd dev`，从 9527 端口访问开发页面。开发请求通过 Vite 转发到现有的 `/api/v1`。
 
 脚本在本机回环地址的 13316 端口启动单独的 MySQL 实例，数据和随机凭据保存在已忽略的 `.local` 目录。应用使用 `plc_control`，HTTP 集成测试使用 `plc_control_test`。每次打开新的 PowerShell 运行平台或测试前，先执行上面的点调用以载入连接信息。使用自备数据库时，可预建同名的两个空库，设置 `MYSQL_PORT`、`MYSQL_USER` 和 `MYSQL_PASSWORD` 后直接打包。
 
