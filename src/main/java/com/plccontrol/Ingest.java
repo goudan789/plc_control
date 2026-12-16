@@ -16,7 +16,12 @@ import java.util.UUID;
 class Ingest {
     private final JdbcClient db;
 
-    Ingest(JdbcClient db) {
+    private final MonitorTime time;
+    private final HostMonitoring monitoring;
+
+    Ingest(JdbcClient db, MonitorTime time, HostMonitoring monitoring) {
+        this.time = time;
+        this.monitoring = monitoring;
         this.db = db;
     }
 
@@ -36,9 +41,7 @@ class Ingest {
                 .param(hostId).query(Session.class).optional().orElse(null);
     }
 
-    private Instant now() {
-        return db.sql("SELECT UTC_TIMESTAMP(6)").query(LocalDateTime.class).single().toInstant(ZoneOffset.UTC);
-    }
+
 
     private void checkTime(Instant time, Instant now, int maxAge) {
         if (time.isBefore(now.minusSeconds(maxAge)) || time.isAfter(now.plusSeconds(5))) {
@@ -52,7 +55,7 @@ class Ingest {
                                  @RequestBody @Valid Startup request) {
         String hostId = lockHost(header);
         Session current = current(hostId);
-        Instant now = now();
+        Instant now = time.now();
         String startup = request.startupId().toString();
         if (current != null && current.startupId().equals(startup)) {
             if (!request.startedAt().equals(Instant.parse(current.startedAt()))) {
@@ -70,6 +73,7 @@ class Ingest {
         }
         String session = UUID.randomUUID().toString();
         if (current != null) {
+            monitoring.resetRecovery(hostId);
             db.sql("INSERT INTO replaced_startup(host_id, startup_id) VALUES (?, ?)")
                     .params(hostId, current.startupId()).update();
             db.sql("DELETE FROM ingest_session WHERE host_id=?").param(hostId).update();
@@ -93,7 +97,7 @@ class Ingest {
             }
             throw new ApiError(409, "SESSION_REPLACED", "会话已失效");
         }
-        Instant received = now();
+        Instant received = time.now();
         if (pulse.seq() < session.lastSeq()) return recordReceipt(hostId, pulse, received, "STALE");
         if (pulse.seq() == session.lastSeq()) {
             if (!pulse.sentAt().toString().equals(session.lastSentAt())) {
@@ -104,6 +108,7 @@ class Ingest {
         checkTime(pulse.sentAt(), received, 10);
         db.sql("UPDATE ingest_session SET last_seq=?, last_sent_at=? WHERE host_id=?")
                 .params(pulse.seq(), pulse.sentAt().toString(), hostId).update();
+        if (!monitoring.accept(hostId, pulse, received)) return recordReceipt(hostId, pulse, received, "OBSERVED_ONLY");
         db.sql("UPDATE host SET last_heartbeat=? WHERE id=?")
                 .params(LocalDateTime.ofInstant(received, ZoneOffset.UTC), hostId).update();
         return recordReceipt(hostId, pulse, received, "ACCEPTED");

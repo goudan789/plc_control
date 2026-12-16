@@ -53,18 +53,26 @@ class Hosts {
                 Instant lastHeartbeatAt, int collectorCount, int activeAlertCount, int recoveryHeartbeatCount,
                 List<String> effectivePauses, List<String> activeAlertIds) {}
 
+    private static final String STATE = """
+            CASE WHEN h.last_heartbeat IS NULL THEN 'PENDING' WHEN a.id IS NULL THEN 'ONLINE'
+                 WHEN a.first_at IS NULL THEN 'OFFLINE' ELSE 'RECOVERING' END
+            """;
+    private static final String SOURCE = " FROM host h LEFT JOIN host_alert a ON a.active_host=h.id AND a.alert_type='HOST_HEARTBEAT_LOST'";
+    private static final String COLUMNS = "SELECT h.*,a.id AS alert_id,a.first_at,a.second_at," + STATE + " AS state";
     private static final RowMapper<Host> ROW = (rs, index) -> {
         var time = rs.getObject("last_heartbeat", LocalDateTime.class);
         return new Host(rs.getString("id"), rs.getString("code"), rs.getString("name"), rs.getString("line_name"),
-                time == null ? "PENDING" : "ONLINE", time == null ? null : time.toInstant(ZoneOffset.UTC),
-                0, 0, 0, List.of(), List.of());
+                rs.getString("state"), time == null ? null : time.toInstant(ZoneOffset.UTC),
+                0, rs.getString("alert_id") == null ? 0 : 1,
+                rs.getObject("second_at") != null ? 2 : rs.getObject("first_at") != null ? 1 : 0,
+                List.of(), rs.getString("alert_id") == null ? List.of() : List.of(rs.getString("alert_id")));
     };
 
     @GetMapping("/{hostId}")
     Map<String, Object> detail(@RequestHeader(value = "Authorization", required = false) String header,
                                @PathVariable UUID hostId) {
         access.role(header);
-        Host host = db.sql("SELECT * FROM host WHERE id = ?").param(hostId.toString()).query(ROW).optional()
+        Host host = db.sql(COLUMNS + SOURCE + " WHERE h.id=?").param(hostId.toString()).query(ROW).optional()
                 .orElseThrow(() -> new ApiError(404, "NOT_FOUND", "未找到工控机"));
         return Map.of("host", host, "collectors", List.of());
     }
@@ -78,12 +86,11 @@ class Hosts {
         access.role(header);
         if (page < 1) throw ApiError.field("page", "页码至少为 1");
         if (size < 1 || size > 100) throw ApiError.field("size", "每页数量应在 1 到 100 之间");
-        if (!Set.of("", "PENDING", "ONLINE").contains(state)) throw ApiError.field("state", "未知监控状态");
-        String where = " FROM host WHERE (LOCATE(:q,code)>0 OR LOCATE(:q,name)>0 OR LOCATE(:q,line_name)>0)";
-        if (state.equals("PENDING")) where += " AND last_heartbeat IS NULL";
-        if (state.equals("ONLINE")) where += " AND last_heartbeat IS NOT NULL";
-        var total = db.sql("SELECT COUNT(*)" + where).param("q", keyword.strip()).query(Long.class).single();
-        var items = db.sql("SELECT *" + where + " ORDER BY code LIMIT :limit OFFSET :offset")
+        if (!Set.of("", "PENDING", "ONLINE", "OFFLINE", "RECOVERING").contains(state)) throw ApiError.field("state", "未知监控状态");
+        String where = SOURCE + " WHERE (LOCATE(:q,code)>0 OR LOCATE(:q,name)>0 OR LOCATE(:q,line_name)>0)"
+                + " AND (:state='' OR " + STATE + "=:state)";
+        var total = db.sql("SELECT COUNT(*)" + where).param("state", state).param("q", keyword.strip()).query(Long.class).single();
+        var items = db.sql(COLUMNS + where + " ORDER BY code LIMIT :limit OFFSET :offset").param("state", state)
                 .param("q", keyword.strip()).param("limit", size).param("offset", (page - 1L) * size).query(ROW).list();
         return Map.of("items", items, "page", page, "size", size, "total", total);
     }

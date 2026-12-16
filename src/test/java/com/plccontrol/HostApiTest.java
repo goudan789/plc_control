@@ -22,9 +22,100 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"workshop.initial-password=integration-password",
+        properties = {"workshop.initial-password=integration-password", "workshop.scan.enabled=false",
                 "spring.datasource.url=jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/plc_control_test?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"})
+@org.springframework.context.annotation.Import(HostApiTest.TimeConfig.class)
 class HostApiTest {
+    @org.springframework.boot.test.context.TestConfiguration
+    static class TimeConfig {
+        static volatile Instant fixed;
+
+        @org.springframework.context.annotation.Bean
+        @org.springframework.context.annotation.Primary
+        MonitorTime controlledTime(org.springframework.jdbc.core.simple.JdbcClient db) {
+            return new MonitorTime(db) {
+                @Override Instant now() { return fixed == null ? super.now() : fixed; }
+            };
+        }
+    }
+
+    @Autowired HostMonitoring monitoring;
+
+    private ServletWebServerApplicationContext secondServer() {
+        return (ServletWebServerApplicationContext) new SpringApplicationBuilder(Workshop.class, TimeConfig.class)
+                .run("--server.port=0", "--workshop.scan.enabled=false",
+                        "--spring.datasource.url=" + environment.getRequiredProperty("spring.datasource.url"));
+    }
+
+    @Test
+    void concurrentTimeoutSurvivesRestartAndRecoversOnlyOnSpacedHeartbeats() throws Exception {
+        var host = connectHost();
+        var viewer = login("duty");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            TimeConfig.fixed = base;
+            pulse(host, 1);
+            TimeConfig.fixed = base.plusMillis(19999);
+            monitoring.scan();
+            assertThat(readHost(host, viewer).path("state").asText()).isEqualTo("ONLINE");
+            TimeConfig.fixed = base.plusSeconds(20);
+            String id;
+            try (var other = secondServer()) {
+                var gate = new CyclicBarrier(2);
+                var scans = List.of(monitoring, other.getBean(HostMonitoring.class)).stream().map(scanner ->
+                        pool.submit(() -> { gate.await(10, TimeUnit.SECONDS); scanner.scan(); return true; })).toList();
+                for (var scan : scans) scan.get(30,TimeUnit.SECONDS);
+                var offline = readHost(host, viewer);
+                assertThat(offline.path("state").asText()).isEqualTo("OFFLINE");
+                id = offline.at("/activeAlertIds/0").asText();
+            }
+            try (var restarted = secondServer()) {
+                restarted.getBean(HostMonitoring.class).scan();
+                var history = request(HttpMethod.GET, "/alerts?status=ACTIVE&hostId=" + host.hostPath().substring(7), viewer, null, 200);
+                assertThat(history.path("total").asInt()).isEqualTo(1);
+                assertThat(history.at("/items/0/alertId").asText()).isEqualTo(id);
+                assertThat(Instant.parse(history.at("/items/0/triggerEvidence/lastHeartbeatAt").asText())).isEqualTo(base);
+                assertThat(Instant.parse(history.at("/items/0/detectedAt").asText())).isEqualTo(TimeConfig.fixed);
+            }
+            pulse(host, 2);
+            assertThat(readHost(host, viewer).path("state").asText()).isEqualTo("RECOVERING");
+            TimeConfig.fixed = base.plusMillis(22999);
+            pulse(host, 3);
+            assertThat(readHost(host, viewer).path("recoveryHeartbeatCount").asInt()).isEqualTo(1);
+            TimeConfig.fixed = base.plusSeconds(23);
+            pulse(host, 4);
+            assertThat(readHost(host, viewer).path("recoveryHeartbeatCount").asInt()).isEqualTo(2);
+            TimeConfig.fixed = base.plusMillis(33001);
+            monitoring.scan();
+            assertThat(readHost(host, viewer).path("recoveryHeartbeatCount").asInt()).isZero();
+            pulse(host, 5);
+            TimeConfig.fixed = TimeConfig.fixed.plusSeconds(10);
+            pulse(host, 6);
+            TimeConfig.fixed = TimeConfig.fixed.plusSeconds(3);
+            pulse(host, 7);
+            assertThat(readHost(host, viewer).path("state").asText()).isEqualTo("ONLINE");
+            var alert = request(HttpMethod.GET, "/alerts/" + id, viewer, null, 200);
+            assertThat(alert.path("status").asText()).isEqualTo("RECOVERED");
+            assertThat(alert.at("/recoveryEvidence/heartbeatTimes").size()).isEqualTo(3);
+            assertThat(Instant.parse(alert.path("recoveredAt").asText())).isEqualTo(TimeConfig.fixed);
+            TimeConfig.fixed = TimeConfig.fixed.plusSeconds(20);
+            monitoring.scan();
+            assertThat(readHost(host, viewer).at("/activeAlertIds/0").asText()).isNotBlank().isNotEqualTo(id);
+        } finally {
+            pool.shutdownNow();
+            TimeConfig.fixed = null;
+        }
+    }
+
+    private void pulse(ConnectedHost host, long seq) {
+        request(HttpMethod.POST, "/ingest/heartbeats", host.token(),
+                Map.of("seq",seq,"sessionId",host.id(),"sentAt",TimeConfig.fixed), 200);
+    }
+
+    private JsonNode readHost(ConnectedHost host, String viewer) {
+        return request(HttpMethod.GET, host.hostPath(), viewer, null, 200).path("host");
+    }
 
     @Autowired TestRestTemplate client;
     @Autowired Environment environment;
@@ -100,6 +191,14 @@ class HostApiTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void pendingHostHasNoAlerts() {
+        var host = register(login("admin"), UUID.randomUUID().toString().substring(0, 12));
+        var page = request(HttpMethod.GET, "/alerts?hostId=" + host.get("hostId").asText(), login("duty"), null, 200);
+        assertThat(page.path("total").intValue()).isZero();
+        assertThat(page.path("items").isArray()).isTrue();
     }
 
     private record ConnectedHost(String admin, String hostPath, String token, String id) {}

@@ -42,6 +42,23 @@ CREATE TABLE IF NOT EXISTS heartbeat_receipt (
     FOREIGN KEY (host_id) REFERENCES host(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS host_alert (
+    id CHAR(36) PRIMARY KEY,
+    host_id CHAR(36) NOT NULL,
+    alert_type VARCHAR(32) NOT NULL,
+    last_valid_at DATETIME(6) NOT NULL,
+    detected_at DATETIME(6) NOT NULL,
+    recovered_at DATETIME(6),
+    active_host CHAR(36) GENERATED ALWAYS AS (IF(recovered_at IS NULL, host_id, NULL)) STORED,
+    recovery_session CHAR(36),
+    first_at DATETIME(6),
+    second_at DATETIME(6),
+    FOREIGN KEY (host_id) REFERENCES host(id),
+    UNIQUE KEY active_alert (active_host, alert_type),
+    INDEX host_history (host_id, detected_at),
+    INDEX alert_history (detected_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS replaced_startup (
     host_id CHAR(36) NOT NULL,
     startup_id CHAR(36) NOT NULL,

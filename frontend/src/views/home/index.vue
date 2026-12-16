@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, h, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { NButton, NTag } from 'naive-ui';
+import HostAlerts from './modules/host-alerts.vue';
 import type { DataTableColumns } from 'naive-ui';
 import { fetchHost, fetchHosts, registerHost } from '@/service/api/workshop';
 import type { HostInput, WorkshopHost } from '@/service/api/workshop';
@@ -12,7 +13,8 @@ const auth = useAuthStore();
 const isAdmin = computed(() => auth.userInfo.roles.includes('ADMIN'));
 const isMobile = computed(() => appStore.isMobile);
 const filters = reactive({ keyword: '', state: '' });
-const states = [{ label: '全部状态', value: '' }, { label: '在线', value: 'ONLINE' }, { label: '待接入', value: 'PENDING' }];
+const stateLabels: Record<string, string> = { ONLINE: '在线', PENDING: '待接入', OFFLINE: '监控失联', RECOVERING: '恢复观察' };
+const states = [{ label: '全部状态', value: '' }, ...Object.entries(stateLabels).map(([value, label]) => ({ value, label }))];
 const page = ref(1);
 const pageSize = 20;
 const rows = ref<WorkshopHost[]>([]);
@@ -43,7 +45,7 @@ const hhmmss = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', tim
 const dateTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
 
 function statusText(state: string) {
-  return { PENDING: '待接入', ONLINE: '在线' }[state] || state;
+  return stateLabels[state] || state;
 }
 
 function formatHeartbeat(host: WorkshopHost) {
@@ -166,7 +168,7 @@ async function save() {
     else formError.value = payload?.message || '登记失败，请稍后重试。';
     return;
   }
-  registeredHost.value = { ...input, hostId: data.hostId, code: data.code, state: 'PENDING', lastHeartbeatAt: null };
+  registeredHost.value = { ...input, hostId: data.hostId, code: data.code, state: 'PENDING', lastHeartbeatAt: null, recoveryHeartbeatCount: 0, activeAlertIds: [] };
   credential.value = data.ingestToken;
   copied.value = false;
   copyMessage.value = '';
@@ -271,8 +273,10 @@ onUnmounted(() => {
             <NTag :type="selected.state === 'ONLINE' ? 'success' : 'warning'" :bordered="false">{{ statusText(selected.state) }}</NTag>
           </NDescriptionsItem>
           <NDescriptionsItem label="最近有效心跳（北京时间）">{{ formatHeartbeat(selected) }}</NDescriptionsItem>
+          <NDescriptionsItem v-if="selected.state === 'RECOVERING'" label="恢复进度">{{ selected.recoveryHeartbeatCount }} / 3 次有效心跳</NDescriptionsItem>
           <NDescriptionsItem label="所属产线">{{ selected.lineName }}</NDescriptionsItem>
         </NDescriptions>
+        <HostAlerts :key="selected.hostId" :host="selected" />
       </NDrawerContent>
     </NDrawer>
 

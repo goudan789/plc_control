@@ -6,7 +6,26 @@ export interface WorkshopHost {
   name: string;
   lineName: string;
   state: string;
+  recoveryHeartbeatCount: number;
+  activeAlertIds: string[];
   lastHeartbeatAt: string | null;
+}
+
+export interface HostAlert {
+  alertId: string;
+  status: 'ACTIVE' | 'RECOVERED';
+  detectedAt: string;
+  recoveredAt: string | null;
+  triggerEvidence: { lastHeartbeatAt: string };
+  recoveryEvidence: { heartbeatTimes: string[] };
+}
+
+export function fetchHostAlerts(hostId: string, page: number, signal: AbortSignal) {
+  return request<{ items: HostAlert[]; total: number }>({ url: '/alerts', params: { hostId, page, size: 5 }, signal });
+}
+
+export function fetchAlert(id: string, signal: AbortSignal) {
+  return request<HostAlert>({ url: `/alerts/${encodeURIComponent(id)}`, signal });
 }
 
 export interface HostInput {
