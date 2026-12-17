@@ -123,7 +123,7 @@ class Ingest {
                 .params(id,MonitorTime.utc(pulse.sentAt())).query(Integer.class).single() > 0)
             return recordReceipt(source, pulse, received, "OBSERVED_ONLY");
         monitoring.observeRecovery(kind,id, pulse.sessionId(), received);
-        String reset = kind == Signal.COLLECTOR ? ",unconfirmed=FALSE,resume_since=NULL" : "";
+        String reset = kind == Signal.COLLECTOR ? ",unconfirmed=FALSE" : "";
         db.sql("UPDATE " + kind.table + " SET last_heartbeat=?" + reset + " WHERE id=?")
                 .params(LocalDateTime.ofInstant(received, ZoneOffset.UTC), id).update();
         return recordReceipt(source, pulse, received, "ACCEPTED");

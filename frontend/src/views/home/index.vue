@@ -35,6 +35,7 @@ const formErrors = ref<Record<string, string>>({});
 const formError = ref('');
 const saving = ref(false);
 const credential = ref('');
+const credentialOwner = ref('');
 const registeredHost = ref<WorkshopHost | null>(null);
 const copied = ref(false);
 const confirmDismiss = ref(false);
@@ -182,6 +183,7 @@ async function save() {
     return;
   }
   registeredHost.value = parent ?? { ...input, collectorCount: 0, activeAlertCount: 0, hostId: data.hostId, code: data.code, state: 'PENDING', lastHeartbeatAt: null, recoveryHeartbeatCount: 0, activeAlertIds: [] };
+  credentialOwner.value = `${data.code} · ${input.name}`;
   credential.value = data.ingestToken;
   copied.value = false;
   copyMessage.value = '';
@@ -313,7 +315,7 @@ onUnmounted(() => {
     <NModal v-model:show="dialog" preset="card" :title="credential ? subjectLabel + '已登记' : '登记' + subjectLabel"
       :style="{ width: 'min(480px, calc(100vw - 32px))' }" :mask-closable="false" :close-on-esc="!credential && !saving"
       :closable="!credential && !saving">
-      <NForm v-if="!credential" :model="draft" @submit.prevent="save">
+      <NForm v-if="!credential" :disabled="saving" :model="draft" @submit.prevent="save">
         <NFormItem  :label="subjectLabel + '编码'" label-for="host-code" :validation-status="formErrors.code ? 'error' : undefined" :feedback="formErrors.code">
           <NInput v-model:value="draft.code" :maxlength="32" placeholder="如 IPC-01" :input-props="{ id: 'host-code', required: true }" />
         </NFormItem>
@@ -331,7 +333,7 @@ onUnmounted(() => {
       </NForm>
 
       <NSpace v-else vertical :size="14">
-        <span>{{ draft.code.trim().toUpperCase() }} · {{ draft.name.trim() }} · 待接入</span>
+        <span>{{ credentialOwner }} · 待接入</span>
         <div class="credential-field">
           <label for="workshop-token">上报凭据（仅本次显示）</label>
           <input id="workshop-token" ref="tokenInput" :value="credential" readonly @focus="tokenInput?.select()">

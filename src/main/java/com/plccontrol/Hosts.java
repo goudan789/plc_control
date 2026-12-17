@@ -84,7 +84,7 @@ class Hosts {
         return db.sql("""
                 SELECT c.*, a.id AS alert_id,a.first_at,a.second_at,
                    CASE WHEN c.last_heartbeat IS NULL THEN 'PENDING' WHEN c.unconfirmed THEN 'UNCONFIRMED'
-                        WHEN c.resume_since IS NOT NULL THEN 'RESUMING' WHEN a.id IS NULL THEN 'ONLINE'
+                        WHEN c.resume_since>c.last_heartbeat THEN 'RESUMING' WHEN a.id IS NULL THEN 'ONLINE'
                         WHEN a.first_at IS NULL THEN 'OFFLINE' ELSE 'RECOVERING' END AS state
                 FROM collector c LEFT JOIN collector_alert a ON a.active_collector=c.id
                 WHERE c.host_id=? ORDER BY c.code
@@ -93,7 +93,7 @@ class Hosts {
                     var alert = rs.getString("alert_id");
                     return new Collector(rs.getString("id"),rs.getString("code"),rs.getString("name"),rs.getString("state"),
                             last == null ? null : last.toInstant(ZoneOffset.UTC),
-                            rs.getObject("second_at") != null ? 2 : rs.getObject("first_at") != null ? 1 : 0,
+                            recoveryCount(rs),
                             alert == null ? List.of() : List.of(alert),List.of());
                 }).list();
     }
@@ -112,12 +112,16 @@ class Hosts {
               (SELECT COUNT(*) FROM collector c WHERE c.host_id=h.id) AS collector_count,
               (SELECT COUNT(*) FROM collector c JOIN collector_alert ca ON ca.active_collector=c.id WHERE c.host_id=h.id) AS child_alert_count,
             """ + STATE + " AS state";
+    private static int recoveryCount(java.sql.ResultSet rs) throws java.sql.SQLException {
+        return rs.getObject("second_at") != null ? 2 : rs.getObject("first_at") != null ? 1 : 0;
+    }
+
     private static final RowMapper<Host> ROW = (rs, index) -> {
         var time = rs.getObject("last_heartbeat", LocalDateTime.class);
         return new Host(rs.getString("id"), rs.getString("code"), rs.getString("name"), rs.getString("line_name"),
                 rs.getString("state"), time == null ? null : time.toInstant(ZoneOffset.UTC),
                 rs.getInt("collector_count"), rs.getInt("child_alert_count") + (rs.getString("alert_id") == null ? 0 : 1),
-                rs.getObject("second_at") != null ? 2 : rs.getObject("first_at") != null ? 1 : 0,
+                recoveryCount(rs),
                 List.of(), rs.getString("alert_id") == null ? List.of() : List.of(rs.getString("alert_id")));
     };
 

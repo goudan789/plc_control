@@ -226,6 +226,32 @@ class HostApiTest {
         } finally { TimeConfig.fixed = null; }
     }
 
+    @Test
+    void resumedCollectorRejectsDelayedEvidenceEvenAfterFirstNewHeartbeat() {
+        var host = connectHost();
+        var child = collector(host,"A");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            TimeConfig.fixed = base;
+            pulse(host,1); pulse(child,1);
+            TimeConfig.fixed = base.plusSeconds(20);
+            monitoring.scan();
+            pulse(host,2);
+            TimeConfig.fixed = base.plusSeconds(25);
+            pulse(host,3);
+            TimeConfig.fixed = base.plusSeconds(30);
+            pulse(host,4);
+            TimeConfig.fixed = base.plusSeconds(31);
+            pulse(child,2);
+            TimeConfig.fixed = base.plusSeconds(34);
+            var late = request(HttpMethod.POST,"/ingest/heartbeats",child.token(),
+                    Map.of("seq",3,"sessionId",child.id(),"sentAt",base.plusSeconds(29)),200);
+            assertThat(late.path("heartbeatResult").asText()).isEqualTo("OBSERVED_ONLY");
+            var detail = request(HttpMethod.GET,host.hostPath(),host.admin(),null,200);
+            assertThat(Instant.parse(detail.at("/collectors/0/lastHeartbeatAt").asText())).isEqualTo(base.plusSeconds(31));
+        } finally { TimeConfig.fixed = null; }
+    }
+
     private ConnectedHost collector(ConnectedHost host, String code) {
         var registration = request(HttpMethod.POST, host.hostPath() + "/collectors", host.admin(),
                 Map.of("code", code, "name", "采集程序 " + code), 201);
@@ -236,7 +262,7 @@ class HostApiTest {
     }
 
     @Test
-    void collectorsAreIndependentButSimultaneousLossPrioritizesHost() {
+    void collectorsAreIndependentButSimultaneousLossPrioritizesHost() throws Exception {
         var host = connectHost();
         var a = collector(host,"A");
         var b = collector(host,"B");
@@ -250,7 +276,18 @@ class HostApiTest {
             request(HttpMethod.POST, "/ingest/heartbeats", a.token(),
                     Map.of("sessionId",b.id(),"sentAt",TimeConfig.fixed,"seq",2),403);
             TimeConfig.fixed = base.plusSeconds(20);
-            monitoring.scan();
+            try (var other = secondServer()) {
+                var gate = new CyclicBarrier(2);
+                var pool = Executors.newFixedThreadPool(2);
+                try {
+                    var scans = List.of(monitoring,other.getBean(HostMonitoring.class)).stream().map(scanner ->
+                            pool.submit(() -> { gate.await(10,TimeUnit.SECONDS); scanner.scan(); return true; })).toList();
+                    for (var scan : scans) scan.get(30,TimeUnit.SECONDS);
+                } finally { pool.shutdownNow(); }
+            }
+            var history = request(HttpMethod.GET,"/alerts?hostId="+host.hostPath().substring(7),viewer,null,200);
+            assertThat(history.path("total").asInt()).isOne();
+            assertThat(history.at("/items/0/type").asText()).isEqualTo("COLLECTOR_HEARTBEAT_LOST");
             var detail = request(HttpMethod.GET,host.hostPath(),viewer,null,200);
             assertThat(detail.at("/host/state").asText()).isEqualTo("ONLINE");
             assertThat(detail.at("/collectors/0/state").asText()).isEqualTo("ONLINE");

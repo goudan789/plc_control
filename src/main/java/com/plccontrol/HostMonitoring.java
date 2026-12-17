@@ -34,7 +34,7 @@ class HostMonitoring {
                    OR EXISTS (SELECT 1 FROM collector c LEFT JOIN collector_alert ca ON ca.active_collector=c.id
                               WHERE c.host_id=h.id AND (
                                  (c.last_heartbeat<=? AND c.unconfirmed=FALSE AND (c.resume_since IS NULL OR c.resume_since<=?)
-                                  AND (ca.id IS NULL OR a.id IS NOT NULL OR c.resume_since IS NOT NULL))
+                                  AND (ca.id IS NULL OR a.id IS NOT NULL OR c.resume_since>c.last_heartbeat))
                                  OR COALESCE(ca.second_at,ca.first_at) < ?))
                 ORDER BY h.id
                 """).params(MonitorTime.utc(snapshot.minus(OFFLINE_AFTER)), MonitorTime.utc(snapshot.minus(MAX_RECOVERY_INTERVAL)),
@@ -64,15 +64,17 @@ class HostMonitoring {
             if (blocked && !row.last().isAfter(cutoff)) {
                 db.sql("UPDATE collector SET unconfirmed=TRUE,resume_since=NULL WHERE id=?").param(id).update();
                 resetRecovery(Signal.COLLECTOR,id);
-            } else if (row.resume() == null || !row.resume().isAfter(cutoff)) {
+            } else if (!row.waitingForReport() || !row.resume().isAfter(cutoff)) {
                 detect(Signal.COLLECTOR,id,row.last().toInstant(ZoneOffset.UTC),now);
-                if (row.resume() != null)
+                if (row.waitingForReport())
                     db.sql("UPDATE collector SET resume_since=NULL WHERE id=?").param(id).update();
             }
         }
     }
 
-    private record CollectorTimes(String id, LocalDateTime last, LocalDateTime resume) {}
+    private record CollectorTimes(String id, LocalDateTime last, LocalDateTime resume) {
+        boolean waitingForReport() { return resume != null && resume.isAfter(last); }
+    }
 
     private Optional<HostAlert> activeAlert(Signal kind,String id) {
         return db.sql("SELECT *, " + kind.key + " AS subject_id FROM " + kind.alerts + " WHERE " + kind.active + "=? AND alert_type=?")
