@@ -362,6 +362,31 @@ class HostApiTest {
         } finally { TimeConfig.fixed = null; }
     }
 
+    @Test
+    void sampleReplayChecksFullPayloadAndNewSessionCanRestartItsSampleSequence() {
+        var host = connectHost();
+        var child = collector(host, "A");
+        var base = Instant.now().plusSeconds(1).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            TimeConfig.fixed = base;
+            pulse(host, 1);
+            assertThat(sample(child, 1, 50, base, "LIVE").path("progressResult").asText()).isEqualTo("ADVANCED");
+            var replay = sample(child, 1, 50, base, "LIVE");
+            assertThat(replay.path("heartbeatResult").asText()).isEqualTo("DUPLICATE");
+            assertThat(replay.path("progressResult").asText()).isEqualTo("NOT_EVALUATED");
+            var conflict = request(HttpMethod.POST, "/ingest/heartbeats", child.token(),
+                    Map.of("sessionId",child.id(),"seq",1,"sentAt",base,
+                            "progress",Map.of("sampleSeq",51,"sampledAt",base,"kind","LIVE")),409);
+            assertThat(conflict.path("code").asText()).isEqualTo("SEQUENCE_REUSED");
+            TimeConfig.fixed = base.plusSeconds(5);
+            var opened = request(HttpMethod.POST, "/ingest/sessions", child.token(),
+                    Map.of("startupId", UUID.randomUUID(), "startedAt", TimeConfig.fixed), 201);
+            var restarted = new ConnectedHost(child.admin(), child.hostPath(), child.token(), opened.path("sessionId").asText());
+            assertThat(sample(restarted, 1, 1, base, "LIVE").path("progressResult").asText()).isEqualTo("STALE");
+            assertThat(sample(restarted, 2, 1, TimeConfig.fixed, "LIVE").path("progressResult").asText()).isEqualTo("ADVANCED");
+        } finally { TimeConfig.fixed = null; }
+    }
+
     private JsonNode sample(ConnectedHost source, long seq, long sampleSeq, Instant sampledAt, String kind) {
         return request(HttpMethod.POST, "/ingest/heartbeats", source.token(),
                 Map.of("sessionId", source.id(), "seq", seq, "sentAt", TimeConfig.fixed,
