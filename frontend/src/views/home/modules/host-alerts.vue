@@ -51,21 +51,30 @@ function select(id: string) {
 
 <template>
   <section class="mt-20px">
-    <h3 class="mb-8px font-600">失联告警</h3>
+    <h3 class="mb-8px font-600">监控告警</h3>
     <div v-if="error" role="alert">{{ error }} <NButton text @click="refresh">重试</NButton></div>
     <div v-else-if="loading">正在读取告警…</div>
-    <div v-else-if="!rows.length">暂无失联记录</div>
+    <div v-else-if="!rows.length">暂无告警记录</div>
     <NList v-if="rows.length">
       <NListItem v-for="alert in rows" :key="alert.alertId">
         <NButton text type="primary" @click="select(alert.alertId)">
-          {{ alert.subjectType === 'HOST' ? '主机' : props.collectors.find(c => c.collectorId === alert.subjectId)?.code || '采集程序' }} · {{ stamp(alert.detectedAt) }} · {{ alert.status === 'ACTIVE' ? '活动告警' : '已恢复' }}
+          {{ alert.subjectType === 'HOST' ? '主机' : props.collectors.find(c => c.collectorId === alert.subjectId)?.code || '采集程序' }} · {{ alert.type === 'DATA_STALE' ? '数据停更' : '心跳失联' }} · {{ stamp(alert.detectedAt) }} · {{ alert.status === 'ACTIVE' ? '活动告警' : '已恢复' }}
         </NButton>
         <NDescriptions v-if="detail && detail.alertId === alert.alertId" class="mt-8px" :column="1" bordered label-placement="top">
           <NDescriptionsItem label="告警编号">{{ detail.alertId }}</NDescriptionsItem>
-          <NDescriptionsItem label="最后有效上报（北京时间）">{{ stamp(detail.triggerEvidence.lastHeartbeatAt) }}</NDescriptionsItem>
+          <NDescriptionsItem v-if="detail.triggerEvidence.lastHeartbeatAt" label="最后有效上报（北京时间）">{{ stamp(detail.triggerEvidence.lastHeartbeatAt) }}</NDescriptionsItem>
+          <template v-if="detail.type === 'DATA_STALE'">
+            <NDescriptionsItem v-if="detail.triggerEvidence.baselineAt" label="停更计时起点">{{ stamp(detail.triggerEvidence.baselineAt) }}</NDescriptionsItem>
+            <NDescriptionsItem label="停更前最近实时采样">{{ detail.triggerEvidence.lastLiveSampledAt ? stamp(detail.triggerEvidence.lastLiveSampledAt) : '尚无实时样本' }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="detail.triggerEvidence.lastLiveReceivedAt" label="停更前平台接收">{{ stamp(detail.triggerEvidence.lastLiveReceivedAt) }}</NDescriptionsItem>
+          </template>
           <NDescriptionsItem label="平台发现时间">{{ stamp(detail.detectedAt) }}</NDescriptionsItem>
           <NDescriptionsItem label="持续时长">{{ duration(detail) }}</NDescriptionsItem>
-          <NDescriptionsItem label="恢复心跳">{{ detail.recoveryEvidence.heartbeatTimes.map(stamp).join('、') || '尚无恢复证据' }}</NDescriptionsItem>
+          <template v-if="detail.type === 'DATA_STALE'">
+            <NDescriptionsItem label="恢复样本">{{ detail.recoveryEvidence.sampledAt ? '序号 ' + detail.recoveryEvidence.sampleSeq + ' · ' + stamp(detail.recoveryEvidence.sampledAt) : '等待新实时样本' }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="detail.recoveryEvidence.receivedAt" label="恢复样本接收">{{ stamp(detail.recoveryEvidence.receivedAt) }}</NDescriptionsItem>
+          </template>
+          <NDescriptionsItem v-else label="恢复心跳">{{ detail.recoveryEvidence.heartbeatTimes?.map(stamp).join('、') || '尚无恢复证据' }}</NDescriptionsItem>
           <NDescriptionsItem label="确认恢复时间">{{ detail.recoveredAt ? stamp(detail.recoveredAt) : '等待恢复' }}</NDescriptionsItem>
         </NDescriptions>
       </NListItem>

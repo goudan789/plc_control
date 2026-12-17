@@ -78,23 +78,39 @@ class Hosts {
     }
 
     record Collector(String collectorId,String code,String name,String state,Instant lastHeartbeatAt,
-                     int recoveryHeartbeatCount,List<String> activeAlertIds,List<String> effectivePauses) {}
+                     int recoveryHeartbeatCount,List<String> activeAlertIds,List<String> effectivePauses,
+                     String dataState, Instant lastLiveSampledAt, Instant lastLiveReceivedAt) {}
 
     private List<Collector> collectors(UUID hostId) {
         return db.sql("""
                 SELECT c.*, a.id AS alert_id,a.first_at,a.second_at,
+                       da.id AS data_alert_id,s.sampled_at,s.received_at,
                    CASE WHEN c.last_heartbeat IS NULL THEN 'PENDING' WHEN c.unconfirmed THEN 'UNCONFIRMED'
                         WHEN c.resume_since>c.last_heartbeat THEN 'RESUMING' WHEN a.id IS NULL THEN 'ONLINE'
                         WHEN a.first_at IS NULL THEN 'OFFLINE' ELSE 'RECOVERING' END AS state
                 FROM collector c LEFT JOIN collector_alert a ON a.active_collector=c.id
+                LEFT JOIN collector_sampling s ON s.collector_id=c.id
+                LEFT JOIN data_stale_alert da ON da.active_collector=c.id
                 WHERE c.host_id=? ORDER BY c.code
                 """).param(hostId.toString()).query((rs,n) -> {
                     var last = rs.getObject("last_heartbeat",LocalDateTime.class);
-                    var alert = rs.getString("alert_id");
-                    return new Collector(rs.getString("id"),rs.getString("code"),rs.getString("name"),rs.getString("state"),
+                    var heartbeatAlert = rs.getString("alert_id");
+                    var dataAlert = rs.getString("data_alert_id");
+                    String state = rs.getString("state");
+                    var sampledAt = rs.getObject("sampled_at",LocalDateTime.class);
+                    var receivedAt = rs.getObject("received_at",LocalDateTime.class);
+                    String dataState = switch (state) {
+                        case "PENDING" -> "PENDING";
+                        case "ONLINE" -> dataAlert != null ? "STALE" : sampledAt == null ? "PENDING" : "FRESH";
+                        default -> "UNOBSERVABLE";
+                    };
+                    return new Collector(rs.getString("id"),rs.getString("code"),rs.getString("name"),state,
                             last == null ? null : last.toInstant(ZoneOffset.UTC),
                             recoveryCount(rs),
-                            alert == null ? List.of() : List.of(alert),List.of());
+                            java.util.stream.Stream.of(heartbeatAlert,dataAlert).filter(Objects::nonNull).toList(), List.of(),
+                            dataState,
+                            sampledAt == null ? null : sampledAt.toInstant(ZoneOffset.UTC),
+                            receivedAt == null ? null : receivedAt.toInstant(ZoneOffset.UTC));
                 }).list();
     }
 
@@ -111,6 +127,7 @@ class Hosts {
             SELECT h.*,a.id AS alert_id,a.first_at,a.second_at,
               (SELECT COUNT(*) FROM collector c WHERE c.host_id=h.id) AS collector_count,
               (SELECT COUNT(*) FROM collector c JOIN collector_alert ca ON ca.active_collector=c.id WHERE c.host_id=h.id) AS child_alert_count,
+              (SELECT COUNT(*) FROM collector c JOIN data_stale_alert da ON da.active_collector=c.id WHERE c.host_id=h.id) AS data_alert_count,
             """ + STATE + " AS state";
     private static int recoveryCount(java.sql.ResultSet rs) throws java.sql.SQLException {
         return rs.getObject("second_at") != null ? 2 : rs.getObject("first_at") != null ? 1 : 0;
@@ -120,7 +137,7 @@ class Hosts {
         var time = rs.getObject("last_heartbeat", LocalDateTime.class);
         return new Host(rs.getString("id"), rs.getString("code"), rs.getString("name"), rs.getString("line_name"),
                 rs.getString("state"), time == null ? null : time.toInstant(ZoneOffset.UTC),
-                rs.getInt("collector_count"), rs.getInt("child_alert_count") + (rs.getString("alert_id") == null ? 0 : 1),
+                rs.getInt("collector_count"), rs.getInt("child_alert_count") + rs.getInt("data_alert_count") + (rs.getString("alert_id") == null ? 0 : 1),
                 recoveryCount(rs),
                 List.of(), rs.getString("alert_id") == null ? List.of() : List.of(rs.getString("alert_id")));
     };

@@ -15,6 +15,9 @@ export interface WorkshopHost {
 
 export interface Collector {
   collectorId: string;
+  dataState: 'PENDING' | 'FRESH' | 'STALE' | 'UNOBSERVABLE' | 'PAUSED';
+  lastLiveSampledAt: string | null;
+  lastLiveReceivedAt: string | null;
   code: string;
   name: string;
   state: string;
@@ -30,14 +33,25 @@ export function registerCollector(hostId: string, data: Pick<HostInput, 'code' |
 }
 
 export interface HostAlert {
+  type: 'HOST_HEARTBEAT_LOST' | 'COLLECTOR_HEARTBEAT_LOST' | 'DATA_STALE';
   subjectId: string;
   subjectType: 'HOST' | 'COLLECTOR';
   alertId: string;
   status: 'ACTIVE' | 'RECOVERED';
   detectedAt: string;
   recoveredAt: string | null;
-  triggerEvidence: { lastHeartbeatAt: string };
-  recoveryEvidence: { heartbeatTimes: string[] };
+  triggerEvidence: {
+    lastHeartbeatAt?: string;
+    baselineAt?: string;
+    lastLiveSampledAt?: string | null;
+    lastLiveReceivedAt?: string | null;
+  };
+  recoveryEvidence: {
+    heartbeatTimes?: string[];
+    sampleSeq?: number;
+    sampledAt?: string;
+    receivedAt?: string;
+  };
 }
 
 export function fetchHostAlerts(hostId: string, page: number, signal: AbortSignal) {

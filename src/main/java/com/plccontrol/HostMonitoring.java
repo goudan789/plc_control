@@ -17,11 +17,13 @@ class HostMonitoring {
     private final JdbcClient db;
     private final MonitorTime time;
     private final TransactionTemplate transactions;
+    private final Sampling sampling;
 
-    HostMonitoring(JdbcClient db, MonitorTime time, TransactionTemplate transactions) {
+    HostMonitoring(JdbcClient db, MonitorTime time, TransactionTemplate transactions, Sampling sampling) {
         this.db = db;
         this.time = time;
         this.transactions = transactions;
+        this.sampling = sampling;
     }
 
     // Ingestion and scanning both serialize on host.id before reading signal or alert state.
@@ -29,18 +31,25 @@ class HostMonitoring {
         Instant snapshot = time.now();
         var ids = db.sql("""
                 SELECT h.id FROM host h LEFT JOIN host_alert a ON a.active_host=h.id
-                WHERE (a.id IS NULL AND h.last_heartbeat <= ?)
-                   OR (a.first_at IS NOT NULL AND COALESCE(a.second_at,a.first_at) < ?)
+                WHERE (a.id IS NULL AND h.last_heartbeat <= :offline)
+                   OR (a.first_at IS NOT NULL AND COALESCE(a.second_at,a.first_at) < :expired)
                    OR EXISTS (SELECT 1 FROM collector c LEFT JOIN collector_alert ca ON ca.active_collector=c.id
                               WHERE c.host_id=h.id AND (
-                                 (c.last_heartbeat<=? AND c.unconfirmed=FALSE AND (c.resume_since IS NULL OR c.resume_since<=?)
+                                 (c.last_heartbeat<=:offline AND c.unconfirmed=FALSE AND (c.resume_since IS NULL OR c.resume_since<=:offline)
                                   AND (ca.id IS NULL OR a.id IS NOT NULL OR c.resume_since>c.last_heartbeat))
-                                 OR COALESCE(ca.second_at,ca.first_at) < ?))
+                                 OR COALESCE(ca.second_at,ca.first_at) < :expired))
+                   OR EXISTS (SELECT 1 FROM collector c JOIN collector_sampling s ON s.collector_id=c.id
+                              LEFT JOIN collector_alert ca ON ca.active_collector=c.id
+                              LEFT JOIN data_stale_alert da ON da.active_collector=c.id
+                              WHERE c.host_id=h.id AND c.last_heartbeat>:offline AND NOT c.unconfirmed
+                                AND ca.id IS NULL AND da.id IS NULL
+                                AND (c.resume_since IS NULL OR c.resume_since<=c.last_heartbeat)
+                                AND GREATEST(s.online_since,COALESCE(s.received_at,s.online_since),
+                                             COALESCE(s.resume_at,s.online_since))<=:stale)
                 ORDER BY h.id
-                """).params(MonitorTime.utc(snapshot.minus(OFFLINE_AFTER)), MonitorTime.utc(snapshot.minus(MAX_RECOVERY_INTERVAL)),
-                        MonitorTime.utc(snapshot.minus(OFFLINE_AFTER)),MonitorTime.utc(snapshot.minus(OFFLINE_AFTER)),
-                        MonitorTime.utc(snapshot.minus(MAX_RECOVERY_INTERVAL)))
-                .query(String.class).list();
+                """).param("offline", MonitorTime.utc(snapshot.minus(OFFLINE_AFTER)))
+                .param("expired", MonitorTime.utc(snapshot.minus(MAX_RECOVERY_INTERVAL)))
+                .param("stale", MonitorTime.utc(snapshot.minus(Sampling.STALE_AFTER))).query(String.class).list();
         for (var id : ids) {
             transactions.executeWithoutResult(status -> {
                 var locked = db.sql("SELECT id FROM host WHERE id=? FOR UPDATE SKIP LOCKED").param(id).query(String.class).optional();
@@ -69,6 +78,7 @@ class HostMonitoring {
                 if (row.waitingForReport())
                     db.sql("UPDATE collector SET resume_since=NULL WHERE id=?").param(id).update();
             }
+            if (row.last().isAfter(cutoff) && sampling.online(id)) sampling.detect(id, now);
         }
     }
 
@@ -115,6 +125,7 @@ class HostMonitoring {
             String field = alert.secondAt() == null ? "second_at" : "recovered_at";
             db.sql("UPDATE " + kind.alerts + " SET " + field + "=? WHERE id=?").params(received, alert.id()).update();
             if (kind == Signal.HOST && alert.secondAt() != null) {
+                sampling.openRecoveryWindows(subject, received);
                 db.sql("UPDATE collector SET unconfirmed=FALSE,resume_since=? WHERE host_id=? AND unconfirmed=TRUE")
                         .params(received,subject).update();
             }

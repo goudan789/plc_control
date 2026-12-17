@@ -11,7 +11,7 @@ record HostAlert(String id, String subjectId, String type, Instant lastValidAt, 
                     timestamp(rs,"detected_at"), rs.getString("recovery_session"), timestamp(rs,"first_at"),
                     timestamp(rs,"second_at"), timestamp(rs,"recovered_at"));
 
-    private static Instant timestamp(java.sql.ResultSet rs, String field) throws java.sql.SQLException {
+    static Instant timestamp(java.sql.ResultSet rs, String field) throws java.sql.SQLException {
         var value = rs.getObject(field, LocalDateTime.class);
         return value == null ? null : value.toInstant(ZoneOffset.UTC);
     }
@@ -25,8 +25,8 @@ record HostAlert(String id, String subjectId, String type, Instant lastValidAt, 
         result.put("subjectId", subjectId);
         result.put("detectedAt", detectedAt);
         result.put("recoveredAt", recoveredAt);
-        result.put("triggerEvidence", Map.of("lastHeartbeatAt", lastValidAt));
-        var times = java.util.stream.Stream.of(firstAt, secondAt, recoveredAt).filter(Objects::nonNull).toList();
+        if (lastValidAt != null) result.put("triggerEvidence", Map.of("lastHeartbeatAt", lastValidAt));
+        var times = java.util.stream.Stream.of(firstAt, secondAt, lastValidAt == null ? null : recoveredAt).filter(Objects::nonNull).toList();
         result.put("recoveryEvidence", times.isEmpty() ? Map.of("heartbeatTimes", times)
                 : Map.of("heartbeatTimes", times, "sessionId", recoverySession));
         result.put("pauseIds", List.of());

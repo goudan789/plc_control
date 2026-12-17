@@ -27,6 +27,9 @@ const showDrawer = ref(false);
 const detailError = ref('');
 
 const collectors = ref<Collector[]>([]);
+const dataLabels: Record<Collector['dataState'], string> = {
+  PENDING: '待采样', FRESH: '更新中', STALE: '数据停更', UNOBSERVABLE: '待确认', PAUSED: '监控暂停'
+};
 const registrationParent = ref<WorkshopHost | null>(null);
 const subjectLabel = computed(() => registrationParent.value ? '采集程序' : '工控机');
 const dialog = ref(false);
@@ -304,6 +307,12 @@ onUnmounted(() => {
                 <NTag :type="c.state === 'ONLINE' ? 'success' : 'warning'">{{ statusText(c.state) }}</NTag>
               </div>
               <div class="refresh-note">最近有效心跳（北京时间） {{ formatHeartbeat(c) }}</div>
+              <div class="mt-6px flex items-center gap-8px">
+                <span>业务数据</span>
+                <NTag size="small" :type="c.dataState === 'STALE' ? 'error' : 'default'">{{ dataLabels[c.dataState] }}</NTag>
+              </div>
+              <div class="refresh-note">最近实时采样（北京时间） {{ c.lastLiveSampledAt ? dateTime.format(new Date(c.lastLiveSampledAt)) : '尚无实时样本' }}</div>
+              <div v-if="c.lastLiveReceivedAt" class="refresh-note">平台接收 {{ dateTime.format(new Date(c.lastLiveReceivedAt)) }}</div>
               <div v-if="c.state === 'RECOVERING'">恢复进度 {{ c.recoveryHeartbeatCount }} / 3</div>
             </NListItem>
           </NList>

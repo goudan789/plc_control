@@ -10,12 +10,37 @@ import org.springframework.web.bind.annotation.*;
 class Alerts {
     private static final String ALL_ALERTS = """
              FROM (SELECT id,host_id,host_id AS subject_id,alert_type,last_valid_at,detected_at,recovered_at,
-                          recovery_session,first_at,second_at FROM host_alert
+                          recovery_session,first_at,second_at,NULL AS sample_baseline,
+                          NULL AS last_sampled_at,NULL AS last_received_at,NULL AS recovery_sample_seq,
+                          NULL AS recovery_sampled_at,NULL AS recovery_received_at FROM host_alert
                    UNION ALL
                    SELECT a.id,c.host_id,c.id,a.alert_type,a.last_valid_at,a.detected_at,a.recovered_at,
-                          a.recovery_session,a.first_at,a.second_at FROM collector_alert a JOIN collector c ON c.id=a.collector_id
+                          a.recovery_session,a.first_at,a.second_at,NULL,NULL,NULL,NULL,NULL,NULL
+                          FROM collector_alert a JOIN collector c ON c.id=a.collector_id
+                   UNION ALL
+                   SELECT a.id,c.host_id,c.id,'DATA_STALE',NULL,a.detected_at,a.recovered_at,
+                          a.recovery_session,NULL,NULL,a.baseline_at,a.last_sampled_at,a.last_received_at,
+                          a.recovery_sample_seq,a.recovery_sampled_at,a.recovery_received_at
+                          FROM data_stale_alert a JOIN collector c ON c.id=a.collector_id
              ) alerts
             """;
+    private static final org.springframework.jdbc.core.RowMapper<Map<String,Object>> ALERT_DETAILS = (rs, row) -> {
+        var details = HostAlert.ROW.mapRow(rs, row).details();
+        if (Sampling.ALERT_TYPE.equals(rs.getString("alert_type"))) {
+            var trigger = new LinkedHashMap<String,Object>();
+            trigger.put("baselineAt", HostAlert.timestamp(rs, "sample_baseline"));
+            trigger.put("lastLiveSampledAt", HostAlert.timestamp(rs, "last_sampled_at"));
+            trigger.put("lastLiveReceivedAt", HostAlert.timestamp(rs, "last_received_at"));
+            details.put("triggerEvidence", trigger);
+            Instant sampledAt = HostAlert.timestamp(rs, "recovery_sampled_at");
+            details.put("recoveryEvidence", sampledAt == null ? Map.of() : Map.of(
+                    "sampleSeq", rs.getLong("recovery_sample_seq"), "sampledAt", sampledAt,
+                    "receivedAt", HostAlert.timestamp(rs, "recovery_received_at"),
+                    "sessionId", rs.getString("recovery_session")));
+        }
+        return details;
+    };
+
     private final JdbcClient db;
     private final Access access;
 
@@ -28,8 +53,8 @@ class Alerts {
     Map<String,Object> detail(@RequestHeader(value="Authorization",required=false) String header,
                               @PathVariable UUID alertId) {
         access.role(header);
-        return db.sql("SELECT *" + ALL_ALERTS + " WHERE id=?").param(alertId.toString()).query(HostAlert.ROW)
-                .optional().orElseThrow(() -> new ApiError(404,"NOT_FOUND","未找到告警")).details();
+        return db.sql("SELECT *" + ALL_ALERTS + " WHERE id=?").param(alertId.toString()).query(ALERT_DETAILS)
+                .optional().orElseThrow(() -> new ApiError(404,"NOT_FOUND","未找到告警"));
     }
 
     @GetMapping
@@ -55,7 +80,7 @@ class Alerts {
         long total = db.sql("SELECT COUNT(*)" + where).params(params).query(Long.class).single();
         var items = db.sql("SELECT *" + where + " ORDER BY detected_at DESC,id DESC LIMIT :size OFFSET :offset")
                 .params(params).param("size",size).param("offset",(page-1L)*size)
-                .query(HostAlert.ROW).list().stream().map(HostAlert::details).toList();
+                .query(ALERT_DETAILS).list();
         return Map.of("items",items,"total",total,"size",size,"page",page);
     }
 }

@@ -122,3 +122,53 @@ CREATE TABLE IF NOT EXISTS collector_replaced (
     PRIMARY KEY (collector_id, startup_id),
     FOREIGN KEY (collector_id) REFERENCES collector(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS collector_sampling (
+    collector_id CHAR(36) PRIMARY KEY,
+    online_since DATETIME(6) NOT NULL,
+    resume_at DATETIME(6),
+    sample_session CHAR(36),
+    sample_seq BIGINT,
+    sampled_at DATETIME(6),
+    received_at DATETIME(6),
+    FOREIGN KEY (collector_id) REFERENCES collector(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT IGNORE INTO collector_sampling(collector_id, online_since)
+SELECT c.id, COALESCE((SELECT MIN(r.received_at) FROM collector_receipt r
+                      WHERE r.collector_id=c.id AND r.result='ACCEPTED'), c.last_heartbeat)
+FROM collector c LEFT JOIN collector_sampling s ON s.collector_id=c.id
+WHERE c.last_heartbeat IS NOT NULL AND s.collector_id IS NULL;
+
+CREATE TABLE IF NOT EXISTS sample_receipt (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    collector_id CHAR(36) NOT NULL,
+    session_id CHAR(36) NOT NULL,
+    heartbeat_seq BIGINT NOT NULL,
+    sample_seq BIGINT NOT NULL,
+    sampled_at VARCHAR(40) NOT NULL,
+    sample_kind VARCHAR(8) NOT NULL,
+    received_at DATETIME(6) NOT NULL,
+    result VARCHAR(20) NOT NULL,
+    new_packet BOOLEAN NOT NULL,
+    FOREIGN KEY (collector_id) REFERENCES collector(id),
+    INDEX packet (session_id, heartbeat_seq, new_packet)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS data_stale_alert (
+    id CHAR(36) PRIMARY KEY,
+    collector_id CHAR(36) NOT NULL,
+    detected_at DATETIME(6) NOT NULL,
+    baseline_at DATETIME(6) NOT NULL,
+    last_sampled_at DATETIME(6),
+    last_received_at DATETIME(6),
+    recovered_at DATETIME(6),
+    recovery_sample_seq BIGINT,
+    recovery_sampled_at DATETIME(6),
+    recovery_received_at DATETIME(6),
+    recovery_session CHAR(36),
+    active_collector CHAR(36) GENERATED ALWAYS AS (IF(recovered_at IS NULL, collector_id, NULL)) STORED,
+    FOREIGN KEY (collector_id) REFERENCES collector(id),
+    UNIQUE KEY active_alert (active_collector),
+    INDEX collector_history (collector_id, detected_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

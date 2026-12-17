@@ -18,16 +18,20 @@ class Ingest {
 
     private final MonitorTime time;
     private final HostMonitoring monitoring;
+    private final Sampling sampling;
 
-    Ingest(JdbcClient db, MonitorTime time, HostMonitoring monitoring) {
+    Ingest(JdbcClient db, MonitorTime time, HostMonitoring monitoring, Sampling sampling) {
         this.time = time;
         this.monitoring = monitoring;
+        this.sampling = sampling;
         this.db = db;
     }
 
     record Startup(@NotNull UUID startupId, @NotNull Instant startedAt) {}
     record Opened(String sessionId, Instant serverTime, int heartbeatIntervalSeconds) {}
-    record Pulse(@NotNull UUID sessionId, @Positive long seq, @NotNull Instant sentAt) {}
+    enum SampleKind { LIVE, BACKFILL }
+    record Progress(@Positive long sampleSeq, @NotNull Instant sampledAt, @NotNull SampleKind kind) {}
+    record Pulse(@NotNull UUID sessionId, @Positive long seq, @NotNull Instant sentAt, @Valid Progress progress) {}
     record Receipt(Instant serverTime, String heartbeatResult, String progressResult) {}
     private record Session(String sessionId, String startupId, String startedAt, long lastSeq, String lastSentAt) {}
 
@@ -108,10 +112,12 @@ class Ingest {
             }
             throw new ApiError(409, "SESSION_REPLACED", "会话已失效");
         }
+        if (kind == Signal.HOST && pulse.progress() != null) throw ApiError.field("progress", "只有采集程序可以上报采样进度");
         Instant received = time.now();
         if (pulse.seq() < session.lastSeq()) return recordReceipt(source, pulse, received, "STALE");
         if (pulse.seq() == session.lastSeq()) {
-            if (!pulse.sentAt().toString().equals(session.lastSentAt())) {
+            if (!pulse.sentAt().toString().equals(session.lastSentAt())
+                    || (kind == Signal.COLLECTOR && !sampling.sameProgress(pulse))) {
                 throw new ApiError(409, "SEQUENCE_REUSED", "心跳序号已用于其他报文");
             }
             return recordReceipt(source, pulse, received, "DUPLICATE");
@@ -122,18 +128,28 @@ class Ingest {
         if (kind == Signal.COLLECTOR && db.sql("SELECT COUNT(*) FROM collector WHERE id=? AND resume_since>?")
                 .params(id,MonitorTime.utc(pulse.sentAt())).query(Integer.class).single() > 0)
             return recordReceipt(source, pulse, received, "OBSERVED_ONLY");
+        boolean wasOnline = kind == Signal.COLLECTOR && sampling.online(id);
         monitoring.observeRecovery(kind,id, pulse.sessionId(), received);
         String reset = kind == Signal.COLLECTOR ? ",unconfirmed=FALSE" : "";
         db.sql("UPDATE " + kind.table + " SET last_heartbeat=?" + reset + " WHERE id=?")
                 .params(LocalDateTime.ofInstant(received, ZoneOffset.UTC), id).update();
-        return recordReceipt(source, pulse, received, "ACCEPTED");
+        String progressResult = kind == Signal.COLLECTOR ? sampling.accept(id, pulse, received, wasOnline) : "NO_PROGRESS";
+        return recordReceipt(source, pulse, received, "ACCEPTED", progressResult);
     }
 
     private Receipt recordReceipt(Source source, Pulse pulse, Instant received, String result) {
+        return recordReceipt(source, pulse, received, result, "NOT_EVALUATED");
+    }
+
+    private Receipt recordReceipt(Source source, Pulse pulse, Instant received, String result, String progressResult) {
         var kind = source.kind();
         db.sql("INSERT INTO " + kind.receipts + "(" + kind.key + ", session_id, seq, received_at, result) VALUES (?, ?, ?, ?, ?)")
                 .params(source.id(), pulse.sessionId().toString(), pulse.seq(),
                         LocalDateTime.ofInstant(received, ZoneOffset.UTC), result).update();
-        return new Receipt(received, result, "ACCEPTED".equals(result) ? "NO_PROGRESS" : "NOT_EVALUATED");
+        if (kind == Signal.COLLECTOR) {
+            sampling.receipt(source.id(), pulse, received, progressResult,
+                    "ACCEPTED".equals(result) || "OBSERVED_ONLY".equals(result));
+        }
+        return new Receipt(received, result, progressResult);
     }
 }
