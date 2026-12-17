@@ -198,6 +198,34 @@ class HostApiTest {
         } finally { TimeConfig.fixed = null; }
     }
 
+    @Test
+    void onlineCollectorKeepsItsDeadlineWhenHostRecoveryWinsAtTheSameInstant() {
+        var host = connectHost();
+        var child = collector(host,"A");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            TimeConfig.fixed = base;
+            pulse(host,1);
+            TimeConfig.fixed = base.plusSeconds(10);
+            pulse(child,1);
+            TimeConfig.fixed = base.plusSeconds(20);
+            monitoring.scan();
+            pulse(host,2);
+            TimeConfig.fixed = base.plusSeconds(25);
+            pulse(host,3);
+            TimeConfig.fixed = base.plusMillis(29999);
+            monitoring.scan();
+            assertThat(request(HttpMethod.GET,host.hostPath(),host.admin(),null,200)
+                    .at("/collectors/0/state").asText()).isEqualTo("ONLINE");
+            TimeConfig.fixed = base.plusSeconds(30);
+            pulse(host,4);
+            monitoring.scan();
+            var detail = request(HttpMethod.GET,host.hostPath(),host.admin(),null,200);
+            assertThat(detail.at("/host/state").asText()).isEqualTo("ONLINE");
+            assertThat(detail.at("/collectors/0/state").asText()).isEqualTo("OFFLINE");
+        } finally { TimeConfig.fixed = null; }
+    }
+
     private ConnectedHost collector(ConnectedHost host, String code) {
         var registration = request(HttpMethod.POST, host.hostPath() + "/collectors", host.admin(),
                 Map.of("code", code, "name", "采集程序 " + code), 201);

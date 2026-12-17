@@ -113,8 +113,8 @@ class HostMonitoring {
             String field = alert.secondAt() == null ? "second_at" : "recovered_at";
             db.sql("UPDATE " + kind.alerts + " SET " + field + "=? WHERE id=?").params(received, alert.id()).update();
             if (kind == Signal.HOST && alert.secondAt() != null) {
-                db.sql("UPDATE collector SET unconfirmed=FALSE,resume_since=? WHERE host_id=? AND last_heartbeat<=?")
-                        .params(received,subject,MonitorTime.utc(now.minus(OFFLINE_AFTER))).update();
+                db.sql("UPDATE collector SET unconfirmed=FALSE,resume_since=? WHERE host_id=? AND unconfirmed=TRUE")
+                        .params(received,subject).update();
             }
         }
 
