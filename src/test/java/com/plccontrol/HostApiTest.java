@@ -41,10 +41,12 @@ class HostApiTest {
 
     @Autowired HostMonitoring monitoring;
 
-    private ServletWebServerApplicationContext secondServer() {
+    private ServletWebServerApplicationContext secondServer(String... options) {
+        var args = new java.util.ArrayList<>(List.of("--server.port=0", "--workshop.scan.enabled=false",
+                "--spring.datasource.url=" + environment.getRequiredProperty("spring.datasource.url")));
+        args.addAll(List.of(options));
         return (ServletWebServerApplicationContext) new SpringApplicationBuilder(Workshop.class, TimeConfig.class)
-                .run("--server.port=0", "--workshop.scan.enabled=false",
-                        "--spring.datasource.url=" + environment.getRequiredProperty("spring.datasource.url"));
+                .run(args.toArray(String[]::new));
     }
 
     @Test
@@ -579,6 +581,29 @@ class HostApiTest {
             var detail = request(HttpMethod.GET, "/work-orders/" + id, duty, null, 200);
             assertThat(detail.path("events").size()).isOne();
             assertThat(detail.at("/events/0/detail").asText()).isEqualTo(marker);
+        } finally { TimeConfig.fixed = null; }
+    }
+
+    @Test
+    void lockedHostReturnsRetryableWorkOrderFailure() {
+        var host = connectHost();
+        var duty = login("duty");
+        try {
+            String alert = loseHost(host, Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
+            try (var other = secondServer("--spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout=1")) {
+                var headers = new HttpHeaders();
+                headers.setBearerAuth(duty);
+                String url = "http://127.0.0.1:" + other.getWebServer().getPort() + "/api/v1/alerts/" + alert + "/work-order";
+                transactions.executeWithoutResult(tx -> {
+                    jdbc.sql("SELECT id FROM host WHERE id=? FOR UPDATE").param(host.hostPath().substring(7))
+                            .query(String.class).single();
+                    var reply = client.exchange(url, HttpMethod.POST, new HttpEntity<>(Map.of(), headers), JsonNode.class);
+                    assertThat(reply.getStatusCode().value()).isEqualTo(503);
+                    assertThat(reply.getBody().path("code").asText()).isEqualTo("TEMPORARILY_UNAVAILABLE");
+                });
+            }
+            assertThat(request(HttpMethod.GET, "/work-orders?alertId=" + alert, duty, null, 200).path("total").asInt()).isZero();
+            request(HttpMethod.POST, "/alerts/" + alert + "/work-order", duty, null, 201);
         } finally { TimeConfig.fixed = null; }
     }
 

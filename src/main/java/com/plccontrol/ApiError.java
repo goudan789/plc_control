@@ -1,6 +1,8 @@
 package com.plccontrol;
 
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.TransientDataAccessException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -65,7 +67,8 @@ class ApiErrors {
         return ResponseEntity.badRequest().body(body);
     }
 
-    @ExceptionHandler(DataAccessResourceFailureException.class)
+    @ExceptionHandler({DataAccessResourceFailureException.class, TransientDataAccessException.class,
+            CannotCreateTransactionException.class})
     ResponseEntity<?> unavailable() {
         return ResponseEntity.status(503).body(details("TEMPORARILY_UNAVAILABLE", "数据库暂时不可用"));
     }

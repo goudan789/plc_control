@@ -83,6 +83,7 @@ export const generatedRoutes: GeneratedRoute[] = [
       title: 'work-orders',
       i18nKey: 'route.work-orders',
       icon: 'mdi:clipboard-list-outline',
+      tabPathOnly: true,
       order: 2
     }
   }

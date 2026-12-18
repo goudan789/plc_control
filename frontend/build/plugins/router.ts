@@ -37,6 +37,7 @@ export function setupElegantRouter() {
 
       if (routeName === 'work-orders') {
         meta.icon = 'mdi:clipboard-list-outline';
+        meta.tabPathOnly = true;
         meta.order = 2;
       }
       return meta;

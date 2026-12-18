@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch, onUnmounted } from 'vue';
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import AlertEvidence from '@/components/common/alert-evidence.vue';
 import { useAuthStore } from '@/store/modules/auth';
 import { createWorkOrder, fetchAlert, fetchHostAlerts } from '@/service/api/workshop';
@@ -9,10 +9,8 @@ import type { Collector, HostAlert, WorkshopHost } from '@/service/api/workshop'
 const props = defineProps<{ host: WorkshopHost; collectors: Collector[] }>();
 const auth = useAuthStore();
 const router = useRouter();
-const creating = ref(false);
-const formAlertId = ref('');
-const note = ref('');
-const createError = ref('');
+const route = useRoute();
+const createForm = ref<{ alertId: string; note: string; error: string; saving: boolean }>();
 const page = ref(1);
 const rows = ref<HostAlert[]>([]);
 const total = ref(0);
@@ -45,11 +43,14 @@ async function refresh() {
 watch([page, selectedId, () => props.host.state, () => props.host.recoveryHeartbeatCount,
   () => props.collectors.map(c => [c.collectorId, c.state, c.recoveryHeartbeatCount, ...c.activeAlertIds].join(':')).join(','),
   () => props.host.activeAlertIds.join(',')], refresh, { immediate: true });
-onUnmounted(() => { current?.abort(); current = undefined; });
+onUnmounted(() => {
+  current?.abort();
+  current = undefined;
+  createForm.value = undefined;
+});
 
 function select(id: string) {
-  formAlertId.value = '';
-  createError.value = '';
+  createForm.value = undefined;
   detail.value = undefined;
   selectedId.value = selectedId.value === id ? '' : id;
 }
@@ -59,19 +60,21 @@ function openOrder(id: string) {
 }
 
 async function submit(alertId: string) {
-  if (creating.value) return;
-  creating.value = true;
-  createError.value = '';
+  const form = createForm.value;
+  if (!form || form.alertId !== alertId || form.saving) return;
+  form.saving = true;
+  form.error = '';
   try {
-    const response = await createWorkOrder(alertId, note.value.trim());
+    const response = await createWorkOrder(alertId, form.note.trim());
+    if (createForm.value !== form || route.name !== 'home') return;
     if (response.error) {
-      createError.value = response.error.response?.data?.message || '工单提交失败，请重试。';
+      form.error = response.error.response?.data?.message || '工单提交失败，请重试。';
       return;
     }
-    formAlertId.value = '';
+    createForm.value = undefined;
     openOrder(response.data.workOrderId);
   } finally {
-    creating.value = false;
+    form.saving = false;
   }
 }
 </script>
@@ -92,16 +95,17 @@ async function submit(alertId: string) {
           <div class="mt-12px">
             <NButton v-if="detail.workOrderId" type="primary" secondary @click="openOrder(detail.workOrderId)">查看关联工单</NButton>
             <template v-else-if="auth.userInfo.roles.includes('DUTY')">
-              <NButton v-if="formAlertId !== alert.alertId" type="primary" @click="formAlertId = alert.alertId; note = ''">从告警建单</NButton>
+              <NButton v-if="!createForm || createForm.alertId !== alert.alertId" type="primary"
+                @click="createForm = { alertId: alert.alertId, note: '', error: '', saving: false }">从告警建单</NButton>
               <NForm v-else @submit.prevent="submit(alert.alertId)">
                 <NFormItem label="建单备注（选填）" label-for="work-order-note">
-                  <NInput v-model:value="note" type="textarea" :maxlength="200" show-count
-                    :input-props="{ id: 'work-order-note' }" :disabled="creating" />
+                  <NInput v-model:value="createForm.note" type="textarea" :maxlength="200" show-count
+                    :input-props="{ id: 'work-order-note' }" :disabled="createForm.saving" />
                 </NFormItem>
-                <NAlert v-if="createError" class="mb-8px" type="error" role="alert">{{ createError }}</NAlert>
+                <NAlert v-if="createForm.error" class="mb-8px" type="error" role="alert">{{ createForm.error }}</NAlert>
                 <NSpace justify="end">
-                  <NButton :disabled="creating" @click="formAlertId = ''">取消</NButton>
-                  <NButton type="primary" attr-type="submit" :loading="creating">确认建单</NButton>
+                  <NButton :disabled="createForm.saving" @click="createForm = undefined">取消</NButton>
+                  <NButton type="primary" attr-type="submit" :loading="createForm.saving">确认建单</NButton>
                 </NSpace>
               </NForm>
             </template>
@@ -109,6 +113,6 @@ async function submit(alertId: string) {
         </div>
       </NListItem>
     </NList>
-    <NPagination v-if="total > 5" v-model:page="page" :page-size="5" :item-count="total" @update:page="selectedId = ''; detail = undefined" />
+    <NPagination v-if="total > 5" v-model:page="page" :page-size="5" :item-count="total" @update:page="selectedId = ''; detail = undefined; createForm = undefined" />
   </section>
 </template>
