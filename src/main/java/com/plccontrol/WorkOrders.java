@@ -1,6 +1,8 @@
 package com.plccontrol;
 
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.ResponseEntity;
@@ -11,21 +13,25 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.*;
 
 @RestController
 @RequestMapping("/api/v1")
 class WorkOrders {
     private static final String UNASSIGNED = "UNASSIGNED";
-    private static final String SOURCE = " FROM work_order w JOIN (" + Alerts.ALERT_ROWS + ") a ON a.id=w.alert_id";
+    private static final String IN_PROGRESS = "IN_PROGRESS";
+    private static final String CLOSED = "CLOSED";
+    private static final String SOURCE = " FROM work_order w JOIN (" + Alerts.ALERT_ROWS + ") a ON a.id=w.alert_id"
+            + " LEFT JOIN workshop_user assignee ON assignee.id=w.assignee_id";
     private static final String COLUMNS = """
             SELECT w.id,w.number,w.alert_id,w.status,w.assignee_id,w.version,w.created_at,w.updated_at,
-                   a.host_id,a.alert_type,a.recovered_at
+                   a.host_id,a.alert_type,a.recovered_at,assignee.username AS assignee_name
             """;
     private static final RowMapper<Summary> SUMMARY = (rs, row) -> new Summary(
             rs.getString("id"), String.format(Locale.ROOT, "WO-%06d", rs.getLong("number")),
             rs.getString("alert_id"), rs.getString("host_id"), rs.getString("alert_type"),
-            rs.getString("status"), rs.getString("assignee_id"), rs.getLong("version"),
+            rs.getString("status"), rs.getString("assignee_id"), rs.getString("assignee_name"), rs.getLong("version"),
             HostAlert.timestamp(rs, "created_at"), HostAlert.timestamp(rs, "updated_at"),
             HostAlert.timestamp(rs, "recovered_at"));
 
@@ -51,10 +57,17 @@ class WorkOrders {
     }
 
     record Summary(String workOrderId, String workOrderNumber, String alertId, String hostId, String alertType,
-                   String status, String assigneeId, long version, Instant createdAt, Instant updatedAt,
+                   String status, String assigneeId, String assigneeName, long version, Instant createdAt, Instant updatedAt,
                    Instant alertRecoveredAt) {}
     record Event(String action, String actorId, String actorName, Instant occurredAt, String fromStatus,
                  String toStatus, String detail) {}
+
+    record Claim(@Positive long version) {}
+    record Close(@Positive long version, @NotBlank @Size(max = 1000) String resolution) {
+        Close {
+            if (resolution != null) resolution = resolution.strip();
+        }
+    }
 
     @PostMapping("/alerts/{alertId}/work-order")
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -67,7 +80,7 @@ class WorkOrders {
                 .param(alert).query(String.class).optional()
                 .orElseThrow(() -> new ApiError(404, "NOT_FOUND", "未找到告警"));
         // Same owning-host lock as alert evaluation and later work-order actions.
-        db.sql("SELECT id FROM host WHERE id=? FOR UPDATE").param(hostId).query(String.class).single();
+        lockHost(hostId);
         var existing = db.sql(COLUMNS + SOURCE + " WHERE w.alert_id=?").param(alert).query(SUMMARY).optional();
         if (existing.isPresent()) return ResponseEntity.ok(existing.get());
 
@@ -75,16 +88,91 @@ class WorkOrders {
         var now = MonitorTime.utc(time.now());
         db.sql("INSERT INTO work_order(id,alert_id,status,version,created_at,updated_at) VALUES(?,?,?,1,?,?)")
                 .params(id, alert, UNASSIGNED, now, now).update();
+        appendEvent(id, "CREATED", actor.userId(), now, null, UNASSIGNED, input == null ? null : input.note());
+        return ResponseEntity.status(201).body(order(id));
+    }
+
+    @PostMapping("/work-orders/{workOrderId}/claim")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Summary claim(@RequestHeader(value = "Authorization", required = false) String header,
+                  @PathVariable UUID workOrderId, @Valid @RequestBody Claim input) {
+        String actor = repairer(header);
+        String id = workOrderId.toString();
+        var current = lockForAction(id);
+        requireVersionAndState(current, input.version(), UNASSIGNED);
+        var now = MonitorTime.utc(time.now());
+        int changed = db.sql("""
+                UPDATE work_order SET status=?,assignee_id=?,version=version+1,updated_at=?
+                WHERE id=? AND status=? AND version=? AND assignee_id IS NULL
+                """).params(IN_PROGRESS, actor, now, id, UNASSIGNED, input.version()).update();
+        if (changed != 1) throw conflict(order(id));
+        appendEvent(id, "CLAIMED", actor, now, UNASSIGNED, IN_PROGRESS, null);
+        return order(id);
+    }
+
+    @PostMapping("/work-orders/{workOrderId}/close")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Summary close(@RequestHeader(value = "Authorization", required = false) String header,
+                  @PathVariable UUID workOrderId, @Valid @RequestBody Close input) {
+        String actor = repairer(header);
+        String id = workOrderId.toString();
+        var current = lockForAction(id);
+        if (!actor.equals(current.assigneeId())) throw new ApiError(403, "FORBIDDEN", "仅当前认领人可结单");
+        requireVersionAndState(current, input.version(), IN_PROGRESS);
+        if (current.alertRecoveredAt() == null) {
+            throw orderError(current, "ALERT_NOT_RECOVERED", "关联告警尚未恢复");
+        }
+        var now = MonitorTime.utc(time.now());
+        int changed = db.sql("""
+                UPDATE work_order SET status=?,version=version+1,updated_at=?
+                WHERE id=? AND status=? AND version=? AND assignee_id=?
+                """).params(CLOSED, now, id, IN_PROGRESS, input.version(), actor).update();
+        if (changed != 1) throw conflict(order(id));
+        appendEvent(id, "CLOSED", actor, now, IN_PROGRESS, CLOSED, input.resolution());
+        return order(id);
+    }
+
+    private String repairer(String header) {
+        var actor = access.principal(header);
+        if (!"REPAIR".equals(actor.userRole())) throw new ApiError(403, "FORBIDDEN", "仅维修员可处理工单");
+        return actor.userId();
+    }
+
+    private void lockHost(String hostId) {
+        db.sql("SELECT id FROM host WHERE id=? FOR UPDATE").param(hostId).query(String.class).single();
+    }
+
+    private Summary lockForAction(String id) {
+        lockHost(order(id).hostId());
+        db.sql("SELECT id FROM work_order WHERE id=? FOR UPDATE").param(id).query(String.class).single();
+        return order(id);
+    }
+
+    private void requireVersionAndState(Summary current, long version, String state) {
+        if (current.version() != version || !state.equals(current.status())) throw conflict(current);
+    }
+
+    private ApiError conflict(Summary current) {
+        return orderError(current, "WORK_ORDER_STATE_CONFLICT", "工单状态已变化，请查看当前工单后再操作");
+    }
+
+    private ApiError orderError(Summary current, String code, String message) {
+        return new ApiError(409, code, message)
+                .with("status", current.status()).with("version", current.version())
+                .with("assigneeId", current.assigneeId()).with("assigneeName", current.assigneeName());
+    }
+
+    private void appendEvent(String id, String action, String actor, LocalDateTime now,
+                             String from, String to, String detail) {
         try {
             db.sql("""
-                    INSERT INTO work_order_event(work_order_id,action,actor_id,occurred_at,to_status,detail)
-                    VALUES(?,'CREATED',?,?,?,?)
-                    """).param(1, id).param(2, actor.userId()).param(3, now).param(4, UNASSIGNED)
-                    .param(5, input == null ? null : input.note()).update();
+                    INSERT INTO work_order_event(work_order_id,action,actor_id,occurred_at,from_status,to_status,detail)
+                    VALUES(?,?,?,?,?,?,?)
+                    """).param(1, id).param(2, action).param(3, actor).param(4, now)
+                    .param(5, from).param(6, to).param(7, detail).update();
         } catch (DataAccessException ex) {
-            throw new ApiError(503, "TEMPORARILY_UNAVAILABLE", "工单暂未提交，请重试");
+            throw new ApiError(503, "TEMPORARILY_UNAVAILABLE", "工单记录暂不可提交，请查看详情后重试");
         }
-        return ResponseEntity.status(201).body(order(id));
     }
 
     @GetMapping("/work-orders")
@@ -98,7 +186,7 @@ class WorkOrders {
         access.role(header);
         if (page < 1) throw ApiError.field("page", "页码至少为 1");
         if (size < 1 || size > 100) throw ApiError.field("size", "每页数量应在 1 到 100 之间");
-        if (status != null && !Set.of(UNASSIGNED, "IN_PROGRESS", "CLOSED").contains(status))
+        if (status != null && !Set.of(UNASSIGNED, IN_PROGRESS, CLOSED).contains(status))
             throw ApiError.field("status", "未知工单状态");
 
         StringBuilder where = new StringBuilder(" WHERE 1=1");

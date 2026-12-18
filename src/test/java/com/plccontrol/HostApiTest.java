@@ -534,8 +534,8 @@ class HostApiTest {
             var barrier = new CyclicBarrier(2);
             try (var other = secondServer()) {
                 String path = "/api/v1/alerts/" + alertId + "/work-order";
-                var first = pool.submit(() -> postOrder(client.getRootUri() + path, duty1, barrier));
-                var second = pool.submit(() -> postOrder("http://127.0.0.1:" + other.getWebServer().getPort() + path, duty2, barrier));
+                var first = pool.submit(() -> postTogether(client.getRootUri() + path, duty1, Map.of(), barrier));
+                var second = pool.submit(() -> postTogether("http://127.0.0.1:" + other.getWebServer().getPort() + path, duty2, Map.of(), barrier));
                 var a = first.get(20, TimeUnit.SECONDS);
                 var b = second.get(20, TimeUnit.SECONDS);
                 assertThat(List.of(a.getStatusCode().value(), b.getStatusCode().value())).containsExactlyInAnyOrder(201, 200);
@@ -551,11 +551,11 @@ class HostApiTest {
         }
     }
 
-    private ResponseEntity<JsonNode> postOrder(String path, String token, CyclicBarrier barrier) throws Exception {
+    private ResponseEntity<JsonNode> postTogether(String path, String token, Map<String,?> body, CyclicBarrier barrier) throws Exception {
         var headers = new HttpHeaders();
         headers.setBearerAuth(token);
         barrier.await(10, TimeUnit.SECONDS);
-        return client.exchange(path, HttpMethod.POST, new HttpEntity<>(Map.of(), headers), JsonNode.class);
+        return client.exchange(path, HttpMethod.POST, new HttpEntity<>(body, headers), JsonNode.class);
     }
 
     @Test
@@ -779,6 +779,104 @@ class HostApiTest {
     private Map<String,Object> pauseBody(String kind, String id, Instant endsAt) {
         return Map.of("subjectType", kind, "subjectId", id, "reason", "设备检修",
                 "endsAt", endsAt, "requestId", UUID.randomUUID());
+    }
+
+    @Test
+    void twoRepairersCanClaimTheSameVersionOnlyOnceAndOnlyTheWinnerCanCloseAfterRecovery() throws Exception {
+        var host = connectHost();
+        var duty = login("duty");
+        var repair1 = login("repair1");
+        var repair2 = login("repair2");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            String alert = loseHost(host, base);
+            var created = request(HttpMethod.POST, "/alerts/" + alert + "/work-order", duty, null, 201);
+            String path = "/work-orders/" + created.path("workOrderId").asText();
+            long version = created.path("version").asLong();
+            var claim = Map.of("version", version);
+            request(HttpMethod.POST, path + "/claim", duty, claim, 403);
+            String winner;
+            String loser;
+            try (var other = secondServer()) {
+                var barrier = new CyclicBarrier(2);
+                String endpoint = "/api/v1" + path + "/claim";
+                var first = pool.submit(() -> postTogether(client.getRootUri() + endpoint, repair1, claim, barrier));
+                var second = pool.submit(() -> postTogether("http://127.0.0.1:" + other.getWebServer().getPort()
+                        + endpoint, repair2, claim, barrier));
+                var a = first.get(20, TimeUnit.SECONDS);
+                var b = second.get(20, TimeUnit.SECONDS);
+                assertThat(List.of(a.getStatusCode().value(), b.getStatusCode().value())).containsExactlyInAnyOrder(200, 409);
+                boolean firstWon = a.getStatusCode().value() == 200;
+                winner = firstWon ? repair1 : repair2;
+                loser = firstWon ? repair2 : repair1;
+                var accepted = (firstWon ? a : b).getBody();
+                var conflict = (firstWon ? b : a).getBody();
+                assertThat(conflict.path("code").asText()).isEqualTo("WORK_ORDER_STATE_CONFLICT");
+                assertThat(conflict.path("status").asText()).isEqualTo("IN_PROGRESS");
+                assertThat(conflict.path("version").asLong()).isEqualTo(version + 1);
+                assertThat(conflict.path("assigneeId")).isEqualTo(accepted.path("assigneeId"));
+            }
+            var close = Map.of("version", version + 1, "resolution", "  已更换故障网线  ");
+            request(HttpMethod.POST, path + "/close", loser, close, 403);
+            var active = request(HttpMethod.POST, path + "/close", winner, close, 409);
+            assertThat(active.path("code").asText()).isEqualTo("ALERT_NOT_RECOVERED");
+            assertThat(active.path("version").asLong()).isEqualTo(version + 1);
+            var unchanged = request(HttpMethod.GET, path, duty, null, 200);
+            assertThat(unchanged.path("events").size()).isEqualTo(2);
+            assertThat(unchanged.at("/events/1/action").asText()).isEqualTo("CLAIMED");
+
+            pulse(host, 2);
+            TimeConfig.fixed = base.plusSeconds(25);
+            pulse(host, 3);
+            TimeConfig.fixed = base.plusSeconds(30);
+            pulse(host, 4);
+            var recovered = request(HttpMethod.GET, path, duty, null, 200);
+            assertThat(recovered.path("status").asText()).isEqualTo("IN_PROGRESS");
+            assertThat(recovered.at("/alert/recoveryEvidence/heartbeatTimes").size()).isEqualTo(3);
+            request(HttpMethod.POST, path + "/close", winner, Map.of("version", version + 1, "resolution", "  "), 400);
+            var stale = request(HttpMethod.POST, path + "/close", winner, Map.of("version", version, "resolution", "测试"), 409);
+            assertThat(stale.path("code").asText()).isEqualTo("WORK_ORDER_STATE_CONFLICT");
+            var closed = request(HttpMethod.POST, path + "/close", winner, close, 200);
+            assertThat(closed.path("status").asText()).isEqualTo("CLOSED");
+            assertThat(closed.path("version").asLong()).isEqualTo(version + 2);
+            request(HttpMethod.POST, path + "/close", winner, close, 409);
+            var history = request(HttpMethod.GET, path, loser, null, 200).path("events");
+            assertThat(history.size()).isEqualTo(3);
+            assertThat(history.at("/2/action").asText()).isEqualTo("CLOSED");
+            assertThat(history.at("/2/detail").asText()).isEqualTo("已更换故障网线");
+            assertThat(history.at("/2/actorId")).isEqualTo(closed.path("assigneeId"));
+        } finally {
+            pool.shutdownNow();
+            TimeConfig.fixed = null;
+        }
+    }
+
+    @Test
+    void failedClaimEventRollsBackAssigneeStatusAndVersion() {
+        var host = connectHost();
+        var duty = login("duty");
+        var repair = login("repair1");
+        try {
+            String alert = loseHost(host, Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
+            var created = request(HttpMethod.POST, "/alerts/" + alert + "/work-order", duty, null, 201);
+            String id = created.path("workOrderId").asText();
+            String path = "/work-orders/" + id;
+            long version = created.path("version").asLong();
+            jdbc.sql("ALTER TABLE work_order_event ADD CONSTRAINT reject_claim_event CHECK (work_order_id <> '"
+                    + id + "' OR action <> 'CLAIMED')").update();
+            try {
+                request(HttpMethod.POST, path + "/claim", repair, Map.of("version", version), 503);
+                var after = request(HttpMethod.GET, path, duty, null, 200);
+                assertThat(after.path("status").asText()).isEqualTo("UNASSIGNED");
+                assertThat(after.path("assigneeId").isNull()).isTrue();
+                assertThat(after.path("version").asLong()).isEqualTo(version);
+                assertThat(after.path("events").size()).isOne();
+            } finally {
+                jdbc.sql("ALTER TABLE work_order_event DROP CHECK reject_claim_event").update();
+            }
+            request(HttpMethod.POST, path + "/claim", repair, Map.of("version", version), 200);
+        } finally { TimeConfig.fixed = null; }
     }
 
     private String loseHost(ConnectedHost host, Instant base) {

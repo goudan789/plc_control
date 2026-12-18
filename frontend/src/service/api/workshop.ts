@@ -109,6 +109,7 @@ export interface WorkOrder {
   hostId: string;
   status: WorkOrderStatus;
   assigneeId: string | null;
+  assigneeName: string | null;
   createdAt: string;
   updatedAt: string;
   alertRecoveredAt: string | null;
@@ -132,8 +133,19 @@ export function createWorkOrder(alertId: string, note: string) {
   return request<WorkOrder>({ url: `/alerts/${encodeURIComponent(alertId)}/work-order`, method: 'post', data: { note } });
 }
 
-export function fetchWorkOrders(page: number, status: WorkOrderStatus | undefined, signal: AbortSignal) {
-  return request<{ items: WorkOrder[]; total: number }>({ url: '/work-orders', params: { page, status }, signal });
+export function fetchWorkOrders(
+  params: { page: number; status?: WorkOrderStatus; assigneeId?: string },
+  signal: AbortSignal
+) {
+  return request<{ items: WorkOrder[]; total: number }>({ url: '/work-orders', params, signal });
+}
+
+export function claimWorkOrder(id: string, version: number) {
+  return request<WorkOrder>({ url: `/work-orders/${encodeURIComponent(id)}/claim`, method: 'post', data: { version } });
+}
+
+export function closeWorkOrder(id: string, version: number, resolution: string) {
+  return request<WorkOrder>({ url: `/work-orders/${encodeURIComponent(id)}/close`, method: 'post', data: { version, resolution } });
 }
 
 export function fetchWorkOrder(id: string, signal: AbortSignal) {

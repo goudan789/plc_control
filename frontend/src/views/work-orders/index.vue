@@ -1,16 +1,25 @@
 <script setup lang="ts">
-import { h, ref, watch, onUnmounted } from 'vue';
+import { computed, h, ref, watch, onUnmounted } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import AlertEvidence from '@/components/common/alert-evidence.vue';
 import { useAppStore } from '@/store/modules/app';
-import { fetchWorkOrder, fetchWorkOrders } from '@/service/api/workshop';
+import { useAuthStore } from '@/store/modules/auth';
+import { claimWorkOrder, closeWorkOrder, fetchWorkOrder, fetchWorkOrders } from '@/service/api/workshop';
 import type { WorkOrder, WorkOrderDetail, WorkOrderStatus } from '@/service/api/workshop';
 
 const route = useRoute();
 const router = useRouter();
 const app = useAppStore();
+const auth = useAuthStore();
+const isRepairer = computed(() => auth.userInfo.roles.includes('REPAIR'));
+const mineOnly = ref(false);
+const resolution = ref('');
+const actionError = ref('');
+const action = ref<'claim' | 'close'>();
+let mounted = true;
+const eventLabels: Record<string, string> = { CREATED: '创建工单', CLAIMED: '认领工单', CLOSED: '结单' };
 const rows = ref<WorkOrder[]>([]);
 const page = ref(1);
 const total = ref(0);
@@ -18,6 +27,7 @@ const status = ref<WorkOrderStatus | undefined>();
 const loading = ref(true);
 const listError = ref('');
 const detail = ref<WorkOrderDetail>();
+const ownsDetail = computed(() => Boolean(detail.value?.assigneeId && detail.value.assigneeId === auth.userInfo.userId));
 const detailError = ref('');
 const showDetail = ref(false);
 let listRequest: AbortController | undefined;
@@ -41,6 +51,7 @@ const columns: DataTableColumns<WorkOrder> = [
   },
   { title: '告警类型', key: 'alertType', render: row => alertTypes[row.alertType] },
   { title: '状态', key: 'status', render: row => h(NTag, { size: 'small' }, () => labels[row.status]) },
+  { title: '认领人', key: 'assigneeName', render: row => row.assigneeName || '待认领' },
   { title: '建单时间（北京时间）', key: 'createdAt', render: row => timestamp(row.createdAt) }
 ];
 
@@ -50,7 +61,9 @@ async function loadList() {
   listRequest = controller;
   listError.value = '';
   loading.value = true;
-  const response = await fetchWorkOrders(page.value, status.value ?? undefined, controller.signal);
+  const response = await fetchWorkOrders({
+    page: page.value, status: status.value ?? undefined, assigneeId: mineOnly.value ? auth.userInfo.userId : undefined
+  }, controller.signal);
   if (listRequest !== controller) return;
   loading.value = false;
   if (response.error) {
@@ -63,6 +76,7 @@ async function loadList() {
 
 async function loadDetail() {
   detailRequest?.abort();
+  detailRequest = undefined;
   detail.value = undefined;
   detailError.value = '';
   const id = route.query.id;
@@ -76,13 +90,41 @@ async function loadDetail() {
   else detail.value = response.data;
 }
 
+async function submit(kind: 'claim' | 'close') {
+  const order = detail.value;
+  if (!order || action.value) return;
+  action.value = kind;
+  actionError.value = '';
+  try {
+    const response = kind === 'claim'
+      ? await claimWorkOrder(order.workOrderId, order.version)
+      : await closeWorkOrder(order.workOrderId, order.version, resolution.value.trim());
+    if (!mounted) return;
+    void loadList();
+    if (route.query.id !== order.workOrderId) return;
+    if (response.error) {
+      actionError.value = response.error.response?.data?.message || '操作结果未确认，请查看当前工单后再决定。';
+    } else {
+      resolution.value = '';
+    }
+    await loadDetail();
+  } finally {
+    action.value = undefined;
+  }
+}
+
 function close(visible: boolean) {
   if (!visible) void router.replace({ query: {} });
 }
 
-watch([page, status], loadList, { immediate: true });
-watch(() => route.query.id, loadDetail, { immediate: true });
+watch([page, status, mineOnly], loadList, { immediate: true });
+watch(() => route.query.id, () => {
+  resolution.value = '';
+  actionError.value = '';
+  void loadDetail();
+}, { immediate: true });
 onUnmounted(() => {
+  mounted = false;
   listRequest?.abort();
   listRequest = undefined;
   detailRequest?.abort();
@@ -92,9 +134,10 @@ onUnmounted(() => {
 
 <template>
   <NCard title="工单列表" :bordered="false" size="small" class="card-wrapper">
-    <div class="mb-16px flex items-center gap-12px">
+    <div class="mb-16px flex flex-wrap items-center gap-12px">
       <NSelect v-model:value="status" class="max-w-180px" clearable placeholder="全部状态" :options="statuses"
         aria-label="工单状态" @update:value="page = 1" />
+      <NCheckbox v-if="isRepairer" v-model:checked="mineOnly" @update:checked="page = 1">我的工单</NCheckbox>
       <NButton secondary @click="loadList">刷新</NButton>
     </div>
     <NAlert v-if="listError" type="error" role="alert">{{ listError }}</NAlert>
@@ -107,6 +150,7 @@ onUnmounted(() => {
           <NTag size="small">{{ labels[item.status] }}</NTag>
         </div>
         <div>{{ alertTypes[item.alertType] }} · {{ timestamp(item.createdAt) }}</div>
+        <div v-if="item.assigneeName">认领人 {{ item.assigneeName }}</div>
       </NListItem>
     </NList>
     <NDataTable v-else :columns="columns" :data="rows" :pagination="false" :row-key="row => row.workOrderId" />
@@ -121,12 +165,33 @@ onUnmounted(() => {
             <h2 class="text-20px font-600">{{ detail.workOrderNumber }}</h2>
             <NTag>{{ labels[detail.status] }}</NTag>
           </div>
+          <div class="mb-12px flex flex-wrap items-center justify-between gap-8px">
+            <span v-if="detail.assigneeName">认领人 {{ detail.assigneeName }}</span>
+            <div class="flex gap-8px">
+              <NButton size="small" secondary :disabled="Boolean(action)" @click="loadDetail">刷新详情</NButton>
+              <NButton v-if="isRepairer && detail.status === 'UNASSIGNED'" size="small" type="primary"
+                :loading="action === 'claim'" :disabled="Boolean(action)" @click="submit('claim')">认领工单</NButton>
+            </div>
+          </div>
+          <NAlert v-if="actionError" type="warning" role="alert" class="mb-12px">{{ actionError }}</NAlert>
+          <template v-if="isRepairer && ownsDetail && detail.status === 'IN_PROGRESS'">
+            <NForm v-if="detail.alertRecoveredAt" class="mb-16px" @submit.prevent="submit('close')">
+              <NFormItem label="处理结果" label-for="work-order-resolution">
+                <NInput v-model:value="resolution" type="textarea" :maxlength="1000" show-count
+                  :input-props="{ id: 'work-order-resolution' }" :disabled="Boolean(action)" />
+              </NFormItem>
+              <NButton type="primary" attr-type="submit" :loading="action === 'close'"
+                :disabled="!resolution.trim() || Boolean(action)">确认结单</NButton>
+            </NForm>
+            <NAlert v-else type="info" class="mb-12px">关联告警尚未恢复。恢复后可以填写处理结果并结单。</NAlert>
+          </template>
           <section class="mb-16px">
             <h3 class="mb-6px font-600">处理记录</h3>
             <NList bordered>
               <NListItem v-for="(event, index) in detail.events" :key="index">
-                <strong>{{ event.action === 'CREATED' ? '创建工单' : event.action }}</strong>
+                <strong>{{ eventLabels[event.action] || event.action }}</strong>
                 <div>{{ event.actorName }} · {{ timestamp(event.occurredAt) }}</div>
+                <div v-if="event.fromStatus">{{ labels[event.fromStatus] }} → {{ labels[event.toStatus] }}</div>
                 <p v-if="event.detail" class="break-words whitespace-pre-wrap">{{ event.detail }}</p>
               </NListItem>
             </NList>
