@@ -35,16 +35,17 @@ async function save() {
   if (saving.value || !mode.value) return;
   const note = reason.value.trim();
   error.value = '';
-  if (mode.value === 'start' && (!note || !endsAt.value || endsAt.value <= Date.now())) {
+  const end = endsAt.value ? new Date(endsAt.value).toISOString() : '';
+  const key = JSON.stringify([note, end]);
+  const replaying = submitted?.key === key;
+  if (mode.value === 'start' && (!note || !endsAt.value || (!replaying && endsAt.value <= Date.now()))) {
     error.value = '请填写暂停原因，并选择未来的结束时间。';
     return;
   }
   saving.value = true;
   try {
     let response;
-    if (mode.value === 'start' && endsAt.value) {
-      const end = new Date(endsAt.value).toISOString();
-      const key = JSON.stringify([note, end]);
+    if (mode.value === 'start') {
       if (submitted?.key !== key) submitted = { key, requestId: crypto.randomUUID() };
       response = await createMonitoringPause({
         subjectType: props.subjectType, subjectId: props.subjectId, reason: note, endsAt: end, requestId: submitted.requestId

@@ -83,7 +83,8 @@ class Sampling {
                 SET a.recovered_at=?,a.recovery_sample_seq=s.sample_seq,a.recovery_sampled_at=s.sampled_at,
                     a.recovery_received_at=s.received_at,a.recovery_session=s.sample_session
                 WHERE a.active_collector=? AND s.sampled_at>a.detected_at
-                  AND (s.resume_at IS NULL OR s.sampled_at>s.resume_at) AND s.received_at>?
+                  AND (s.resume_at IS NULL OR (s.sampled_at>s.resume_at AND s.received_at>=s.resume_at))
+                  AND s.received_at>?
                 """).params(now, collector, now.minus(STALE_AFTER)).update();
     }
 

@@ -623,10 +623,16 @@ class HostApiTest {
             String hostId = initial.at("/host/hostId").asText();
             var body = pauseBody("HOST", hostId, base.plusSeconds(40));
             request(HttpMethod.POST, "/monitoring-pauses", host.admin(), body, 403);
+            var tooFar = request(HttpMethod.POST, "/monitoring-pauses", duty,
+                    pauseBody("HOST", hostId, Instant.parse("+10000-01-01T00:00:00Z")), 400);
+            assertThat(tooFar.at("/fields/endsAt").isTextual()).isTrue();
             var parent = request(HttpMethod.POST, "/monitoring-pauses", duty, body, 201);
             assertThat(request(HttpMethod.POST, "/monitoring-pauses", duty, body, 200).path("pauseId")).isEqualTo(parent.path("pauseId"));
             var changed = new java.util.HashMap<>(body);
             changed.put("reason", "改了原因");
+            assertThat(request(HttpMethod.POST, "/monitoring-pauses", duty, changed, 409).path("code").asText())
+                    .isEqualTo("IDEMPOTENCY_KEY_REUSED");
+            changed.put("subjectId", UUID.randomUUID().toString());
             assertThat(request(HttpMethod.POST, "/monitoring-pauses", duty, changed, 409).path("code").asText())
                     .isEqualTo("IDEMPOTENCY_KEY_REUSED");
             var conflict = request(HttpMethod.POST, "/monitoring-pauses", duty, pauseBody("HOST",hostId,base.plusSeconds(45)), 409);
@@ -715,6 +721,53 @@ class HostApiTest {
             monitoring.scan();
             assertThat(request(HttpMethod.GET, host.hostPath(), duty, null, 200).at("/collectors/0/state").asText()).isEqualTo("OFFLINE");
             assertThat(request(HttpMethod.GET, historyPath, duty, null, 200).path("total").asInt()).isEqualTo(2);
+        } finally { TimeConfig.fixed = null; }
+    }
+
+    @Test
+    void futureDatedSampleReceivedBeforePauseDoesNotRecoverDataAfterResume() {
+        var host = connectHost();
+        var child = collector(host, "A");
+        var duty = login("duty");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            TimeConfig.fixed = base;
+            pulse(host, 1);
+            sample(child, 1, 1, base, "LIVE");
+            TimeConfig.fixed = base.plusSeconds(16);
+            pulse(host, 2);
+            pulse(child, 2);
+            TimeConfig.fixed = base.plusSeconds(30);
+            monitoring.scan();
+            String history = "/alerts?type=DATA_STALE&status=ACTIVE&hostId=" + host.hostPath().substring(7);
+            assertThat(request(HttpMethod.GET, history, duty, null, 200).path("total").asInt()).isOne();
+
+            TimeConfig.fixed = base.plusSeconds(35);
+            pulse(host, 3);
+            TimeConfig.fixed = base.plusSeconds(36);
+            monitoring.scan();
+            Instant futureStamp = base.plusSeconds(41);
+            var advanced = request(HttpMethod.POST, "/ingest/heartbeats", child.token(),
+                    Map.of("sessionId", child.id(), "seq", 3, "sentAt", futureStamp,
+                            "progress", Map.of("sampleSeq", 2, "sampledAt", futureStamp, "kind", "LIVE")), 200);
+            assertThat(advanced.path("progressResult").asText()).isEqualTo("ADVANCED");
+
+            TimeConfig.fixed = base.plusSeconds(37);
+            String id = request(HttpMethod.GET, host.hostPath(), duty, null, 200).at("/collectors/0/collectorId").asText();
+            request(HttpMethod.POST, "/monitoring-pauses", duty, pauseBody("COLLECTOR", id, base.plusSeconds(38)), 201);
+            TimeConfig.fixed = base.plusSeconds(38);
+            pulse(child, 4);
+            TimeConfig.fixed = base.plusSeconds(43);
+            pulse(child, 5);
+            TimeConfig.fixed = base.plusSeconds(48);
+            pulse(child, 6);
+            var detail = request(HttpMethod.GET, host.hostPath(), duty, null, 200);
+            assertThat(detail.at("/collectors/0/state").asText()).isEqualTo("ONLINE");
+            assertThat(detail.at("/collectors/0/dataState").asText()).isEqualTo("STALE");
+            assertThat(request(HttpMethod.GET, history, duty, null, 200).path("total").asInt()).isOne();
+            TimeConfig.fixed = base.plusSeconds(49);
+            sample(child, 7, 3, TimeConfig.fixed, "LIVE");
+            assertThat(request(HttpMethod.GET, history, duty, null, 200).path("total").asInt()).isZero();
         } finally { TimeConfig.fixed = null; }
     }
 

@@ -17,6 +17,7 @@ import java.util.*;
 @RestController
 @RequestMapping("/api/v1/monitoring-pauses")
 class Pauses {
+    private static final Instant MAX_END = Instant.parse("9999-12-31T23:59:59.999999Z");
     private static final String ACTIVE = "actual_ended_at IS NULL";
     private static final RowMapper<Pause> ROW = (rs, row) -> new Pause(
             rs.getString("id"), rs.getString("host_id"), rs.getString("subject_type"), rs.getString("subject_id"),
@@ -76,6 +77,7 @@ class Pauses {
     ResponseEntity<Pause> create(@RequestHeader(value = "Authorization", required = false) String header,
                                  @Valid @RequestBody Create input) {
         String actor = duty(header);
+        byRequest(actor, input.requestId()).ifPresent(previous -> checkReplay(previous, input));
         String kind = input.subjectType();
         String id = input.subjectId().toString();
         String host = kind.equals("HOST") ? id : db.sql("SELECT host_id FROM collector WHERE id=?")
@@ -86,6 +88,7 @@ class Pauses {
         var previous = byRequest(actor, input.requestId());
         if (previous.isPresent()) return replay(previous.get(), input);
         if (!input.endsAt().isAfter(now)) throw ApiError.field("endsAt", "预计结束时间须晚于当前时间");
+        if (input.endsAt().isAfter(MAX_END)) throw ApiError.field("endsAt", "预计结束时间超出支持范围");
 
         establishedPause(kind, id).ifPresent(existing -> {
             throw new ApiError(409, "PAUSE_EXISTS", "该对象已有直接生效的暂停").with("pauseId", existing);
@@ -112,11 +115,15 @@ class Pauses {
     }
 
     private ResponseEntity<Pause> replay(Pause old, Create input) {
+        checkReplay(old, input);
+        return ResponseEntity.ok(old);
+    }
+
+    private void checkReplay(Pause old, Create input) {
         if (!old.subjectType().equals(input.subjectType()) || !old.subjectId().equals(input.subjectId().toString())
                 || !old.reason().equals(input.reason()) || !old.endsAt().equals(input.endsAt())) {
             throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "请求编号已用于其他暂停内容").with("pauseId", old.pauseId());
         }
-        return ResponseEntity.ok(old);
     }
 
     @PostMapping("/{pauseId}/end")

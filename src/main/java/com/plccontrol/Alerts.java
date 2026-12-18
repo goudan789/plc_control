@@ -54,6 +54,7 @@ class Alerts {
         this.pauses = pauses;
     }
 
+    @org.springframework.transaction.annotation.Transactional(readOnly = true)
     @GetMapping("/{alertId}")
     Map<String,Object> detail(@RequestHeader(value="Authorization",required=false) String header,
                               @PathVariable UUID alertId) {
