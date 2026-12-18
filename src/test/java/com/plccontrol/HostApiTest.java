@@ -387,6 +387,90 @@ class HostApiTest {
         } finally { TimeConfig.fixed = null; }
     }
 
+    @Test
+    void rotationRevokesOnlyItsOwnTokenAndKeepsAlertAndRealSampleHistory() {
+        var host = connectHost();
+        var child = collector(host, "A");
+        var sibling = collector(host, "B");
+        var viewer = login("duty");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            TimeConfig.fixed = base;
+            pulse(host, 1);
+            sample(child, 1, 24, base, "LIVE");
+            TimeConfig.fixed = base.plusSeconds(19);
+            pulse(host, 2);
+            pulse(sibling, 1);
+            TimeConfig.fixed = base.plusSeconds(20);
+            monitoring.scan();
+            TimeConfig.fixed = base.plusSeconds(21);
+            pulse(child, 2);
+            var before = request(HttpMethod.GET, host.hostPath(), viewer, null, 200).at("/collectors/0");
+            String alert = before.at("/activeAlertIds/0").asText();
+            assertThat(before.path("recoveryHeartbeatCount").asInt()).isOne();
+            var target = Map.of("subjectType", "COLLECTOR", "subjectId", before.get("collectorId").asText());
+            request(HttpMethod.POST, "/ingest-credentials/rotate", viewer, target, 403);
+            TimeConfig.fixed = base.plusSeconds(22);
+            var token = request(HttpMethod.POST, "/ingest-credentials/rotate", host.admin(), target, 200)
+                    .get("ingestToken").asText();
+            assertThat(token).isNotBlank().isNotEqualTo(child.token());
+            var oldPulse = Map.of("sessionId", child.id(), "seq", 3, "sentAt", TimeConfig.fixed);
+            request(HttpMethod.POST, "/ingest/heartbeats", child.token(), oldPulse, 401);
+            assertThat(request(HttpMethod.POST, "/ingest/heartbeats", token, oldPulse, 409).path("code").asText())
+                    .isEqualTo("SESSION_REPLACED");
+            request(HttpMethod.POST, "/ingest/heartbeats", token,
+                    Map.of("sessionId", sibling.id(), "seq", 2, "sentAt", TimeConfig.fixed), 403);
+            pulse(sibling, 2);
+            var opened = request(HttpMethod.POST, "/ingest/sessions", token,
+                    Map.of("startupId", UUID.randomUUID(), "startedAt", TimeConfig.fixed), 201);
+            var after = request(HttpMethod.GET, host.hostPath(), viewer, null, 200).at("/collectors/0");
+            assertThat(after.path("lastHeartbeatAt")).isEqualTo(before.path("lastHeartbeatAt"));
+            assertThat(after.path("lastLiveSampledAt")).isEqualTo(before.path("lastLiveSampledAt"));
+            assertThat(after.path("recoveryHeartbeatCount").asInt()).isZero();
+            assertThat(after.at("/activeAlertIds/0").asText()).isEqualTo(alert);
+            assertThat(request(HttpMethod.GET, "/alerts/" + alert, viewer, null, 200).path("subjectId"))
+                    .isEqualTo(before.path("collectorId"));
+            var restarted = new ConnectedHost(child.admin(), child.hostPath(), token, opened.path("sessionId").asText());
+            TimeConfig.fixed = base.plusSeconds(23);
+            assertThat(sample(restarted, 1, 1, TimeConfig.fixed, "LIVE").path("progressResult").asText()).isEqualTo("ADVANCED");
+        } finally { TimeConfig.fixed = null; }
+    }
+
+    @Test
+    void startupRetryReturnsSameSessionAndRetiredStartsCannotReplaceTheCurrentSession() {
+        var host = connectHost();
+        var base = Instant.now().plusSeconds(1).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            TimeConfig.fixed = base;
+            pulse(host, 1);
+            var last = readHost(host, host.admin()).path("lastHeartbeatAt");
+            var first = Map.of("startupId", UUID.randomUUID(), "startedAt", base);
+            var opened = request(HttpMethod.POST, "/ingest/sessions", host.token(), first, 201);
+            assertThat(request(HttpMethod.POST, "/ingest/sessions", host.token(), first, 200).path("sessionId"))
+                    .isEqualTo(opened.path("sessionId"));
+            var changed = Map.of("startupId", first.get("startupId"), "startedAt", base.plusSeconds(1));
+            assertThat(request(HttpMethod.POST, "/ingest/sessions", host.token(), changed, 409).path("code").asText())
+                    .isEqualTo("STARTUP_ID_REUSED");
+            var outdated = Map.of("startupId", UUID.randomUUID(), "startedAt", base);
+            assertThat(request(HttpMethod.POST, "/ingest/sessions", host.token(), outdated, 409).path("code").asText())
+                    .isEqualTo("STARTUP_STALE");
+            TimeConfig.fixed = base.plusSeconds(1);
+            var next = Map.of("startupId", UUID.randomUUID(), "startedAt", TimeConfig.fixed);
+            request(HttpMethod.POST, "/ingest/sessions", host.token(), next, 201);
+            assertThat(request(HttpMethod.POST, "/ingest/sessions", host.token(), first, 409).path("code").asText())
+                    .isEqualTo("SESSION_REPLACED");
+            assertThat(request(HttpMethod.POST, "/ingest/heartbeats", host.token(),
+                    Map.of("sessionId", opened.path("sessionId").asText(), "seq", 1, "sentAt", TimeConfig.fixed), 409)
+                    .path("code").asText()).isEqualTo("SESSION_REPLACED");
+            var rotated = request(HttpMethod.POST, "/ingest-credentials/rotate", host.admin(),
+                    Map.of("subjectType", "HOST", "subjectId", host.hostPath().substring(7)), 200).get("ingestToken").asText();
+            request(HttpMethod.POST, "/ingest/sessions", host.token(), next, 401);
+            assertThat(request(HttpMethod.POST, "/ingest/sessions", rotated, next, 409).path("code").asText())
+                    .isEqualTo("SESSION_REPLACED");
+            assertThat(readHost(host, host.admin()).path("lastHeartbeatAt")).isEqualTo(last);
+        } finally { TimeConfig.fixed = null; }
+    }
+
     private JsonNode sample(ConnectedHost source, long seq, long sampleSeq, Instant sampledAt, String kind) {
         return request(HttpMethod.POST, "/ingest/heartbeats", source.token(),
                 Map.of("sessionId", source.id(), "seq", seq, "sentAt", TimeConfig.fixed,

@@ -86,3 +86,11 @@ export function fetchHost(hostId: string, signal: AbortSignal) {
 export function registerHost(data: HostInput) {
   return request<{ hostId: string; code: string; ingestToken: string }>({ url: '/hosts', method: 'post', data });
 }
+
+export function rotateIngestCredential(subjectType: 'HOST' | 'COLLECTOR', subjectId: string) {
+  return request<{ ingestToken: string }>({
+    url: '/ingest-credentials/rotate',
+    method: 'post',
+    data: { subjectType, subjectId }
+  });
+}

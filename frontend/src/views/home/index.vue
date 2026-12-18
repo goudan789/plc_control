@@ -3,7 +3,7 @@ import { computed, h, nextTick, onMounted, onUnmounted, reactive, ref, watch } f
 import { NButton, NTag } from 'naive-ui';
 import HostAlerts from './modules/host-alerts.vue';
 import type { DataTableColumns } from 'naive-ui';
-import { fetchHost, fetchHosts, registerCollector, registerHost } from '@/service/api/workshop';
+import { fetchHost, fetchHosts, registerCollector, registerHost, rotateIngestCredential } from '@/service/api/workshop';
 import type { Collector, HostInput, WorkshopHost } from '@/service/api/workshop';
 import { useAppStore } from '@/store/modules/app';
 import { useAuthStore } from '@/store/modules/auth';
@@ -32,7 +32,11 @@ const dataLabels: Record<Collector['dataState'], string> = {
 };
 const registrationParent = ref<WorkshopHost | null>(null);
 const subjectLabel = computed(() => registrationParent.value ? '采集程序' : '工控机');
+const rotationTarget = ref<{ type: 'HOST' | 'COLLECTOR'; id: string; label: string } | null>(null);
 const dialog = ref(false);
+const dialogTitle = computed(() => rotationTarget.value
+  ? (credential.value ? '上报凭据已轮换' : '轮换上报凭据')
+  : (credential.value ? subjectLabel.value + '已登记' : '登记' + subjectLabel.value));
 const draft = reactive<HostInput>({ code: '', name: '', lineName: '' });
 const formErrors = ref<Record<string, string>>({});
 const formError = ref('');
@@ -158,6 +162,7 @@ watch(showDrawer, visible => {
 });
 
 function openRegistration(parent: WorkshopHost | null = null) {
+  rotationTarget.value = null;
   registrationParent.value = parent;
   Object.assign(draft, { code: '', name: '', lineName: '' });
   formErrors.value = {};
@@ -186,12 +191,39 @@ async function save() {
     return;
   }
   registeredHost.value = parent ?? { ...input, collectorCount: 0, activeAlertCount: 0, hostId: data.hostId, code: data.code, state: 'PENDING', lastHeartbeatAt: null, recoveryHeartbeatCount: 0, activeAlertIds: [] };
-  credentialOwner.value = `${data.code} · ${input.name}`;
-  credential.value = data.ingestToken;
+  void loadHosts();
+  await showCredential(data.ingestToken, `${data.code} · ${input.name}`);
+}
+
+function openRotation(host: WorkshopHost, collector?: Collector) {
+  rotationTarget.value = collector
+    ? { type: 'COLLECTOR', id: collector.collectorId, label: `${collector.code} · ${collector.name}` }
+    : { type: 'HOST', id: host.hostId, label: `${host.code} · ${host.name}` };
+  formError.value = '';
+  dialog.value = true;
+}
+
+async function rotate() {
+  const target = rotationTarget.value;
+  if (!target || saving.value) return;
+  formError.value = '';
+  saving.value = true;
+  const { data, error } = await rotateIngestCredential(target.type, target.id);
+  saving.value = false;
+  if (error) {
+    formError.value = error.response?.data?.message || '未收到新凭据。请核对程序上报状态，必要时重新轮换。';
+    return;
+  }
+  void loadDetail();
+  await showCredential(data.ingestToken, target.label);
+}
+
+async function showCredential(token: string, owner: string) {
+  credentialOwner.value = owner;
+  credential.value = token;
   copied.value = false;
   copyMessage.value = '';
   confirmDismiss.value = false;
-  void loadHosts();
   await nextTick();
   tokenInput.value?.focus();
 }
@@ -215,6 +247,7 @@ function finishRegistration() {
   const host = registeredHost.value;
   credential.value = '';
   registeredHost.value = null;
+  rotationTarget.value = null;
   dialog.value = false;
   if (host) viewHost(host);
 }
@@ -294,6 +327,9 @@ onUnmounted(() => {
           <NDescriptionsItem v-if="selected.state === 'RECOVERING'" label="恢复进度">{{ selected.recoveryHeartbeatCount }} / 3 次有效心跳</NDescriptionsItem>
           <NDescriptionsItem label="所属产线">{{ selected.lineName }}</NDescriptionsItem>
         </NDescriptions>
+        <div v-if="isAdmin" class="mt-8px flex justify-end">
+          <NButton size="small" @click="openRotation(selected)">轮换主机凭据</NButton>
+        </div>
         <section class="mt-20px">
           <div class="flex items-center justify-between mb-8px">
             <h3 class="font-600">采集程序</h3>
@@ -314,6 +350,8 @@ onUnmounted(() => {
               <div class="refresh-note">最近实时采样（北京时间） {{ c.lastLiveSampledAt ? dateTime.format(new Date(c.lastLiveSampledAt)) : '尚无实时样本' }}</div>
               <div v-if="c.lastLiveReceivedAt" class="refresh-note">平台接收 {{ dateTime.format(new Date(c.lastLiveReceivedAt)) }}</div>
               <div v-if="c.state === 'RECOVERING'">恢复进度 {{ c.recoveryHeartbeatCount }} / 3</div>
+              <NButton v-if="isAdmin" class="mt-8px" size="small" :aria-label="'轮换 ' + c.code + ' 的凭据'"
+                @click="openRotation(selected, c)">轮换程序凭据</NButton>
             </NListItem>
           </NList>
         </section>
@@ -321,10 +359,20 @@ onUnmounted(() => {
       </NDrawerContent>
     </NDrawer>
 
-    <NModal v-model:show="dialog" preset="card" :title="credential ? subjectLabel + '已登记' : '登记' + subjectLabel"
+    <NModal v-model:show="dialog" preset="card" :title="dialogTitle"
       :style="{ width: 'min(480px, calc(100vw - 32px))' }" :mask-closable="false" :close-on-esc="!credential && !saving"
       :closable="!credential && !saving">
-      <NForm v-if="!credential" :disabled="saving" :model="draft" @submit.prevent="save">
+      <NSpace v-if="rotationTarget && !credential" vertical :size="14">
+        <div><strong>{{ rotationTarget.label }}</strong></div>
+        <div class="break-all text-12px">对象 ID {{ rotationTarget.id }}</div>
+        <NAlert type="warning">确认后，旧凭据和当前会话立即失效。请保存新凭据，并用它重启对应的上报进程。</NAlert>
+        <NAlert v-if="formError" type="error" role="alert">{{ formError }}</NAlert>
+        <NSpace justify="end">
+          <NButton :disabled="saving" @click="dialog = false">取消</NButton>
+          <NButton type="warning" :loading="saving" @click="rotate">确认轮换</NButton>
+        </NSpace>
+      </NSpace>
+      <NForm v-else-if="!credential" :disabled="saving" :model="draft" @submit.prevent="save">
         <NFormItem  :label="subjectLabel + '编码'" label-for="host-code" :validation-status="formErrors.code ? 'error' : undefined" :feedback="formErrors.code">
           <NInput v-model:value="draft.code" :maxlength="32" placeholder="如 IPC-01" :input-props="{ id: 'host-code', required: true }" />
         </NFormItem>
@@ -342,12 +390,12 @@ onUnmounted(() => {
       </NForm>
 
       <NSpace v-else vertical :size="14">
-        <span>{{ credentialOwner }} · 待接入</span>
+        <span>{{ credentialOwner }}</span>
         <div class="credential-field">
           <label for="workshop-token">上报凭据（仅本次显示）</label>
           <input id="workshop-token" ref="tokenInput" :value="credential" readonly @focus="tokenInput?.select()">
         </div>
-        <span>保存凭据后，在目标机启动对应的上报进程，再回到详情确认首条心跳。</span>
+        <span>保存凭据后，在目标机启动对应的上报进程，再回到详情确认新心跳。</span>
         <span v-if="copyMessage" role="status">{{ copyMessage }}</span>
         <NAlert v-if="confirmDismiss && !copied" type="warning">关闭后无法再次查看，请确认已保存凭据。</NAlert>
         <NSpace justify="end">

@@ -3,8 +3,11 @@ package com.plccontrol;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.Pattern;
+import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
@@ -12,18 +15,20 @@ import java.time.*;
 import java.util.UUID;
 
 @RestController
-@RequestMapping("/api/v1/ingest")
+@RequestMapping("/api/v1")
 class Ingest {
     private final JdbcClient db;
 
     private final MonitorTime time;
     private final HostMonitoring monitoring;
     private final Sampling sampling;
+    private final Access access;
 
-    Ingest(JdbcClient db, MonitorTime time, HostMonitoring monitoring, Sampling sampling) {
+    Ingest(JdbcClient db, MonitorTime time, HostMonitoring monitoring, Sampling sampling, Access access) {
         this.time = time;
         this.monitoring = monitoring;
         this.sampling = sampling;
+        this.access = access;
         this.db = db;
     }
 
@@ -33,19 +38,62 @@ class Ingest {
     record Progress(@Positive long sampleSeq, @NotNull Instant sampledAt, @NotNull SampleKind kind) {}
     record Pulse(@NotNull UUID sessionId, @Positive long seq, @NotNull Instant sentAt, @Valid Progress progress) {}
     record Receipt(Instant serverTime, String heartbeatResult, String progressResult) {}
+    record Rotation(@NotNull @Pattern(regexp = "HOST|COLLECTOR") String subjectType, @NotNull UUID subjectId) {}
+    record Rotated(String ingestToken) {}
     private record Session(String sessionId, String startupId, String startedAt, long lastSeq, String lastSentAt) {}
 
     private record Source(String id, String hostId, Signal kind) {}
 
     private Source lockSource(String header) {
         String hash = Access.bearerHash(header);
-        var host = db.sql("SELECT id FROM host WHERE ingest_hash=? FOR UPDATE").param(hash).query(String.class).optional();
-        if (host.isPresent()) return new Source(host.get(), host.get(), Signal.HOST);
-        var source = db.sql("SELECT id,host_id FROM collector WHERE ingest_hash=?").param(hash)
-                .query((rs,row) -> new Source(rs.getString("id"),rs.getString("host_id"),Signal.COLLECTOR))
-                .optional().orElseThrow(ApiError::unauthorized);
-        db.sql("SELECT id FROM host WHERE id=? FOR UPDATE").param(source.hostId()).query(String.class).single();
+        var source = db.sql("SELECT id FROM host WHERE ingest_hash=?").param(hash).query(String.class)
+                .optional().map(id -> new Source(id, id, Signal.HOST))
+                .or(() -> db.sql("SELECT id,host_id FROM collector WHERE ingest_hash=?").param(hash)
+                        .query((rs, row) -> new Source(rs.getString("id"), rs.getString("host_id"), Signal.COLLECTOR)).optional())
+                .orElseThrow(ApiError::unauthorized);
+        lockHost(source.hostId());
+        // The lookup above only routes to the lock. A rotation may have committed while this request waited.
+        if (db.sql("SELECT id FROM " + source.kind().table + " WHERE id=? AND ingest_hash=?")
+                .params(source.id(), hash).query(String.class).optional().isEmpty()) {
+            throw ApiError.unauthorized();
+        }
         return source;
+    }
+
+    private void lockHost(String hostId) {
+        db.sql("SELECT id FROM host WHERE id=? FOR UPDATE").param(hostId).query(String.class)
+                .optional().orElseThrow(Ingest::subjectNotFound);
+    }
+
+    private static ApiError subjectNotFound() {
+        return new ApiError(404, "NOT_FOUND", "未找到上报对象");
+    }
+
+    @PostMapping("/ingest-credentials/rotate")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    ResponseEntity<Rotated> rotate(@RequestHeader(value = "Authorization", required = false) String header,
+                                  @RequestBody @Valid Rotation input) {
+        if (!access.role(header).equals("ADMIN")) throw new ApiError(403, "FORBIDDEN", "仅管理员可轮换上报凭据");
+        var kind = Signal.valueOf(input.subjectType());
+        String id = input.subjectId().toString();
+        String hostId = kind == Signal.HOST ? id : db.sql("SELECT host_id FROM collector WHERE id=?")
+                .param(id).query(String.class).optional().orElseThrow(Ingest::subjectNotFound);
+        lockHost(hostId);
+        var source = new Source(id, hostId, kind);
+        String token = Access.issueToken();
+        int updated = db.sql("UPDATE " + kind.table + " SET ingest_hash=? WHERE id=?").params(Access.hash(token), id).update();
+        if (updated == 0) throw subjectNotFound();
+        retire(source, current(source));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new Rotated(token));
+    }
+
+    private void retire(Source source, Session session) {
+        if (session == null) return;
+        var kind = source.kind();
+        monitoring.resetRecovery(kind, source.id());
+        db.sql("INSERT INTO " + kind.replaced + "(" + kind.key + ", startup_id) VALUES (?, ?)")
+                .params(source.id(), session.startupId()).update();
+        db.sql("DELETE FROM " + kind.sessions + " WHERE " + kind.key + "=?").param(source.id()).update();
     }
 
     private Session current(Source source) {
@@ -60,8 +108,8 @@ class Ingest {
         }
     }
 
-    @PostMapping("/sessions")
-    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    @PostMapping("/ingest/sessions")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     ResponseEntity<Opened> start(@RequestHeader(value = "Authorization", required = false) String header,
                                  @RequestBody @Valid Startup request) {
         Source source = lockSource(header);
@@ -85,19 +133,14 @@ class Ingest {
             throw new ApiError(409, "STARTUP_STALE", "启动时间早于当前会话或与其相同");
         }
         String session = UUID.randomUUID().toString();
-        if (current != null) {
-            monitoring.resetRecovery(kind,id);
-            db.sql("INSERT INTO " + kind.replaced + "(" + kind.key + ", startup_id) VALUES (?, ?)")
-                    .params(id, current.startupId()).update();
-            db.sql("DELETE FROM " + kind.sessions + " WHERE " + kind.key + "=?").param(id).update();
-        }
+        retire(source, current);
         db.sql("INSERT INTO " + kind.sessions + "(" + kind.key + ", session_id, startup_id, started_at) VALUES (?, ?, ?, ?)")
                 .params(id, session, startup, request.startedAt().toString()).update();
         return ResponseEntity.status(201).body(new Opened(session, now, 5));
     }
 
-    @PostMapping("/heartbeats")
-    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    @PostMapping("/ingest/heartbeats")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     Receipt report(@RequestHeader(value = "Authorization", required = false) String header,
                    @RequestBody @Valid Pulse pulse) {
         Source source = lockSource(header);
