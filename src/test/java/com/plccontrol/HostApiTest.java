@@ -817,7 +817,8 @@ class HostApiTest {
                 assertThat(conflict.path("version").asLong()).isEqualTo(version + 1);
                 assertThat(conflict.path("assigneeId")).isEqualTo(accepted.path("assigneeId"));
             }
-            var close = Map.of("version", version + 1, "resolution", "  已更换故障网线  ");
+            String resolution = "已更换故障网线" + "🔧".repeat(993);
+            var close = Map.of("version", version + 1, "resolution", "  " + resolution + "  ");
             request(HttpMethod.POST, path + "/close", loser, close, 403);
             var active = request(HttpMethod.POST, path + "/close", winner, close, 409);
             assertThat(active.path("code").asText()).isEqualTo("ALERT_NOT_RECOVERED");
@@ -835,6 +836,9 @@ class HostApiTest {
             assertThat(recovered.path("status").asText()).isEqualTo("IN_PROGRESS");
             assertThat(recovered.at("/alert/recoveryEvidence/heartbeatTimes").size()).isEqualTo(3);
             request(HttpMethod.POST, path + "/close", winner, Map.of("version", version + 1, "resolution", "  "), 400);
+            request(HttpMethod.POST, path + "/close", winner, Map.of("version", version + 1, "resolution", true), 400);
+            request(HttpMethod.POST, path + "/close", winner, Map.of("version", version + 1, "resolution", 123), 400);
+            request(HttpMethod.POST, path + "/close", winner, Map.of("version", version + 1, "resolution", "测".repeat(1001)), 400);
             var stale = request(HttpMethod.POST, path + "/close", winner, Map.of("version", version, "resolution", "测试"), 409);
             assertThat(stale.path("code").asText()).isEqualTo("WORK_ORDER_STATE_CONFLICT");
             var closed = request(HttpMethod.POST, path + "/close", winner, close, 200);
@@ -844,7 +848,7 @@ class HostApiTest {
             var history = request(HttpMethod.GET, path, loser, null, 200).path("events");
             assertThat(history.size()).isEqualTo(3);
             assertThat(history.at("/2/action").asText()).isEqualTo("CLOSED");
-            assertThat(history.at("/2/detail").asText()).isEqualTo("已更换故障网线");
+            assertThat(history.at("/2/detail").asText()).isEqualTo(resolution);
             assertThat(history.at("/2/actorId")).isEqualTo(closed.path("assigneeId"));
         } finally {
             pool.shutdownNow();

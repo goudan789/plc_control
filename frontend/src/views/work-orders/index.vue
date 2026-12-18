@@ -17,16 +17,19 @@ const isRepairer = computed(() => auth.userInfo.roles.includes('REPAIR'));
 const mineOnly = ref(false);
 const resolution = ref('');
 const actionError = ref('');
-const action = ref<'claim' | 'close'>();
+const action = ref<{ kind: 'claim' | 'close'; orderId: string }>();
 let mounted = true;
 const eventLabels: Record<string, string> = { CREATED: '创建工单', CLAIMED: '认领工单', CLOSED: '结单' };
 const rows = ref<WorkOrder[]>([]);
 const page = ref(1);
+const pageSize = 20;
+const resolutionLength = computed(() => Array.from(resolution.value.trim()).length);
 const total = ref(0);
 const status = ref<WorkOrderStatus | undefined>();
 const loading = ref(true);
 const listError = ref('');
 const detail = ref<WorkOrderDetail>();
+const detailAction = computed(() => action.value?.orderId === detail.value?.workOrderId ? action.value?.kind : undefined);
 const ownsDetail = computed(() => Boolean(detail.value?.assigneeId && detail.value.assigneeId === auth.userInfo.userId));
 const detailError = ref('');
 const showDetail = ref(false);
@@ -70,6 +73,11 @@ async function loadList() {
     listError.value = '工单读取失败，请重试。';
     return;
   }
+  const lastPage = Math.max(1, Math.ceil(response.data.total / pageSize));
+  if (page.value > lastPage) {
+    page.value = lastPage;
+    return;
+  }
   rows.value = response.data.items;
   total.value = response.data.total;
 }
@@ -93,7 +101,7 @@ async function loadDetail() {
 async function submit(kind: 'claim' | 'close') {
   const order = detail.value;
   if (!order || action.value) return;
-  action.value = kind;
+  action.value = { kind, orderId: order.workOrderId };
   actionError.value = '';
   try {
     const response = kind === 'claim'
@@ -154,7 +162,7 @@ onUnmounted(() => {
       </NListItem>
     </NList>
     <NDataTable v-else :columns="columns" :data="rows" :pagination="false" :row-key="row => row.workOrderId" />
-    <NPagination v-if="total > 20" v-model:page="page" class="mt-12px" :page-size="20" :item-count="total" />
+    <NPagination v-if="total > pageSize" v-model:page="page" class="mt-12px" :page-size="pageSize" :item-count="total" />
 
     <NDrawer :show="showDetail" :width="app.isMobile ? '100%' : 520" placement="right" @update:show="close">
       <NDrawerContent title="工单详情" closable>
@@ -170,18 +178,20 @@ onUnmounted(() => {
             <div class="flex gap-8px">
               <NButton size="small" secondary :disabled="Boolean(action)" @click="loadDetail">刷新详情</NButton>
               <NButton v-if="isRepairer && detail.status === 'UNASSIGNED'" size="small" type="primary"
-                :loading="action === 'claim'" :disabled="Boolean(action)" @click="submit('claim')">认领工单</NButton>
+                :loading="detailAction === 'claim'" :disabled="Boolean(action)" @click="submit('claim')">认领工单</NButton>
             </div>
           </div>
           <NAlert v-if="actionError" type="warning" role="alert" class="mb-12px">{{ actionError }}</NAlert>
           <template v-if="isRepairer && ownsDetail && detail.status === 'IN_PROGRESS'">
             <NForm v-if="detail.alertRecoveredAt" class="mb-16px" @submit.prevent="submit('close')">
               <NFormItem label="处理结果" label-for="work-order-resolution">
-                <NInput v-model:value="resolution" type="textarea" :maxlength="1000" show-count
-                  :input-props="{ id: 'work-order-resolution' }" :disabled="Boolean(action)" />
+                <NInput v-model:value="resolution" type="textarea" :maxlength="2000"
+                  :input-props="{ id: 'work-order-resolution', 'aria-describedby': 'work-order-resolution-length' }"
+                  :disabled="Boolean(action)" />
               </NFormItem>
-              <NButton type="primary" attr-type="submit" :loading="action === 'close'"
-                :disabled="!resolution.trim() || Boolean(action)">确认结单</NButton>
+              <p id="work-order-resolution-length" class="mb-8px text-12px">{{ resolutionLength }} / 1000</p>
+              <NButton type="primary" attr-type="submit" :loading="detailAction === 'close'"
+                :disabled="!resolutionLength || resolutionLength > 1000 || Boolean(action)">确认结单</NButton>
             </NForm>
             <NAlert v-else type="info" class="mb-12px">关联告警尚未恢复。恢复后可以填写处理结果并结单。</NAlert>
           </template>

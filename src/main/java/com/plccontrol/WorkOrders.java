@@ -1,7 +1,7 @@
 package com.plccontrol;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 import org.springframework.dao.DataAccessException;
@@ -63,9 +63,16 @@ class WorkOrders {
                  String toStatus, String detail) {}
 
     record Claim(@Positive long version) {}
-    record Close(@Positive long version, @NotBlank @Size(max = 1000) String resolution) {
-        Close {
-            if (resolution != null) resolution = resolution.strip();
+    record Close(@Positive long version, JsonNode resolution) {
+        String normalizedResolution() {
+            if (resolution == null || !resolution.isTextual()) {
+                throw ApiError.field("resolution", "处理结果须为文本");
+            }
+            String text = resolution.asText().strip();
+            if (text.isEmpty() || text.codePointCount(0, text.length()) > 1000) {
+                throw ApiError.field("resolution", "处理结果须为 1 到 1000 个字符");
+            }
+            return text;
         }
     }
 
@@ -118,6 +125,7 @@ class WorkOrders {
         String id = workOrderId.toString();
         var current = lockForAction(id);
         if (!actor.equals(current.assigneeId())) throw new ApiError(403, "FORBIDDEN", "仅当前认领人可结单");
+        String resolution = input.normalizedResolution();
         requireVersionAndState(current, input.version(), IN_PROGRESS);
         if (current.alertRecoveredAt() == null) {
             throw orderError(current, "ALERT_NOT_RECOVERED", "关联告警尚未恢复");
@@ -128,7 +136,7 @@ class WorkOrders {
                 WHERE id=? AND status=? AND version=? AND assignee_id=?
                 """).params(CLOSED, now, id, IN_PROGRESS, input.version(), actor).update();
         if (changed != 1) throw conflict(order(id));
-        appendEvent(id, "CLOSED", actor, now, IN_PROGRESS, CLOSED, input.resolution());
+        appendEvent(id, "CLOSED", actor, now, IN_PROGRESS, CLOSED, resolution);
         return order(id);
     }
 
