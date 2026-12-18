@@ -91,6 +91,8 @@ class Ingest {
         if (session == null) return;
         var kind = source.kind();
         monitoring.resetRecovery(kind, source.id());
+        db.sql("INSERT INTO retired_ingest_session(session_id,subject_type,subject_id,started_at) VALUES (?,?,?,?)")
+                .params(session.sessionId(), kind.name(), source.id(), session.startedAt()).update();
         db.sql("INSERT INTO " + kind.replaced + "(" + kind.key + ", startup_id) VALUES (?, ?)")
                 .params(source.id(), session.startupId()).update();
         db.sql("DELETE FROM " + kind.sessions + " WHERE " + kind.key + "=?").param(source.id()).update();
@@ -100,6 +102,27 @@ class Ingest {
         var kind = source.kind();
         return db.sql("SELECT session_id,startup_id,started_at,last_seq,last_sent_at FROM " + kind.sessions + " WHERE " + kind.key + "=?")
                 .param(source.id()).query(Session.class).optional().orElse(null);
+    }
+
+    private Instant previousStartup(Source source, Session current) {
+        if (current != null) return Instant.parse(current.startedAt());
+        return db.sql("""
+                SELECT started_at FROM retired_ingest_session WHERE subject_type=? AND subject_id=?
+                ORDER BY id DESC LIMIT 1
+                """).params(source.kind().name(), source.id()).query(String.class).optional().map(Instant::parse).orElse(null);
+    }
+
+    private boolean belongsElsewhere(String sessionId, Source source) {
+        return db.sql("""
+                SELECT 1 FROM (
+                    SELECT 'HOST' AS subject_type,host_id AS subject_id FROM ingest_session WHERE session_id=:session
+                    UNION ALL
+                    SELECT 'COLLECTOR',collector_id FROM collector_session WHERE session_id=:session
+                    UNION ALL
+                    SELECT subject_type,subject_id FROM retired_ingest_session WHERE session_id=:session
+                ) owner WHERE subject_type<>:kind OR subject_id<>:id LIMIT 1
+                """).param("session",sessionId).param("kind", source.kind().name()).param("id",source.id())
+                .query(Integer.class).optional().isPresent();
     }
 
     private void checkTime(Instant time, Instant now, int maxAge) {
@@ -129,7 +152,8 @@ class Ingest {
             throw new ApiError(409, "SESSION_REPLACED", "该启动会话已被替换");
         }
         checkTime(request.startedAt(), now, 30);
-        if (current != null && !request.startedAt().isAfter(Instant.parse(current.startedAt()))) {
+        Instant previous = previousStartup(source, current);
+        if (previous != null && !request.startedAt().isAfter(previous)) {
             throw new ApiError(409, "STARTUP_STALE", "启动时间早于当前会话或与其相同");
         }
         String session = UUID.randomUUID().toString();
@@ -149,8 +173,7 @@ class Ingest {
         Session session = current(source);
         String sessionId = pulse.sessionId().toString();
         if (session == null || !session.sessionId().equals(sessionId)) {
-            if (db.sql("SELECT session_id FROM ingest_session WHERE session_id=:session UNION ALL SELECT session_id FROM collector_session WHERE session_id=:session").param("session", sessionId)
-                    .query(String.class).optional().isPresent()) {
+            if (belongsElsewhere(sessionId, source)) {
                 throw new ApiError(403, "FORBIDDEN", "凭据与上报对象不匹配");
             }
             throw new ApiError(409, "SESSION_REPLACED", "会话已失效");

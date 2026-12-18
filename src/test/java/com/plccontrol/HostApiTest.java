@@ -416,6 +416,8 @@ class HostApiTest {
             assertThat(token).isNotBlank().isNotEqualTo(child.token());
             var oldPulse = Map.of("sessionId", child.id(), "seq", 3, "sentAt", TimeConfig.fixed);
             request(HttpMethod.POST, "/ingest/heartbeats", child.token(), oldPulse, 401);
+            assertThat(request(HttpMethod.POST, "/ingest/heartbeats", sibling.token(), oldPulse, 403).path("code").asText())
+                    .isEqualTo("FORBIDDEN");
             assertThat(request(HttpMethod.POST, "/ingest/heartbeats", token, oldPulse, 409).path("code").asText())
                     .isEqualTo("SESSION_REPLACED");
             request(HttpMethod.POST, "/ingest/heartbeats", token,
@@ -467,6 +469,12 @@ class HostApiTest {
             request(HttpMethod.POST, "/ingest/sessions", host.token(), next, 401);
             assertThat(request(HttpMethod.POST, "/ingest/sessions", rotated, next, 409).path("code").asText())
                     .isEqualTo("SESSION_REPLACED");
+            var freshIdAtOldTime = Map.of("startupId", UUID.randomUUID(), "startedAt", TimeConfig.fixed);
+            assertThat(request(HttpMethod.POST, "/ingest/sessions", rotated, freshIdAtOldTime, 409).path("code").asText())
+                    .isEqualTo("STARTUP_STALE");
+            TimeConfig.fixed = base.plusSeconds(2);
+            request(HttpMethod.POST, "/ingest/sessions", rotated,
+                    Map.of("startupId", UUID.randomUUID(), "startedAt", TimeConfig.fixed), 201);
             assertThat(readHost(host, host.admin()).path("lastHeartbeatAt")).isEqualTo(last);
         } finally { TimeConfig.fixed = null; }
     }

@@ -172,3 +172,12 @@ CREATE TABLE IF NOT EXISTS data_stale_alert (
     UNIQUE KEY active_alert (active_collector),
     INDEX collector_history (collector_id, detected_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS retired_ingest_session (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    session_id CHAR(36) NOT NULL UNIQUE,
+    subject_type VARCHAR(12) NOT NULL,
+    subject_id CHAR(36) NOT NULL,
+    started_at VARCHAR(40) NOT NULL,
+    INDEX subject_history (subject_type, subject_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
