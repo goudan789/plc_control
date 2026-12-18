@@ -16,4 +16,9 @@ enum Signal {
         this.alerts = table + "_alert";
         this.active = "active_" + table;
     }
+
+    void resetRecovery(org.springframework.jdbc.core.simple.JdbcClient db, String subject) {
+        db.sql("UPDATE " + alerts + " SET recovery_session=NULL,first_at=NULL,second_at=NULL WHERE " + active + "=?")
+                .param(subject).update();
+    }
 }

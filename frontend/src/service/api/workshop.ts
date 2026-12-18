@@ -10,6 +10,7 @@ export interface WorkshopHost {
   state: string;
   recoveryHeartbeatCount: number;
   activeAlertIds: string[];
+  effectivePauses: string[];
   lastHeartbeatAt: string | null;
 }
 
@@ -23,6 +24,7 @@ export interface Collector {
   state: string;
   recoveryHeartbeatCount: number;
   activeAlertIds: string[];
+  effectivePauses: string[];
   lastHeartbeatAt: string | null;
 }
 
@@ -38,6 +40,7 @@ export interface HostAlert {
   subjectType: 'HOST' | 'COLLECTOR';
   alertId: string;
   workOrderId: string | null;
+  pauses?: MonitoringPause[];
   status: 'ACTIVE' | 'RECOVERED';
   detectedAt: string;
   recoveredAt: string | null;
@@ -81,7 +84,7 @@ export function fetchHosts(params: { page: number; size: number; keyword?: strin
 }
 
 export function fetchHost(hostId: string, signal: AbortSignal) {
-  return request<{ host: WorkshopHost; collectors: Collector[] }>({ url: `/hosts/${encodeURIComponent(hostId)}`, signal });
+  return request<{ host: WorkshopHost; collectors: Collector[]; pauses: MonitoringPause[] }>({ url: `/hosts/${encodeURIComponent(hostId)}`, signal });
 }
 
 export function registerHost(data: HostInput) {
@@ -135,4 +138,28 @@ export function fetchWorkOrders(page: number, status: WorkOrderStatus | undefine
 
 export function fetchWorkOrder(id: string, signal: AbortSignal) {
   return request<WorkOrderDetail>({ url: `/work-orders/${encodeURIComponent(id)}`, signal });
+}
+
+export interface MonitoringPause {
+  pauseId: string;
+  subjectType: 'HOST' | 'COLLECTOR';
+  subjectId: string;
+  actorId: string;
+  reason: string;
+  startedAt: string;
+  endsAt: string;
+  actualEndedAt: string | null;
+  endedBy: string | null;
+  endReason: string | null;
+  status: 'ACTIVE' | 'ENDED';
+}
+
+export function createMonitoringPause(data: {
+  subjectType: MonitoringPause['subjectType']; subjectId: string; reason: string; endsAt: string; requestId: string;
+}) {
+  return request<MonitoringPause>({ url: '/monitoring-pauses', method: 'post', data });
+}
+
+export function endMonitoringPause(pauseId: string, reason: string) {
+  return request<MonitoringPause>({ url: `/monitoring-pauses/${encodeURIComponent(pauseId)}/end`, method: 'post', data: { reason } });
 }

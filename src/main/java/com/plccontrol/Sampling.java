@@ -36,7 +36,8 @@ class Sampling {
     void openRecoveryWindows(String host, LocalDateTime now) {
         db.sql("""
                 UPDATE collector_sampling s JOIN collector c ON c.id=s.collector_id
-                SET s.resume_at=? WHERE c.host_id=? AND c.unconfirmed
+                SET s.resume_at=? WHERE c.host_id=? AND c.unconfirmed AND NOT EXISTS
+                (SELECT 1 FROM monitoring_pause p WHERE p.subject_type='COLLECTOR' AND p.active_subject=c.id)
                 """).params(now, host).update();
     }
 
@@ -45,9 +46,10 @@ class Sampling {
         boolean online = online(collector);
         if (!wasOnline && online) {
             db.sql("""
-                    INSERT INTO collector_sampling(collector_id,online_since) VALUES(?,?)
+                    INSERT INTO collector_sampling(collector_id,online_since,resume_at)
+                    VALUES(?,?,(SELECT resumed_at FROM monitoring_resume WHERE subject_type='COLLECTOR' AND subject_id=?))
                     ON DUPLICATE KEY UPDATE online_since=?
-                    """).params(collector, now, now).update();
+                    """).params(collector, now, collector, now).update();
         }
         var position = position(collector).orElseThrow();
         var progress = pulse.progress();

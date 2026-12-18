@@ -46,10 +46,12 @@ class Alerts {
 
     private final JdbcClient db;
     private final Access access;
+    private final Pauses pauses;
 
-    Alerts(JdbcClient db, Access access) {
+    Alerts(JdbcClient db, Access access, Pauses pauses) {
         this.db = db;
         this.access = access;
+        this.pauses = pauses;
     }
 
     @GetMapping("/{alertId}")
@@ -60,9 +62,18 @@ class Alerts {
     }
 
     Map<String,Object> find(String alertId) {
-        return db.sql(COLUMNS + ALL_ALERTS + WITH_WORK_ORDER + " WHERE alerts.id=?").param(alertId).query(ALERT_DETAILS)
+        var detail = db.sql(COLUMNS + ALL_ALERTS + WITH_WORK_ORDER + " WHERE alerts.id=?").param(alertId)
+                .query((rs, row) -> new AlertWithHost(rs.getString("host_id"), ALERT_DETAILS.mapRow(rs, row)))
                 .optional().orElseThrow(() -> new ApiError(404,"NOT_FOUND","未找到告警"));
+        var values = detail.details();
+        var history = pauses.duringAlert(detail.hostId(), (String) values.get("subjectId"),
+                (Instant) values.get("detectedAt"), (Instant) values.get("recoveredAt"));
+        values.put("pauseIds", history.stream().map(Pauses.Pause::pauseId).toList());
+        values.put("pauses", history);
+        return values;
     }
+
+    private record AlertWithHost(String hostId, Map<String,Object> details) {}
 
     @GetMapping
     Map<String,Object> list(@RequestHeader(value="Authorization",required=false) String header,

@@ -18,12 +18,14 @@ class HostMonitoring {
     private final MonitorTime time;
     private final TransactionTemplate transactions;
     private final Sampling sampling;
+    private final Pauses pauses;
 
-    HostMonitoring(JdbcClient db, MonitorTime time, TransactionTemplate transactions, Sampling sampling) {
+    HostMonitoring(JdbcClient db, MonitorTime time, TransactionTemplate transactions, Sampling sampling, Pauses pauses) {
         this.db = db;
         this.time = time;
         this.transactions = transactions;
         this.sampling = sampling;
+        this.pauses = pauses;
     }
 
     // Ingestion and scanning both serialize on host.id before reading signal or alert state.
@@ -46,8 +48,11 @@ class HostMonitoring {
                                 AND (c.resume_since IS NULL OR c.resume_since<=c.last_heartbeat)
                                 AND GREATEST(s.online_since,COALESCE(s.received_at,s.online_since),
                                              COALESCE(s.resume_at,s.online_since))<=:stale)
+                   OR EXISTS (SELECT 1 FROM monitoring_pause p WHERE p.host_id=h.id AND p.actual_ended_at IS NULL AND p.ends_at<=:now)
+                   OR EXISTS (SELECT 1 FROM monitoring_resume r WHERE r.host_id=h.id AND r.waiting AND r.resumed_at<=:offline)
                 ORDER BY h.id
                 """).param("offline", MonitorTime.utc(snapshot.minus(OFFLINE_AFTER)))
+                .param("now", MonitorTime.utc(snapshot))
                 .param("expired", MonitorTime.utc(snapshot.minus(MAX_RECOVERY_INTERVAL)))
                 .param("stale", MonitorTime.utc(snapshot.minus(Sampling.STALE_AFTER))).query(String.class).list();
         for (var id : ids) {
@@ -55,21 +60,34 @@ class HostMonitoring {
                 var locked = db.sql("SELECT id FROM host WHERE id=? FOR UPDATE SKIP LOCKED").param(id).query(String.class).optional();
                 if (locked.isEmpty()) return;
                 Instant now = time.now();
-                db.sql("SELECT last_heartbeat FROM host WHERE id=?").param(id).query(LocalDateTime.class).optional()
-                        .ifPresent(last -> detect(Signal.HOST,id,last.toInstant(ZoneOffset.UTC),now));
-                scanCollectors(id, now);
+                pauses.expire(id, now);
+                if (pauses.paused(id, id)) return;
+                boolean waiting = waiting(Signal.HOST, id, now);
+                if (!waiting) {
+                    db.sql("SELECT last_heartbeat FROM host WHERE id=?").param(id).query(LocalDateTime.class).optional()
+                            .ifPresent(last -> detect(Signal.HOST, id, last.toInstant(ZoneOffset.UTC), now));
+                }
+                scanCollectors(id, now, waiting || activeAlert(Signal.HOST, id).isPresent());
             });
         }
     }
 
-    private void scanCollectors(String host, Instant now) {
-        boolean blocked = activeAlert(Signal.HOST, host).isPresent();
+    private boolean waiting(Signal kind, String id, Instant now) {
+        var resume = pauses.window(kind, id).filter(Pauses.Resume::waiting);
+        if (resume.isEmpty()) return false;
+        if (MonitorTime.utc(now).isBefore(resume.get().resumedAt().plus(OFFLINE_AFTER))) return true;
+        pauses.stopWaiting(kind, id);
+        return false;
+    }
+
+    private void scanCollectors(String host, Instant now, boolean blocked) {
         var cutoff = MonitorTime.utc(now.minus(OFFLINE_AFTER));
         var children = db.sql("SELECT id,last_heartbeat,resume_since FROM collector WHERE host_id=? AND last_heartbeat IS NOT NULL ORDER BY id")
                 .param(host).query((rs,n) -> new CollectorTimes(rs.getString("id"),
                         rs.getObject("last_heartbeat",LocalDateTime.class),rs.getObject("resume_since",LocalDateTime.class))).list();
         for (var row : children) {
             String id = row.id();
+            if (pauses.paused(host, id) || waiting(Signal.COLLECTOR, id, now)) continue;
             if (blocked && !row.last().isAfter(cutoff)) {
                 db.sql("UPDATE collector SET unconfirmed=TRUE,resume_since=NULL WHERE id=?").param(id).update();
                 resetRecovery(Signal.COLLECTOR,id);
@@ -109,8 +127,7 @@ class HostMonitoring {
     }
 
     void resetRecovery(Signal kind, String subject) {
-        db.sql("UPDATE " + kind.alerts + " SET recovery_session=NULL,first_at=NULL,second_at=NULL WHERE " + kind.active + "=?")
-                .param(subject).update();
+        kind.resetRecovery(db, subject);
     }
 
     void observeRecovery(Signal kind, String subject, UUID sessionId, Instant now) {
@@ -126,7 +143,8 @@ class HostMonitoring {
             db.sql("UPDATE " + kind.alerts + " SET " + field + "=? WHERE id=?").params(received, alert.id()).update();
             if (kind == Signal.HOST && alert.secondAt() != null) {
                 sampling.openRecoveryWindows(subject, received);
-                db.sql("UPDATE collector SET unconfirmed=FALSE,resume_since=? WHERE host_id=? AND unconfirmed=TRUE")
+                db.sql("UPDATE collector SET unconfirmed=FALSE,resume_since=? WHERE host_id=? AND unconfirmed=TRUE AND NOT EXISTS "
+                        + "(SELECT 1 FROM monitoring_pause p WHERE p.subject_type='COLLECTOR' AND p.active_subject=collector.id)")
                         .params(received,subject).update();
             }
         }

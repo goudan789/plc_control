@@ -607,6 +607,127 @@ class HostApiTest {
         } finally { TimeConfig.fixed = null; }
     }
 
+    @Test
+    void hostPauseCoversCollectorsAndTheirOwnPauseSurvivesParentEnd() {
+        var host = connectHost();
+        var child = collector(host, "A");
+        collector(host, "B");
+        var duty = login("duty");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            TimeConfig.fixed = base;
+            pulse(host, 1);
+            pulse(child, 1);
+            var initial = request(HttpMethod.GET, host.hostPath(), duty, null, 200);
+            String childId = initial.at("/collectors/0/collectorId").asText();
+            String hostId = initial.at("/host/hostId").asText();
+            var body = pauseBody("HOST", hostId, base.plusSeconds(40));
+            request(HttpMethod.POST, "/monitoring-pauses", host.admin(), body, 403);
+            var parent = request(HttpMethod.POST, "/monitoring-pauses", duty, body, 201);
+            assertThat(request(HttpMethod.POST, "/monitoring-pauses", duty, body, 200).path("pauseId")).isEqualTo(parent.path("pauseId"));
+            var changed = new java.util.HashMap<>(body);
+            changed.put("reason", "改了原因");
+            assertThat(request(HttpMethod.POST, "/monitoring-pauses", duty, changed, 409).path("code").asText())
+                    .isEqualTo("IDEMPOTENCY_KEY_REUSED");
+            var conflict = request(HttpMethod.POST, "/monitoring-pauses", duty, pauseBody("HOST",hostId,base.plusSeconds(45)), 409);
+            assertThat(conflict.path("code").asText()).isEqualTo("PAUSE_EXISTS");
+            assertThat(conflict.path("pauseId")).isEqualTo(parent.path("pauseId"));
+            var direct = request(HttpMethod.POST, "/monitoring-pauses", duty, pauseBody("COLLECTOR",childId,base.plusSeconds(60)), 201);
+            var paused = request(HttpMethod.GET, host.hostPath(), duty, null, 200);
+            assertThat(paused.at("/host/state").asText()).isEqualTo("PAUSED");
+            assertThat(paused.at("/collectors/0/state").asText()).isEqualTo("PAUSED");
+            assertThat(paused.at("/collectors/0/effectivePauses").size()).isEqualTo(2);
+            assertThat(paused.at("/collectors/1/state").asText()).isEqualTo("PAUSED");
+
+            TimeConfig.fixed = base.plusSeconds(30);
+            var ended = request(HttpMethod.POST, "/monitoring-pauses/" + parent.path("pauseId").asText() + "/end", duty, null, 200);
+            assertThat(Instant.parse(ended.path("actualEndedAt").asText())).isEqualTo(TimeConfig.fixed);
+            assertThat(request(HttpMethod.POST, "/monitoring-pauses", duty, body, 200).path("status").asText()).isEqualTo("ENDED");
+            var still = request(HttpMethod.GET, host.hostPath(), duty, null, 200);
+            assertThat(still.at("/host/state").asText()).isEqualTo("RESUMING");
+            assertThat(still.at("/collectors/0/state").asText()).isEqualTo("PAUSED");
+            assertThat(still.at("/collectors/1/state").asText()).isEqualTo("PENDING");
+            pulse(host, 2);
+            TimeConfig.fixed = base.plusSeconds(55);
+            pulse(host, 3);
+            TimeConfig.fixed = base.plusSeconds(60);
+            monitoring.scan();
+            var expired = request(HttpMethod.POST, "/monitoring-pauses/" + direct.path("pauseId").asText() + "/end", duty, null, 200);
+            assertThat(Instant.parse(expired.path("actualEndedAt").asText())).isEqualTo(TimeConfig.fixed);
+            assertThat(request(HttpMethod.GET, host.hostPath(), duty, null, 200).at("/collectors/0/state").asText()).isEqualTo("RESUMING");
+        } finally { TimeConfig.fixed = null; }
+    }
+
+    @Test
+    void pausedAndLateReportsKeepOriginalAlertAndWorkOrderAndRequireNewEvidence() {
+        var host = connectHost();
+        var child = collector(host, "A");
+        var duty = login("duty");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            TimeConfig.fixed = base;
+            pulse(host, 1);
+            sample(child, 1, 1, base, "LIVE");
+            TimeConfig.fixed = base.plusSeconds(19);
+            pulse(child, 2);
+            TimeConfig.fixed = base.plusSeconds(20);
+            monitoring.scan();
+            String alert = readHost(host, duty).at("/activeAlertIds/0").asText();
+            String workOrder = request(HttpMethod.POST, "/alerts/" + alert + "/work-order", duty, null, 201)
+                    .path("workOrderId").asText();
+            String hostId = readHost(host, duty).path("hostId").asText();
+            String historyPath = "/alerts?hostId=" + hostId;
+            var pause = request(HttpMethod.POST, "/monitoring-pauses", duty, pauseBody("HOST",hostId,base.plusSeconds(60)), 201);
+            TimeConfig.fixed = base.plusSeconds(40);
+            var pausedSample = sample(child, 3, 2, TimeConfig.fixed, "LIVE");
+            assertThat(pausedSample.path("heartbeatResult").asText()).isEqualTo("OBSERVED_ONLY");
+            assertThat(pausedSample.path("progressResult").asText()).isEqualTo("PAUSED");
+            assertThat(reportAt(host, 2, TimeConfig.fixed).path("heartbeatResult").asText()).isEqualTo("OBSERVED_ONLY");
+            monitoring.scan();
+            var active = request(HttpMethod.GET, "/alerts/" + alert, duty, null, 200);
+            assertThat(active.path("status").asText()).isEqualTo("ACTIVE");
+            assertThat(active.path("workOrderId").asText()).isEqualTo(workOrder);
+            assertThat(active.at("/pauses/0/pauseId")).isEqualTo(pause.path("pauseId"));
+            assertThat(request(HttpMethod.GET, historyPath, duty, null, 200).path("total").asInt()).isOne();
+            assertThat(request(HttpMethod.GET, "/work-orders/" + workOrder, duty, null, 200).path("alertId").asText()).isEqualTo(alert);
+
+            TimeConfig.fixed = base.plusSeconds(61);
+            assertThat(reportAt(host, 3, base.plusSeconds(59)).path("heartbeatResult").asText()).isEqualTo("OBSERVED_ONLY");
+            assertThat(reportAt(child, 4, base.plusSeconds(59)).path("heartbeatResult").asText()).isEqualTo("OBSERVED_ONLY");
+            var waiting = request(HttpMethod.GET, host.hostPath(), duty, null, 200);
+            assertThat(waiting.at("/host/state").asText()).isEqualTo("RESUMING");
+            assertThat(waiting.at("/collectors/0/state").asText()).isEqualTo("RESUMING");
+            assertThat(Instant.parse(waiting.at("/host/lastHeartbeatAt").asText())).isEqualTo(base);
+            assertThat(Instant.parse(waiting.at("/collectors/0/lastLiveSampledAt").asText())).isEqualTo(base);
+            pulse(host, 4);
+            TimeConfig.fixed = base.plusSeconds(66);
+            pulse(host, 5);
+            TimeConfig.fixed = base.plusSeconds(71);
+            pulse(host, 6);
+            var recovered = request(HttpMethod.GET, "/alerts/" + alert, duty, null, 200);
+            assertThat(recovered.path("status").asText()).isEqualTo("RECOVERED");
+            assertThat(recovered.path("workOrderId").asText()).isEqualTo(workOrder);
+            assertThat(Instant.parse(recovered.at("/pauses/0/actualEndedAt").asText())).isEqualTo(base.plusSeconds(60));
+            TimeConfig.fixed = base.plusMillis(79999);
+            monitoring.scan();
+            assertThat(request(HttpMethod.GET, historyPath, duty, null, 200).path("total").asInt()).isOne();
+            TimeConfig.fixed = base.plusSeconds(80);
+            monitoring.scan();
+            assertThat(request(HttpMethod.GET, host.hostPath(), duty, null, 200).at("/collectors/0/state").asText()).isEqualTo("OFFLINE");
+            assertThat(request(HttpMethod.GET, historyPath, duty, null, 200).path("total").asInt()).isEqualTo(2);
+        } finally { TimeConfig.fixed = null; }
+    }
+
+    private JsonNode reportAt(ConnectedHost source, long seq, Instant sentAt) {
+        return request(HttpMethod.POST, "/ingest/heartbeats", source.token(),
+                Map.of("sessionId", source.id(), "seq", seq, "sentAt", sentAt), 200);
+    }
+
+    private Map<String,Object> pauseBody(String kind, String id, Instant endsAt) {
+        return Map.of("subjectType", kind, "subjectId", id, "reason", "设备检修",
+                "endsAt", endsAt, "requestId", UUID.randomUUID());
+    }
+
     private String loseHost(ConnectedHost host, Instant base) {
         TimeConfig.fixed = base;
         pulse(host, 1);

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, h, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { NButton, NTag } from 'naive-ui';
+import PauseRecords from '@/components/common/pause-records.vue';
+import PauseControl from './modules/pause-control.vue';
 import HostAlerts from './modules/host-alerts.vue';
 import type { DataTableColumns } from 'naive-ui';
 import { fetchHost, fetchHosts, registerCollector, registerHost, rotateIngestCredential } from '@/service/api/workshop';
-import type { Collector, HostInput, WorkshopHost } from '@/service/api/workshop';
+import type { Collector, HostInput, MonitoringPause, WorkshopHost } from '@/service/api/workshop';
 import { useAppStore } from '@/store/modules/app';
 import { useAuthStore } from '@/store/modules/auth';
 
@@ -13,7 +15,7 @@ const auth = useAuthStore();
 const isAdmin = computed(() => auth.userInfo.roles.includes('ADMIN'));
 const isMobile = computed(() => appStore.isMobile);
 const filters = reactive({ keyword: '', state: '' });
-const stateLabels: Record<string, string> = { ONLINE: '在线', PENDING: '待接入', OFFLINE: '监控失联', RECOVERING: '恢复观察' };
+const stateLabels: Record<string, string> = { ONLINE: '在线', PENDING: '待接入', OFFLINE: '监控失联', RECOVERING: '恢复观察', PAUSED: '监控暂停', RESUMING: '等待上报' };
 const states = [{ label: '全部状态', value: '' }, ...Object.entries(stateLabels).map(([value, label]) => ({ value, label }))];
 const page = ref(1);
 const pageSize = 20;
@@ -27,6 +29,11 @@ const showDrawer = ref(false);
 const detailError = ref('');
 
 const collectors = ref<Collector[]>([]);
+const pauses = ref<MonitoringPause[]>([]);
+const pauseLabels = computed(() => Object.fromEntries([
+  ...(selected.value ? [[selected.value.hostId, selected.value.code]] : []),
+  ...collectors.value.map(c => [c.collectorId, c.code])
+]));
 const dataLabels: Record<Collector['dataState'], string> = {
   PENDING: '待采样', FRESH: '更新中', STALE: '数据停更', UNOBSERVABLE: '待确认', PAUSED: '监控暂停'
 };
@@ -57,7 +64,6 @@ const dateTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', d
 
 function statusText(state: string) {
   if (state === 'UNCONFIRMED') return '待确认';
-  if (state === 'RESUMING') return '等待上报';
   return stateLabels[state] || state;
 }
 
@@ -142,6 +148,7 @@ async function loadDetail() {
   if (data) {
     selected.value = data.host;
     collectors.value = data.collectors;
+    pauses.value = data.pauses;
   }
 }
 
@@ -150,6 +157,7 @@ function viewHost(host: WorkshopHost) {
   detailRequest = undefined;
   detailError.value = '';
   collectors.value = [];
+  pauses.value = [];
   selected.value = host;
   showDrawer.value = true;
   void loadDetail();
@@ -190,7 +198,7 @@ async function save() {
     else formError.value = payload?.message || '登记失败，请稍后重试。';
     return;
   }
-  registeredHost.value = parent ?? { ...input, collectorCount: 0, activeAlertCount: 0, hostId: data.hostId, code: data.code, state: 'PENDING', lastHeartbeatAt: null, recoveryHeartbeatCount: 0, activeAlertIds: [] };
+  registeredHost.value = parent ?? { ...input, collectorCount: 0, activeAlertCount: 0, hostId: data.hostId, code: data.code, state: 'PENDING', lastHeartbeatAt: null, recoveryHeartbeatCount: 0, activeAlertIds: [], effectivePauses: [] };
   void loadHosts();
   await showCredential(data.ingestToken, `${data.code} · ${input.name}`);
 }
@@ -327,6 +335,8 @@ onUnmounted(() => {
           <NDescriptionsItem v-if="selected.state === 'RECOVERING'" label="恢复进度">{{ selected.recoveryHeartbeatCount }} / 3 次有效心跳</NDescriptionsItem>
           <NDescriptionsItem label="所属产线">{{ selected.lineName }}</NDescriptionsItem>
         </NDescriptions>
+        <PauseControl :key="selected.hostId" subject-type="HOST" :subject-id="selected.hostId" :label="selected.code"
+          :records="pauses" :effective-ids="selected.effectivePauses" @changed="loadDetail" />
         <div v-if="isAdmin" class="mt-8px flex justify-end">
           <NButton size="small" @click="openRotation(selected)">轮换主机凭据</NButton>
         </div>
@@ -350,12 +360,19 @@ onUnmounted(() => {
               <div class="refresh-note">最近实时采样（北京时间） {{ c.lastLiveSampledAt ? dateTime.format(new Date(c.lastLiveSampledAt)) : '尚无实时样本' }}</div>
               <div v-if="c.lastLiveReceivedAt" class="refresh-note">平台接收 {{ dateTime.format(new Date(c.lastLiveReceivedAt)) }}</div>
               <div v-if="c.state === 'RECOVERING'">恢复进度 {{ c.recoveryHeartbeatCount }} / 3</div>
+              <PauseControl subject-type="COLLECTOR" :subject-id="c.collectorId" :label="c.code"
+                :records="pauses" :effective-ids="c.effectivePauses" @changed="loadDetail" />
               <NButton v-if="isAdmin" class="mt-8px" size="small" :aria-label="'轮换 ' + c.code + ' 的凭据'"
                 @click="openRotation(selected, c)">轮换程序凭据</NButton>
             </NListItem>
           </NList>
         </section>
-        <HostAlerts :key="selected.hostId" :host="selected" :collectors="collectors" />
+        <NCollapse v-if="pauses.length" class="mt-20px">
+          <NCollapseItem title="监控暂停记录" name="pauses">
+            <PauseRecords :records="pauses" :labels="pauseLabels" />
+          </NCollapseItem>
+        </NCollapse>
+        <HostAlerts :key="selected.hostId" :host="selected" :collectors="collectors" :pauses="pauses" />
       </NDrawerContent>
     </NDrawer>
 

@@ -4,9 +4,9 @@ import { useRoute, useRouter } from 'vue-router';
 import AlertEvidence from '@/components/common/alert-evidence.vue';
 import { useAuthStore } from '@/store/modules/auth';
 import { createWorkOrder, fetchAlert, fetchHostAlerts } from '@/service/api/workshop';
-import type { Collector, HostAlert, WorkshopHost } from '@/service/api/workshop';
+import type { Collector, HostAlert, MonitoringPause, WorkshopHost } from '@/service/api/workshop';
 
-const props = defineProps<{ host: WorkshopHost; collectors: Collector[] }>();
+const props = defineProps<{ host: WorkshopHost; collectors: Collector[]; pauses: MonitoringPause[] }>();
 const auth = useAuthStore();
 const router = useRouter();
 const route = useRoute();
@@ -42,6 +42,7 @@ async function refresh() {
 
 watch([page, selectedId, () => props.host.state, () => props.host.recoveryHeartbeatCount,
   () => props.collectors.map(c => [c.collectorId, c.state, c.recoveryHeartbeatCount, ...c.activeAlertIds].join(':')).join(','),
+  () => props.pauses.map(p => `${p.pauseId}:${p.status}`).join(','),
   () => props.host.activeAlertIds.join(',')], refresh, { immediate: true });
 onUnmounted(() => {
   current?.abort();

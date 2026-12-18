@@ -23,12 +23,14 @@ class Ingest {
     private final HostMonitoring monitoring;
     private final Sampling sampling;
     private final Access access;
+    private final Pauses pauses;
 
-    Ingest(JdbcClient db, MonitorTime time, HostMonitoring monitoring, Sampling sampling, Access access) {
+    Ingest(JdbcClient db, MonitorTime time, HostMonitoring monitoring, Sampling sampling, Access access, Pauses pauses) {
         this.time = time;
         this.monitoring = monitoring;
         this.sampling = sampling;
         this.access = access;
+        this.pauses = pauses;
         this.db = db;
     }
 
@@ -191,10 +193,19 @@ class Ingest {
         checkTime(pulse.sentAt(), received, 10);
         db.sql("UPDATE " + kind.sessions + " SET last_seq=?, last_sent_at=? WHERE " + kind.key + "=?")
                 .params(pulse.seq(), pulse.sentAt().toString(), id).update();
+        pauses.expire(source.hostId(), received);
+        if (pauses.paused(source.hostId(), id)) {
+            return recordReceipt(source, pulse, received, "OBSERVED_ONLY", pulse.progress() == null ? "NOT_EVALUATED" : "PAUSED");
+        }
+        var resume = pauses.window(kind, id);
+        if (resume.isPresent() && MonitorTime.utc(pulse.sentAt()).isBefore(resume.get().resumedAt())) {
+            return recordReceipt(source, pulse, received, "OBSERVED_ONLY");
+        }
         if (kind == Signal.COLLECTOR && db.sql("SELECT COUNT(*) FROM collector WHERE id=? AND resume_since>?")
                 .params(id,MonitorTime.utc(pulse.sentAt())).query(Integer.class).single() > 0)
             return recordReceipt(source, pulse, received, "OBSERVED_ONLY");
-        boolean wasOnline = kind == Signal.COLLECTOR && sampling.online(id);
+        boolean wasOnline = kind == Signal.COLLECTOR && resume.filter(Pauses.Resume::waiting).isEmpty() && sampling.online(id);
+        if (resume.filter(Pauses.Resume::waiting).isPresent()) pauses.stopWaiting(kind, id);
         monitoring.observeRecovery(kind,id, pulse.sessionId(), received);
         String reset = kind == Signal.COLLECTOR ? ",unconfirmed=FALSE" : "";
         db.sql("UPDATE " + kind.table + " SET last_heartbeat=?" + reset + " WHERE id=?")

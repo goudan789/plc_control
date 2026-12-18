@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PauseRecords from './pause-records.vue';
 import type { HostAlert } from '@/service/api/workshop';
 
 defineProps<{ alert: HostAlert }>();
@@ -31,4 +32,9 @@ function duration(alert: HostAlert) {
     <NDescriptionsItem v-else label="恢复心跳">{{ alert.recoveryEvidence.heartbeatTimes?.map(stamp).join('、') || '尚无恢复证据' }}</NDescriptionsItem>
     <NDescriptionsItem label="确认恢复时间">{{ alert.recoveredAt ? stamp(alert.recoveredAt) : '等待恢复' }}</NDescriptionsItem>
   </NDescriptions>
+  <NCollapse v-if="alert.pauses?.length" class="mt-8px">
+    <NCollapseItem title="告警期间的监控暂停" name="alert-pauses">
+      <PauseRecords :records="alert.pauses" />
+    </NCollapseItem>
+  </NCollapse>
 </template>

@@ -16,10 +16,12 @@ import java.util.*;
 class Hosts {
     private final JdbcClient db;
     private final Access access;
+    private final Pauses pauses;
 
-    Hosts(JdbcClient db, Access access) {
+    Hosts(JdbcClient db, Access access, Pauses pauses) {
         this.db = db;
         this.access = access;
+        this.pauses = pauses;
     }
 
     record Registration(@NotNull @Pattern(regexp = "[A-Za-z0-9_-]{1,32}") String code,
@@ -84,13 +86,18 @@ class Hosts {
     private List<Collector> collectors(UUID hostId) {
         return db.sql("""
                 SELECT c.*, a.id AS alert_id,a.first_at,a.second_at,
-                       da.id AS data_alert_id,s.sampled_at,s.received_at,
-                   CASE WHEN c.last_heartbeat IS NULL THEN 'PENDING' WHEN c.unconfirmed THEN 'UNCONFIRMED'
+                       da.id AS data_alert_id,s.sampled_at,s.received_at,hp.id AS parent_pause,cp.id AS direct_pause,
+                   CASE WHEN hp.id IS NOT NULL OR cp.id IS NOT NULL THEN 'PAUSED'
+                        WHEN c.last_heartbeat IS NULL THEN 'PENDING' WHEN mr.waiting THEN 'RESUMING'
+                        WHEN c.unconfirmed THEN 'UNCONFIRMED'
                         WHEN c.resume_since>c.last_heartbeat THEN 'RESUMING' WHEN a.id IS NULL THEN 'ONLINE'
                         WHEN a.first_at IS NULL THEN 'OFFLINE' ELSE 'RECOVERING' END AS state
                 FROM collector c LEFT JOIN collector_alert a ON a.active_collector=c.id
                 LEFT JOIN collector_sampling s ON s.collector_id=c.id
                 LEFT JOIN data_stale_alert da ON da.active_collector=c.id
+                LEFT JOIN monitoring_pause hp ON hp.subject_type='HOST' AND hp.active_subject=c.host_id
+                LEFT JOIN monitoring_pause cp ON cp.subject_type='COLLECTOR' AND cp.active_subject=c.id
+                LEFT JOIN monitoring_resume mr ON mr.subject_type='COLLECTOR' AND mr.subject_id=c.id
                 WHERE c.host_id=? ORDER BY c.code
                 """).param(hostId.toString()).query((rs,n) -> {
                     var last = rs.getObject("last_heartbeat",LocalDateTime.class);
@@ -101,13 +108,14 @@ class Hosts {
                     var receivedAt = rs.getObject("received_at",LocalDateTime.class);
                     String dataState = switch (state) {
                         case "PENDING" -> "PENDING";
+                        case "PAUSED" -> "PAUSED";
                         case "ONLINE" -> dataAlert != null ? "STALE" : sampledAt == null ? "PENDING" : "FRESH";
                         default -> "UNOBSERVABLE";
                     };
                     return new Collector(rs.getString("id"),rs.getString("code"),rs.getString("name"),state,
                             last == null ? null : last.toInstant(ZoneOffset.UTC),
                             recoveryCount(rs),
-                            java.util.stream.Stream.of(heartbeatAlert,dataAlert).filter(Objects::nonNull).toList(), List.of(),
+                            ids(heartbeatAlert,dataAlert), ids(rs.getString("parent_pause"),rs.getString("direct_pause")),
                             dataState,
                             sampledAt == null ? null : sampledAt.toInstant(ZoneOffset.UTC),
                             receivedAt == null ? null : receivedAt.toInstant(ZoneOffset.UTC));
@@ -119,16 +127,25 @@ class Hosts {
                 List<String> effectivePauses, List<String> activeAlertIds) {}
 
     private static final String STATE = """
-            CASE WHEN h.last_heartbeat IS NULL THEN 'PENDING' WHEN a.id IS NULL THEN 'ONLINE'
+            CASE WHEN hp.id IS NOT NULL THEN 'PAUSED' WHEN h.last_heartbeat IS NULL THEN 'PENDING'
+                 WHEN mr.waiting THEN 'RESUMING' WHEN a.id IS NULL THEN 'ONLINE'
                  WHEN a.first_at IS NULL THEN 'OFFLINE' ELSE 'RECOVERING' END
             """;
-    private static final String SOURCE = " FROM host h LEFT JOIN host_alert a ON a.active_host=h.id AND a.alert_type='HOST_HEARTBEAT_LOST'";
+    private static final String SOURCE = """
+             FROM host h LEFT JOIN host_alert a ON a.active_host=h.id AND a.alert_type='HOST_HEARTBEAT_LOST'
+             LEFT JOIN monitoring_pause hp ON hp.subject_type='HOST' AND hp.active_subject=h.id
+             LEFT JOIN monitoring_resume mr ON mr.subject_type='HOST' AND mr.subject_id=h.id
+            """;
     private static final String COLUMNS = """
-            SELECT h.*,a.id AS alert_id,a.first_at,a.second_at,
+            SELECT h.*,a.id AS alert_id,a.first_at,a.second_at,hp.id AS direct_pause,
               (SELECT COUNT(*) FROM collector c WHERE c.host_id=h.id) AS collector_count,
               (SELECT COUNT(*) FROM collector c JOIN collector_alert ca ON ca.active_collector=c.id WHERE c.host_id=h.id) AS child_alert_count,
               (SELECT COUNT(*) FROM collector c JOIN data_stale_alert da ON da.active_collector=c.id WHERE c.host_id=h.id) AS data_alert_count,
             """ + STATE + " AS state";
+    private static List<String> ids(String... values) {
+        return java.util.Arrays.stream(values).filter(Objects::nonNull).toList();
+    }
+
     private static int recoveryCount(java.sql.ResultSet rs) throws java.sql.SQLException {
         return rs.getObject("second_at") != null ? 2 : rs.getObject("first_at") != null ? 1 : 0;
     }
@@ -139,7 +156,7 @@ class Hosts {
                 rs.getString("state"), time == null ? null : time.toInstant(ZoneOffset.UTC),
                 rs.getInt("collector_count"), rs.getInt("child_alert_count") + rs.getInt("data_alert_count") + (rs.getString("alert_id") == null ? 0 : 1),
                 recoveryCount(rs),
-                List.of(), rs.getString("alert_id") == null ? List.of() : List.of(rs.getString("alert_id")));
+                ids(rs.getString("direct_pause")), ids(rs.getString("alert_id")));
     };
 
     @org.springframework.transaction.annotation.Transactional(readOnly=true)
@@ -149,7 +166,7 @@ class Hosts {
         access.role(header);
         Host host = db.sql(COLUMNS + SOURCE + " WHERE h.id=?").param(hostId.toString()).query(ROW).optional()
                 .orElseThrow(() -> new ApiError(404, "NOT_FOUND", "未找到工控机"));
-        return Map.of("host", host, "collectors", collectors(hostId));
+        return Map.of("host", host, "collectors", collectors(hostId), "pauses", pauses.history(hostId.toString()));
     }
 
     @GetMapping
@@ -161,7 +178,7 @@ class Hosts {
         access.role(header);
         if (page < 1) throw ApiError.field("page", "页码至少为 1");
         if (size < 1 || size > 100) throw ApiError.field("size", "每页数量应在 1 到 100 之间");
-        if (!Set.of("", "PENDING", "ONLINE", "OFFLINE", "RECOVERING").contains(state)) throw ApiError.field("state", "未知监控状态");
+        if (!Set.of("", "PENDING", "ONLINE", "OFFLINE", "RECOVERING", "PAUSED", "RESUMING").contains(state)) throw ApiError.field("state", "未知监控状态");
         String where = SOURCE + " WHERE (LOCATE(:q,code)>0 OR LOCATE(:q,name)>0 OR LOCATE(:q,line_name)>0)"
                 + " AND (:state='' OR " + STATE + "=:state)";
         var total = db.sql("SELECT COUNT(*)" + where).param("state", state).param("q", keyword.strip()).query(Long.class).single();

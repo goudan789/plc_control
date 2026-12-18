@@ -208,3 +208,36 @@ CREATE TABLE IF NOT EXISTS work_order_event (
     FOREIGN KEY (actor_id) REFERENCES workshop_user(id),
     INDEX work_order_timeline (work_order_id, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS monitoring_pause (
+    id CHAR(36) PRIMARY KEY,
+    host_id CHAR(36) NOT NULL,
+    subject_type VARCHAR(12) NOT NULL,
+    subject_id CHAR(36) NOT NULL,
+    actor_id CHAR(36) NOT NULL,
+    request_id CHAR(36) NOT NULL,
+    reason VARCHAR(200) NOT NULL,
+    started_at DATETIME(6) NOT NULL,
+    ends_at DATETIME(6) NOT NULL,
+    actual_ended_at DATETIME(6),
+    ended_by CHAR(36),
+    end_reason VARCHAR(200),
+    active_subject CHAR(36) GENERATED ALWAYS AS (IF(actual_ended_at IS NULL,subject_id,NULL)) STORED,
+    FOREIGN KEY (host_id) REFERENCES host(id),
+    FOREIGN KEY (actor_id) REFERENCES workshop_user(id),
+    FOREIGN KEY (ended_by) REFERENCES workshop_user(id),
+    UNIQUE KEY pause_request (actor_id, request_id),
+    UNIQUE KEY direct_pause (subject_type, active_subject),
+    INDEX host_pauses (host_id, actual_ended_at, ends_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS monitoring_resume (
+    host_id CHAR(36) NOT NULL,
+    subject_type VARCHAR(12) NOT NULL,
+    subject_id CHAR(36) NOT NULL,
+    resumed_at DATETIME(6) NOT NULL,
+    waiting BOOLEAN NOT NULL,
+    PRIMARY KEY (subject_type, subject_id),
+    FOREIGN KEY (host_id) REFERENCES host(id),
+    INDEX host_windows (host_id, waiting, resumed_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

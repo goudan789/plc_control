@@ -15,12 +15,22 @@ import java.util.*;
 class ApiError extends RuntimeException {
     final int status;
     final String code;
+    private final Map<String, Object> context = new HashMap<>();
     private final Map<String, String> fields = new HashMap<>();
 
     static ApiError field(String name, String description) {
         var error = new ApiError(400, "INVALID_PARAMETERS", description);
         error.fields.put(name, description);
         return error;
+    }
+
+    ApiError with(String key, Object value) {
+        context.put(key, value);
+        return this;
+    }
+
+    Map<String, Object> context() {
+        return context;
     }
 
     Map<String, String> fields() {
@@ -47,6 +57,7 @@ class ApiErrors {
     @ExceptionHandler(ApiError.class)
     ResponseEntity<?> business(ApiError error) {
         var body = new HashMap<>(details(error.code, error.getMessage()));
+        body.putAll(error.context());
         if (!error.fields().isEmpty()) body.put("fields", error.fields());
         return ResponseEntity.status(error.status).body(body);
     }
