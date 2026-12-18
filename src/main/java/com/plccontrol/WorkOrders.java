@@ -157,11 +157,20 @@ class WorkOrders {
 
     private static String requiredText(JsonNode value, String field, String label, int max) {
         if (value == null || !value.isTextual()) throw ApiError.field(field, label + "须为文本");
-        String text = value.asText().strip();
+        String raw = value.asText();
+        int start = 0;
+        int end = raw.length();
+        while (start < end && isSpace(raw.charAt(start))) start++;
+        while (end > start && isSpace(raw.charAt(end - 1))) end--;
+        String text = raw.substring(start, end);
         if (text.isEmpty() || text.codePointCount(0, text.length()) > max) {
             throw ApiError.field(field, label + "须为 1 到 " + max + " 个字符");
         }
         return text;
+    }
+
+    private static boolean isSpace(char character) {
+        return Character.isWhitespace(character) || Character.isSpaceChar(character) || character == '\uFEFF';
     }
 
     private boolean claimedAtVersion(String id, String actor, long version) {

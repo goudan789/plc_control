@@ -17,8 +17,10 @@ const isRepairer = computed(() => auth.userInfo.roles.includes('REPAIR'));
 const isDuty = computed(() => auth.userInfo.roles.includes('DUTY'));
 const mineOnly = ref(false);
 const resolution = ref('');
+const resolutionVersion = ref<number>();
 const releaseReason = ref('');
-const showRelease = ref(false);
+const releaseVersion = ref<number>();
+const showRelease = computed(() => releaseVersion.value !== undefined);
 const releaseReasonLength = computed(() => Array.from(releaseReason.value.trim()).length);
 const actionError = ref('');
 type ActionKind = 'claim' | 'close' | 'release';
@@ -99,26 +101,53 @@ async function loadDetail() {
   detailRequest = controller;
   const response = await fetchWorkOrder(id, controller.signal);
   if (detailRequest !== controller) return;
-  if (response.error) detailError.value = response.error.response?.data?.message || '工单详情读取失败。';
-  else detail.value = response.data;
+  if (response.error) {
+    detailError.value = response.error.response?.data?.message || '工单详情读取失败。';
+    return;
+  }
+  const version = response.data.version;
+  if ((releaseVersion.value !== undefined && releaseVersion.value !== version)
+      || (resolutionVersion.value !== undefined && resolutionVersion.value !== version)) {
+    clearDrafts();
+    actionError.value ||= '工单版本已变化，请核对当前认领人后重新操作。';
+  }
+  detail.value = response.data;
+}
+
+function beginRelease(version: number) {
+  releaseReason.value = '';
+  releaseVersion.value = version;
+  actionError.value = '';
 }
 
 function cancelRelease() {
-  showRelease.value = false;
+  releaseVersion.value = undefined;
   releaseReason.value = '';
-  actionError.value = '';
+}
+
+function updateResolution(value: string) {
+  resolution.value = value;
+  resolutionVersion.value = value ? detail.value?.version : undefined;
+}
+
+function clearDrafts() {
+  updateResolution('');
+  cancelRelease();
 }
 
 async function submit(kind: ActionKind) {
   const order = detail.value;
   if (!order || action.value) return;
+  const version = kind === 'release' ? releaseVersion.value
+    : kind === 'close' ? resolutionVersion.value : order.version;
+  if (version === undefined || version !== order.version) return;
   action.value = { kind, orderId: order.workOrderId };
   actionError.value = '';
   try {
     const send = {
-      claim: () => claimWorkOrder(order.workOrderId, order.version),
-      close: () => closeWorkOrder(order.workOrderId, order.version, resolution.value.trim()),
-      release: () => releaseWorkOrder(order.workOrderId, order.version, releaseReason.value.trim())
+      claim: () => claimWorkOrder(order.workOrderId, version),
+      close: () => closeWorkOrder(order.workOrderId, version, resolution.value.trim()),
+      release: () => releaseWorkOrder(order.workOrderId, version, releaseReason.value.trim())
     };
     const response = await send[kind]();
     if (!mounted) return;
@@ -127,8 +156,7 @@ async function submit(kind: ActionKind) {
     if (response.error) {
       actionError.value = response.error.response?.data?.message || '操作结果未确认，请查看当前工单后再决定。';
     } else {
-      resolution.value = '';
-      cancelRelease();
+      clearDrafts();
     }
     await loadDetail();
   } finally {
@@ -142,8 +170,8 @@ function close(visible: boolean) {
 
 watch([page, status, mineOnly], loadList, { immediate: true });
 watch(() => route.query.id, () => {
-  resolution.value = '';
-  cancelRelease();
+  clearDrafts();
+  actionError.value = '';
   void loadDetail();
 }, { immediate: true });
 onUnmounted(() => {
@@ -195,7 +223,7 @@ onUnmounted(() => {
               <NButton v-if="isRepairer && detail.status === 'UNASSIGNED'" size="small" type="primary"
                 :loading="detailAction === 'claim'" :disabled="Boolean(action)" @click="submit('claim')">认领工单</NButton>
               <NButton v-if="isDuty && detail.status === 'IN_PROGRESS' && !showRelease" size="small" type="warning"
-                secondary :disabled="Boolean(action)" @click="actionError = ''; showRelease = true">退回待认领</NButton>
+                secondary :disabled="Boolean(action)" @click="beginRelease(detail.version)">退回待认领</NButton>
             </div>
           </div>
           <NAlert v-if="actionError" type="warning" role="alert" class="mb-12px">{{ actionError }}</NAlert>
@@ -207,7 +235,7 @@ onUnmounted(() => {
             </NFormItem>
             <p id="work-order-release-length" class="mb-8px text-12px">{{ releaseReasonLength }} / 200</p>
             <NSpace>
-              <NButton :disabled="Boolean(action)" @click="cancelRelease">取消</NButton>
+              <NButton :disabled="Boolean(action)" @click="cancelRelease(); actionError = ''">取消</NButton>
               <NButton type="warning" attr-type="submit" :loading="detailAction === 'release'"
                 :disabled="!releaseReasonLength || releaseReasonLength > 200 || Boolean(action)">确认退回</NButton>
             </NSpace>
@@ -215,7 +243,7 @@ onUnmounted(() => {
           <template v-if="isRepairer && ownsDetail && detail.status === 'IN_PROGRESS'">
             <NForm v-if="detail.alertRecoveredAt" class="mb-16px" @submit.prevent="submit('close')">
               <NFormItem label="处理结果" label-for="work-order-resolution">
-                <NInput v-model:value="resolution" type="textarea" :maxlength="2000"
+                <NInput :value="resolution" type="textarea" :maxlength="2000" @update:value="updateResolution"
                   :input-props="{ id: 'work-order-resolution', 'aria-describedby': 'work-order-resolution-length' }"
                   :disabled="Boolean(action)" />
               </NFormItem>

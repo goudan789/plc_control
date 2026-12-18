@@ -895,10 +895,11 @@ class HostApiTest {
             String path = "/work-orders/" + request(HttpMethod.POST, "/alerts/" + alert + "/work-order",
                     duty, null, 201).path("workOrderId").asText();
             var assigned = request(HttpMethod.POST, path + "/claim", repair1, Map.of("version", 1), 200);
-            Map<String, Object> release = Map.of("version", 2, "reason", "  维修员交班  ");
+            Map<String, Object> release = Map.of("version", 2, "reason", " \u00a0维修员交班\u202f ");
             request(HttpMethod.POST, path + "/release", repair1, release, 403);
             request(HttpMethod.POST, path + "/release", host.admin(), release, 403);
             request(HttpMethod.POST, path + "/release", duty, Map.of("version", 2, "reason", "  "), 400);
+            request(HttpMethod.POST, path + "/release", duty, Map.of("version", 2, "reason", "\u00a0\u202f"), 400);
             request(HttpMethod.POST, path + "/release", duty, Map.of("version", 2, "reason", false), 400);
             request(HttpMethod.POST, path + "/release", duty, Map.of("version", 2, "reason", "交".repeat(201)), 400);
             var released = request(HttpMethod.POST, path + "/release", duty, release, 200);
