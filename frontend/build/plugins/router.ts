@@ -35,6 +35,10 @@ export function setupElegantRouter() {
         meta.constant = true;
       }
 
+      if (routeName === 'work-orders') {
+        meta.icon = 'mdi:clipboard-list-outline';
+        meta.order = 2;
+      }
       return meta;
     }
   });

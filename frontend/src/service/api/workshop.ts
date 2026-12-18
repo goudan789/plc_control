@@ -37,6 +37,7 @@ export interface HostAlert {
   subjectId: string;
   subjectType: 'HOST' | 'COLLECTOR';
   alertId: string;
+  workOrderId: string | null;
   status: 'ACTIVE' | 'RECOVERED';
   detectedAt: string;
   recoveredAt: string | null;
@@ -93,4 +94,45 @@ export function rotateIngestCredential(subjectType: 'HOST' | 'COLLECTOR', subjec
     method: 'post',
     data: { subjectType, subjectId }
   });
+}
+
+export type WorkOrderStatus = 'UNASSIGNED' | 'IN_PROGRESS' | 'CLOSED';
+
+export interface WorkOrder {
+  workOrderId: string;
+  workOrderNumber: string;
+  alertId: string;
+  alertType: HostAlert['type'];
+  hostId: string;
+  status: WorkOrderStatus;
+  assigneeId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  alertRecoveredAt: string | null;
+  version: number;
+}
+
+export interface WorkOrderDetail extends WorkOrder {
+  alert: HostAlert;
+  events: {
+    action: string;
+    actorId: string;
+    actorName: string;
+    occurredAt: string;
+    fromStatus: WorkOrderStatus | null;
+    toStatus: WorkOrderStatus;
+    detail: string | null;
+  }[];
+}
+
+export function createWorkOrder(alertId: string, note: string) {
+  return request<WorkOrder>({ url: `/alerts/${encodeURIComponent(alertId)}/work-order`, method: 'post', data: { note } });
+}
+
+export function fetchWorkOrders(page: number, status: WorkOrderStatus | undefined, signal: AbortSignal) {
+  return request<{ items: WorkOrder[]; total: number }>({ url: '/work-orders', params: { page, status }, signal });
+}
+
+export function fetchWorkOrder(id: string, signal: AbortSignal) {
+  return request<WorkOrderDetail>({ url: `/work-orders/${encodeURIComponent(id)}`, signal });
 }

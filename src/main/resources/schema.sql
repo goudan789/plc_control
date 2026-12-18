@@ -181,3 +181,30 @@ CREATE TABLE IF NOT EXISTS retired_ingest_session (
     started_at VARCHAR(40) NOT NULL,
     INDEX subject_history (subject_type, subject_id, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS work_order (
+    id CHAR(36) PRIMARY KEY,
+    number BIGINT AUTO_INCREMENT NOT NULL UNIQUE,
+    alert_id CHAR(36) NOT NULL UNIQUE,
+    status VARCHAR(20) NOT NULL,
+    assignee_id CHAR(36),
+    version BIGINT NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    FOREIGN KEY (assignee_id) REFERENCES workshop_user(id),
+    INDEX work_order_history (created_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS work_order_event (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    work_order_id CHAR(36) NOT NULL,
+    action VARCHAR(20) NOT NULL,
+    actor_id CHAR(36) NOT NULL,
+    occurred_at DATETIME(6) NOT NULL,
+    from_status VARCHAR(20),
+    to_status VARCHAR(20) NOT NULL,
+    detail VARCHAR(1000),
+    FOREIGN KEY (work_order_id) REFERENCES work_order(id),
+    FOREIGN KEY (actor_id) REFERENCES workshop_user(id),
+    INDEX work_order_timeline (work_order_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

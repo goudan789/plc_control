@@ -224,7 +224,8 @@
     "500": "Server Error",
     "login": "Login",
     "iframe-page": "Iframe",
-    "home": "Host Overview"
+    "home": "Host Overview",
+    "work-orders": "Work orders"
   },
   "page": {
     "login": {

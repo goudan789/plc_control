@@ -224,7 +224,8 @@
     "500": "服务器错误",
     "login": "登录",
     "iframe-page": "外链页面",
-    "home": "工控机总览"
+    "home": "工控机总览",
+    "work-orders": "工单列表"
   },
   "page": {
     "login": {

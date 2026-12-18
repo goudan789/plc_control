@@ -74,5 +74,16 @@ export const generatedRoutes: GeneratedRoute[] = [
       constant: true,
       hideInMenu: true
     }
+  },
+  {
+    name: 'work-orders',
+    path: '/work-orders',
+    component: 'layout.base$view.work-orders',
+    meta: {
+      title: 'work-orders',
+      i18nKey: 'route.work-orders',
+      icon: 'mdi:clipboard-list-outline',
+      order: 2
+    }
   }
 ];

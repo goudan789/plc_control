@@ -479,6 +479,119 @@ class HostApiTest {
         } finally { TimeConfig.fixed = null; }
     }
 
+    @Test
+    void dutyCreatesAndFindsWorkOrdersForActiveAndRecoveredAlerts() {
+        var host = connectHost();
+        var duty = login("duty");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            String active = loseHost(host, base);
+            var path = "/alerts/" + active + "/work-order";
+            request(HttpMethod.POST, path, host.admin(), null, 403);
+            request(HttpMethod.POST, path, login("repair1"), null, 403);
+            var created = request(HttpMethod.POST, path, duty, Map.of("note", "  检查网线  "), 201);
+            String id = created.path("workOrderId").asText();
+            assertThat(created.path("status").asText()).isEqualTo("UNASSIGNED");
+            assertThat(request(HttpMethod.POST, path, duty, Map.of("note", "重试"), 200).path("workOrderId").asText()).isEqualTo(id);
+            var list = request(HttpMethod.GET, "/work-orders?alertId=" + active + "&status=UNASSIGNED", host.admin(), null, 200);
+            assertThat(list.path("total").asInt()).isOne();
+            assertThat(list.at("/items/0/alertId").asText()).isEqualTo(active);
+            var detail = request(HttpMethod.GET, "/work-orders/" + id, login("repair1"), null, 200);
+            assertThat(detail.at("/events/0/action").asText()).isEqualTo("CREATED");
+            assertThat(detail.at("/events/0/detail").asText()).isEqualTo("检查网线");
+            assertThat(detail.at("/events/0/actorId").asText()).isNotBlank();
+            assertThat(detail.path("events").size()).isOne();
+            assertThat(request(HttpMethod.GET, "/alerts/" + active, duty, null, 200).path("workOrderId").asText()).isEqualTo(id);
+
+            var another = connectHost();
+            var nextBase = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+            String recovered = loseHost(another, nextBase);
+            pulse(another, 2);
+            TimeConfig.fixed = nextBase.plusSeconds(25);
+            pulse(another, 3);
+            TimeConfig.fixed = nextBase.plusSeconds(30);
+            pulse(another, 4);
+            var historical = request(HttpMethod.POST, "/alerts/" + recovered + "/work-order", duty, null, 201);
+            assertThat(historical.path("status").asText()).isEqualTo("UNASSIGNED");
+            assertThat(Instant.parse(historical.path("alertRecoveredAt").asText())).isEqualTo(TimeConfig.fixed);
+        } finally { TimeConfig.fixed = null; }
+    }
+
+    @Test
+    void twoServersCreateOneWorkOrderAndOneEventForTheSameAlert() throws Exception {
+        var host = connectHost();
+        var duty1 = login("duty");
+        jdbc.sql("""
+                INSERT IGNORE INTO workshop_user(id,username,password_hash,user_role)
+                SELECT UUID(),'duty-work-order-test',password_hash,user_role FROM workshop_user WHERE username='duty'
+                """).update();
+        var duty2 = login("duty-work-order-test");
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            String alertId = loseHost(host, Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
+            var barrier = new CyclicBarrier(2);
+            try (var other = secondServer()) {
+                String path = "/api/v1/alerts/" + alertId + "/work-order";
+                var first = pool.submit(() -> postOrder(client.getRootUri() + path, duty1, barrier));
+                var second = pool.submit(() -> postOrder("http://127.0.0.1:" + other.getWebServer().getPort() + path, duty2, barrier));
+                var a = first.get(20, TimeUnit.SECONDS);
+                var b = second.get(20, TimeUnit.SECONDS);
+                assertThat(List.of(a.getStatusCode().value(), b.getStatusCode().value())).containsExactlyInAnyOrder(201, 200);
+                String id = a.getBody().path("workOrderId").asText();
+                assertThat(b.getBody().path("workOrderId").asText()).isEqualTo(id);
+                var detail = request(HttpMethod.GET, "/work-orders/" + id, duty1, null, 200);
+                assertThat(detail.path("events").size()).isOne();
+                assertThat(detail.at("/alert/workOrderId").asText()).isEqualTo(id);
+            }
+        } finally {
+            pool.shutdownNow();
+            TimeConfig.fixed = null;
+        }
+    }
+
+    private ResponseEntity<JsonNode> postOrder(String path, String token, CyclicBarrier barrier) throws Exception {
+        var headers = new HttpHeaders();
+        headers.setBearerAuth(token);
+        barrier.await(10, TimeUnit.SECONDS);
+        return client.exchange(path, HttpMethod.POST, new HttpEntity<>(Map.of(), headers), JsonNode.class);
+    }
+
+    @Test
+    void rejectedEventRollsBackTheWorkOrderAndRetryCanCreateItOnce() {
+        var host = connectHost();
+        var duty = login("duty");
+        String marker = "event-failure-" + UUID.randomUUID();
+        try {
+            String alertId = loseHost(host, Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
+            String path = "/alerts/" + alertId + "/work-order";
+            // Give only this test's event a real MySQL constraint failure.
+            jdbc.sql("ALTER TABLE work_order_event ADD CONSTRAINT reject_test_event CHECK (detail <> '" + marker + "')").update();
+            try {
+                assertThat(request(HttpMethod.POST, path, duty, Map.of("note", marker), 503).path("code").asText())
+                        .isEqualTo("TEMPORARILY_UNAVAILABLE");
+                assertThat(request(HttpMethod.GET, "/work-orders?alertId=" + alertId, duty, null, 200).path("total").asInt()).isZero();
+                assertThat(request(HttpMethod.GET, "/alerts/" + alertId, duty, null, 200).path("workOrderId").isNull()).isTrue();
+            } finally {
+                jdbc.sql("ALTER TABLE work_order_event DROP CHECK reject_test_event").update();
+            }
+            String id = request(HttpMethod.POST, path, duty, Map.of("note", marker), 201).path("workOrderId").asText();
+            assertThat(request(HttpMethod.POST, path, duty, Map.of("note", marker), 200).path("workOrderId").asText()).isEqualTo(id);
+            var detail = request(HttpMethod.GET, "/work-orders/" + id, duty, null, 200);
+            assertThat(detail.path("events").size()).isOne();
+            assertThat(detail.at("/events/0/detail").asText()).isEqualTo(marker);
+        } finally { TimeConfig.fixed = null; }
+    }
+
+    private String loseHost(ConnectedHost host, Instant base) {
+        TimeConfig.fixed = base;
+        pulse(host, 1);
+        TimeConfig.fixed = base.plusSeconds(20);
+        monitoring.scan();
+        String id = readHost(host, host.admin()).at("/activeAlertIds/0").asText();
+        assertThat(id).isNotBlank();
+        return id;
+    }
+
     private JsonNode sample(ConnectedHost source, long seq, long sampleSeq, Instant sampledAt, String kind) {
         return request(HttpMethod.POST, "/ingest/heartbeats", source.token(),
                 Map.of("sessionId", source.id(), "seq", seq, "sentAt", TimeConfig.fixed,

@@ -76,10 +76,16 @@ class Access {
         return Map.of("userId", user.id(), "roles", List.of(user.userRole()), "accessToken", token, "expiresAt", expires);
     }
 
+    record Principal(String userId, String userRole) {}
+
     String role(String header) {
+        return principal(header).userRole();
+    }
+
+    Principal principal(String header) {
         return db.sql("""
-                SELECT u.user_role FROM access_session s JOIN workshop_user u ON u.id = s.user_id
+                SELECT u.id AS user_id,u.user_role FROM access_session s JOIN workshop_user u ON u.id = s.user_id
                 WHERE s.token_hash = ? AND s.expires_at > UTC_TIMESTAMP(6)
-                """).param(bearerHash(header)).query(String.class).optional().orElseThrow(ApiError::unauthorized);
+                """).param(bearerHash(header)).query(Principal.class).optional().orElseThrow(ApiError::unauthorized);
     }
 }

@@ -14,6 +14,7 @@ import AlignLeft from '~icons/mdi/format-horizontal-align-left';
 import AlignRight from '~icons/mdi/format-horizontal-align-right';
 import Help from '~icons/mdi/help-circle';
 import Menu from '~icons/mdi/menu';
+import ClipboardList from '~icons/mdi/clipboard-list-outline';
 import Monitor from '~icons/mdi/monitor-dashboard';
 import PinOffOutline from '~icons/mdi/pin-off-outline';
 import PinOff from '~icons/mdi/pin-off';
@@ -59,6 +60,7 @@ const bundledIcons = {
   'mdi:help-circle': Help,
   'mdi:menu': Menu,
   'mdi:monitor-dashboard': Monitor,
+  'mdi:clipboard-list-outline': ClipboardList,
   'mdi:pin-off-outline': PinOffOutline,
   'mdi:pin-off': PinOff,
   'mdi:pin-outline': PinOutline,

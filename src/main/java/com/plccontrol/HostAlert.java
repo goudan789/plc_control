@@ -30,7 +30,6 @@ record HostAlert(String id, String subjectId, String type, Instant lastValidAt, 
         result.put("recoveryEvidence", times.isEmpty() ? Map.of("heartbeatTimes", times)
                 : Map.of("heartbeatTimes", times, "sessionId", recoverySession));
         result.put("pauseIds", List.of());
-        result.put("workOrderId", null);
         return result;
     }
 }
