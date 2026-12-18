@@ -883,6 +883,102 @@ class HostApiTest {
         } finally { TimeConfig.fixed = null; }
     }
 
+    @Test
+    void dutyReleasesWorkOrderAndAnotherRepairerClosesItWithHistoryIntact() {
+        var host = connectHost();
+        var duty = login("duty");
+        var repair1 = login("repair1");
+        var repair2 = login("repair2");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            String alert = loseHost(host, base);
+            String path = "/work-orders/" + request(HttpMethod.POST, "/alerts/" + alert + "/work-order",
+                    duty, null, 201).path("workOrderId").asText();
+            var assigned = request(HttpMethod.POST, path + "/claim", repair1, Map.of("version", 1), 200);
+            Map<String, Object> release = Map.of("version", 2, "reason", "  维修员交班  ");
+            request(HttpMethod.POST, path + "/release", repair1, release, 403);
+            request(HttpMethod.POST, path + "/release", host.admin(), release, 403);
+            request(HttpMethod.POST, path + "/release", duty, Map.of("version", 2, "reason", "  "), 400);
+            request(HttpMethod.POST, path + "/release", duty, Map.of("version", 2, "reason", false), 400);
+            request(HttpMethod.POST, path + "/release", duty, Map.of("version", 2, "reason", "交".repeat(201)), 400);
+            var released = request(HttpMethod.POST, path + "/release", duty, release, 200);
+            assertThat(released.path("status").asText()).isEqualTo("UNASSIGNED");
+            assertThat(released.path("version").longValue()).isEqualTo(3);
+            assertThat(released.path("assigneeId").isNull()).isTrue();
+            var former = request(HttpMethod.POST, path + "/close", repair1, Map.of("version", 2, "resolution", "旧页面"), 409);
+            assertThat(former.path("code").asText()).isEqualTo("WORK_ORDER_STATE_CONFLICT");
+            request(HttpMethod.POST, path + "/close", repair2, Map.of("version", 2, "resolution", "未曾认领"), 403);
+            request(HttpMethod.POST, path + "/release", duty, Map.of("version", 3, "reason", "重复退回"), 409);
+
+            TimeConfig.fixed = base.plusSeconds(21);
+            var reassigned = request(HttpMethod.POST, path + "/claim", repair2, Map.of("version", 3), 200);
+            assertThat(reassigned.path("assigneeId")).isNotEqualTo(assigned.path("assigneeId"));
+            request(HttpMethod.POST, path + "/close", repair1, Map.of("version", 2, "resolution", "旧页面"), 409);
+            request(HttpMethod.POST, path + "/close", repair1, Map.of("version", 4, "resolution", "非当前认领人"), 403);
+
+            TimeConfig.fixed = base.plusSeconds(22);
+            pulse(host, 2);
+            TimeConfig.fixed = base.plusSeconds(27);
+            pulse(host, 3);
+            TimeConfig.fixed = base.plusSeconds(32);
+            pulse(host, 4);
+            var closed = request(HttpMethod.POST, path + "/close", repair2, Map.of("version", 4, "resolution", "恢复通信"), 200);
+            assertThat(closed.path("status").asText()).isEqualTo("CLOSED");
+            assertThat(closed.path("version").longValue()).isEqualTo(5);
+            var events = request(HttpMethod.GET, path, duty, null, 200).path("events");
+            assertThat(events.size()).isEqualTo(5);
+            assertThat(events.at("/1/actorName").asText()).isEqualTo("repair1");
+            assertThat(events.at("/2/action").asText()).isEqualTo("RELEASED");
+            assertThat(events.at("/2/actorName").asText()).isEqualTo("duty");
+            assertThat(events.at("/2/detail").asText()).isEqualTo("维修员交班");
+            assertThat(events.at("/3/action").asText()).isEqualTo("CLAIMED");
+            assertThat(events.at("/3/actorName").asText()).isEqualTo("repair2");
+            assertThat(events.at("/4/action").asText()).isEqualTo("CLOSED");
+        } finally { TimeConfig.fixed = null; }
+    }
+
+    @Test
+    void concurrentReleaseAndCloseCommitExactlyOneTransitionAndOneEvent() throws Exception {
+        var host = connectHost();
+        var duty = login("duty");
+        var repair = login("repair1");
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            String alert = loseHost(host, base);
+            String path = "/work-orders/" + request(HttpMethod.POST, "/alerts/" + alert + "/work-order",
+                    duty, null, 201).path("workOrderId").asText();
+            request(HttpMethod.POST, path + "/claim", repair, Map.of("version", 1), 200);
+            pulse(host, 2);
+            TimeConfig.fixed = base.plusSeconds(25);
+            pulse(host, 3);
+            TimeConfig.fixed = base.plusSeconds(30);
+            pulse(host, 4);
+            try (var other = secondServer()) {
+                var gate = new CyclicBarrier(2);
+                var release = pool.submit(() -> postTogether(client.getRootUri() + "/api/v1" + path + "/release",
+                        duty, Map.of("version", 2, "reason", "临时交班"), gate));
+                var close = pool.submit(() -> postTogether("http://127.0.0.1:" + other.getWebServer().getPort()
+                        + "/api/v1" + path + "/close", repair, Map.of("version", 2, "resolution", "恢复通信"), gate));
+                var released = release.get(20, TimeUnit.SECONDS);
+                var closed = close.get(20, TimeUnit.SECONDS);
+                assertThat(List.of(released.getStatusCode().value(), closed.getStatusCode().value())).containsExactlyInAnyOrder(200, 409);
+                boolean releaseWon = released.getStatusCode().value() == 200;
+                var conflict = (releaseWon ? closed : released).getBody();
+                assertThat(conflict.path("code").asText()).isEqualTo("WORK_ORDER_STATE_CONFLICT");
+                assertThat(conflict.path("version").longValue()).isEqualTo(3);
+                var saved = request(HttpMethod.GET, path, duty, null, 200);
+                assertThat(saved.path("status").asText()).isEqualTo(releaseWon ? "UNASSIGNED" : "CLOSED");
+                assertThat(saved.path("version").longValue()).isEqualTo(3);
+                assertThat(saved.path("events").size()).isEqualTo(3);
+                assertThat(saved.at("/events/2/action").asText()).isEqualTo(releaseWon ? "RELEASED" : "CLOSED");
+            }
+        } finally {
+            pool.shutdownNow();
+            TimeConfig.fixed = null;
+        }
+    }
+
     private String loseHost(ConnectedHost host, Instant base) {
         TimeConfig.fixed = base;
         pulse(host, 1);

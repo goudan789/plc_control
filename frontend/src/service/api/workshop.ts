@@ -144,6 +144,10 @@ export function claimWorkOrder(id: string, version: number) {
   return request<WorkOrder>({ url: `/work-orders/${encodeURIComponent(id)}/claim`, method: 'post', data: { version } });
 }
 
+export function releaseWorkOrder(id: string, version: number, reason: string) {
+  return request<WorkOrder>({ url: `/work-orders/${encodeURIComponent(id)}/release`, method: 'post', data: { version, reason } });
+}
+
 export function closeWorkOrder(id: string, version: number, resolution: string) {
   return request<WorkOrder>({ url: `/work-orders/${encodeURIComponent(id)}/close`, method: 'post', data: { version, resolution } });
 }

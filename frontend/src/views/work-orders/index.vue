@@ -6,7 +6,7 @@ import type { DataTableColumns } from 'naive-ui';
 import AlertEvidence from '@/components/common/alert-evidence.vue';
 import { useAppStore } from '@/store/modules/app';
 import { useAuthStore } from '@/store/modules/auth';
-import { claimWorkOrder, closeWorkOrder, fetchWorkOrder, fetchWorkOrders } from '@/service/api/workshop';
+import { claimWorkOrder, closeWorkOrder, fetchWorkOrder, fetchWorkOrders, releaseWorkOrder } from '@/service/api/workshop';
 import type { WorkOrder, WorkOrderDetail, WorkOrderStatus } from '@/service/api/workshop';
 
 const route = useRoute();
@@ -14,12 +14,17 @@ const router = useRouter();
 const app = useAppStore();
 const auth = useAuthStore();
 const isRepairer = computed(() => auth.userInfo.roles.includes('REPAIR'));
+const isDuty = computed(() => auth.userInfo.roles.includes('DUTY'));
 const mineOnly = ref(false);
 const resolution = ref('');
+const releaseReason = ref('');
+const showRelease = ref(false);
+const releaseReasonLength = computed(() => Array.from(releaseReason.value.trim()).length);
 const actionError = ref('');
-const action = ref<{ kind: 'claim' | 'close'; orderId: string }>();
+type ActionKind = 'claim' | 'close' | 'release';
+const action = ref<{ kind: ActionKind; orderId: string }>();
 let mounted = true;
-const eventLabels: Record<string, string> = { CREATED: '创建工单', CLAIMED: '认领工单', CLOSED: '结单' };
+const eventLabels: Record<string, string> = { CREATED: '创建工单', CLAIMED: '认领工单', RELEASED: '退回待认领', CLOSED: '结单' };
 const rows = ref<WorkOrder[]>([]);
 const page = ref(1);
 const pageSize = 20;
@@ -98,15 +103,24 @@ async function loadDetail() {
   else detail.value = response.data;
 }
 
-async function submit(kind: 'claim' | 'close') {
+function cancelRelease() {
+  showRelease.value = false;
+  releaseReason.value = '';
+  actionError.value = '';
+}
+
+async function submit(kind: ActionKind) {
   const order = detail.value;
   if (!order || action.value) return;
   action.value = { kind, orderId: order.workOrderId };
   actionError.value = '';
   try {
-    const response = kind === 'claim'
-      ? await claimWorkOrder(order.workOrderId, order.version)
-      : await closeWorkOrder(order.workOrderId, order.version, resolution.value.trim());
+    const send = {
+      claim: () => claimWorkOrder(order.workOrderId, order.version),
+      close: () => closeWorkOrder(order.workOrderId, order.version, resolution.value.trim()),
+      release: () => releaseWorkOrder(order.workOrderId, order.version, releaseReason.value.trim())
+    };
+    const response = await send[kind]();
     if (!mounted) return;
     void loadList();
     if (route.query.id !== order.workOrderId) return;
@@ -114,6 +128,7 @@ async function submit(kind: 'claim' | 'close') {
       actionError.value = response.error.response?.data?.message || '操作结果未确认，请查看当前工单后再决定。';
     } else {
       resolution.value = '';
+      cancelRelease();
     }
     await loadDetail();
   } finally {
@@ -128,7 +143,7 @@ function close(visible: boolean) {
 watch([page, status, mineOnly], loadList, { immediate: true });
 watch(() => route.query.id, () => {
   resolution.value = '';
-  actionError.value = '';
+  cancelRelease();
   void loadDetail();
 }, { immediate: true });
 onUnmounted(() => {
@@ -179,9 +194,24 @@ onUnmounted(() => {
               <NButton size="small" secondary :disabled="Boolean(action)" @click="loadDetail">刷新详情</NButton>
               <NButton v-if="isRepairer && detail.status === 'UNASSIGNED'" size="small" type="primary"
                 :loading="detailAction === 'claim'" :disabled="Boolean(action)" @click="submit('claim')">认领工单</NButton>
+              <NButton v-if="isDuty && detail.status === 'IN_PROGRESS' && !showRelease" size="small" type="warning"
+                secondary :disabled="Boolean(action)" @click="actionError = ''; showRelease = true">退回待认领</NButton>
             </div>
           </div>
           <NAlert v-if="actionError" type="warning" role="alert" class="mb-12px">{{ actionError }}</NAlert>
+          <NForm v-if="isDuty && detail.status === 'IN_PROGRESS' && showRelease" class="mb-16px" @submit.prevent="submit('release')">
+            <NFormItem label="退回原因" label-for="work-order-release-reason">
+              <NInput v-model:value="releaseReason" type="textarea" :maxlength="400"
+                :input-props="{ id: 'work-order-release-reason', 'aria-describedby': 'work-order-release-length' }"
+                :disabled="Boolean(action)" />
+            </NFormItem>
+            <p id="work-order-release-length" class="mb-8px text-12px">{{ releaseReasonLength }} / 200</p>
+            <NSpace>
+              <NButton :disabled="Boolean(action)" @click="cancelRelease">取消</NButton>
+              <NButton type="warning" attr-type="submit" :loading="detailAction === 'release'"
+                :disabled="!releaseReasonLength || releaseReasonLength > 200 || Boolean(action)">确认退回</NButton>
+            </NSpace>
+          </NForm>
           <template v-if="isRepairer && ownsDetail && detail.status === 'IN_PROGRESS'">
             <NForm v-if="detail.alertRecoveredAt" class="mb-16px" @submit.prevent="submit('close')">
               <NFormItem label="处理结果" label-for="work-order-resolution">

@@ -63,18 +63,8 @@ class WorkOrders {
                  String toStatus, String detail) {}
 
     record Claim(@Positive long version) {}
-    record Close(@Positive long version, JsonNode resolution) {
-        String normalizedResolution() {
-            if (resolution == null || !resolution.isTextual()) {
-                throw ApiError.field("resolution", "处理结果须为文本");
-            }
-            String text = resolution.asText().strip();
-            if (text.isEmpty() || text.codePointCount(0, text.length()) > 1000) {
-                throw ApiError.field("resolution", "处理结果须为 1 到 1000 个字符");
-            }
-            return text;
-        }
-    }
+    record Close(@Positive long version, JsonNode resolution) {}
+    record Release(@Positive long version, JsonNode reason) {}
 
     @PostMapping("/alerts/{alertId}/work-order")
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -117,6 +107,26 @@ class WorkOrders {
         return order(id);
     }
 
+    @PostMapping("/work-orders/{workOrderId}/release")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Summary release(@RequestHeader(value = "Authorization", required = false) String header,
+                    @PathVariable UUID workOrderId, @Valid @RequestBody Release input) {
+        var actor = access.principal(header);
+        if (!"DUTY".equals(actor.userRole())) throw new ApiError(403, "FORBIDDEN", "仅值班员可退回工单");
+        String reason = requiredText(input.reason(), "reason", "退回原因", 200);
+        String id = workOrderId.toString();
+        var current = lockForAction(id);
+        requireVersionAndState(current, input.version(), IN_PROGRESS);
+        var now = MonitorTime.utc(time.now());
+        int changed = db.sql("""
+                UPDATE work_order SET status=?,assignee_id=NULL,version=version+1,updated_at=?
+                WHERE id=? AND status=? AND version=?
+                """).params(UNASSIGNED, now, id, IN_PROGRESS, input.version()).update();
+        if (changed != 1) throw conflict(order(id));
+        appendEvent(id, "RELEASED", actor.userId(), now, IN_PROGRESS, UNASSIGNED, reason);
+        return order(id);
+    }
+
     @PostMapping("/work-orders/{workOrderId}/close")
     @Transactional(isolation = Isolation.READ_COMMITTED)
     Summary close(@RequestHeader(value = "Authorization", required = false) String header,
@@ -124,8 +134,13 @@ class WorkOrders {
         String actor = repairer(header);
         String id = workOrderId.toString();
         var current = lockForAction(id);
-        if (!actor.equals(current.assigneeId())) throw new ApiError(403, "FORBIDDEN", "仅当前认领人可结单");
-        String resolution = input.normalizedResolution();
+        if (!actor.equals(current.assigneeId())) {
+            if (input.version() < current.version() && claimedAtVersion(id, actor, input.version())) {
+                throw conflict(current);
+            }
+            throw new ApiError(403, "FORBIDDEN", "仅当前认领人可结单");
+        }
+        String resolution = requiredText(input.resolution(), "resolution", "处理结果", 1000);
         requireVersionAndState(current, input.version(), IN_PROGRESS);
         if (current.alertRecoveredAt() == null) {
             throw orderError(current, "ALERT_NOT_RECOVERED", "关联告警尚未恢复");
@@ -138,6 +153,23 @@ class WorkOrders {
         if (changed != 1) throw conflict(order(id));
         appendEvent(id, "CLOSED", actor, now, IN_PROGRESS, CLOSED, resolution);
         return order(id);
+    }
+
+    private static String requiredText(JsonNode value, String field, String label, int max) {
+        if (value == null || !value.isTextual()) throw ApiError.field(field, label + "须为文本");
+        String text = value.asText().strip();
+        if (text.isEmpty() || text.codePointCount(0, text.length()) > max) {
+            throw ApiError.field(field, label + "须为 1 到 " + max + " 个字符");
+        }
+        return text;
+    }
+
+    private boolean claimedAtVersion(String id, String actor, long version) {
+        // Creation starts at version 1. Every subsequent version appends exactly one event under the work-order lock.
+        return db.sql("""
+                SELECT action='CLAIMED' AND actor_id=? FROM work_order_event
+                WHERE work_order_id=? ORDER BY id LIMIT 1 OFFSET ?
+                """).params(actor, id, version - 1).query(Boolean.class).optional().orElse(false);
     }
 
     private String repairer(String header) {
