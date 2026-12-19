@@ -1495,6 +1495,143 @@ class HostApiTest {
         assertThat(states).containsExactlyInAnyOrder("ACTIVE", "DRAFT");
     }
 
+    @Test
+    void receiptPostsActualDistributionsAndReplaysOnlyTheSameRequest() {
+        var buyer = login("buyer");
+        var receiver = login("receiver");
+        var reviewer = login("reviewer");
+        var left = approvedContractPlan(buyer, reviewer, "300");
+        var right = approvedContractPlan(buyer, reviewer, "200");
+        String leftLine = left.at("/lines/0/planLineId").asText();
+        String rightLine = right.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "500",
+                List.of(allocation(leftLine, "300"), allocation(rightLine, "200"))), 200);
+        String contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        String delivery = "WB-" + UUID.randomUUID();
+        var incomplete = receiptInput(contract, delivery, "350", "350", "0",
+                List.of(allocation(leftLine, "300"), allocation(rightLine, "40")));
+        request(HttpMethod.POST, contractPath + "/receipts", buyer, incomplete, 403);
+        var draft = request(HttpMethod.POST, contractPath + "/receipts", receiver, incomplete, 201);
+        String path = "/purchase/receipts/" + draft.path("receiptId").asText();
+        assertThat(draft.at("/lines/0/unallocatedQuantity").asText()).isEqualTo("10.000");
+        request(HttpMethod.POST, contractPath + "/receipts", receiver, incomplete, 409);
+        request(HttpMethod.POST, path + "/submit", reviewer, receiptAction(1), 403);
+        request(HttpMethod.POST, path + "/submit", receiver, receiptAction(1), 400);
+        assertThat(request(HttpMethod.GET, contractPath, reviewer, null, 200).at("/lines/0/acceptedQuantity").asText()).isEqualTo("0.000");
+
+        var unrelated = receiptInput(contract, delivery, "350", "350", "0", List.of(allocation(UUID.randomUUID().toString(), "350")));
+        unrelated.put("version", 1);
+        request(HttpMethod.PUT, path, receiver, unrelated, 400);
+        var unbalanced = receiptInput(contract, delivery, "351", "350", "0",
+                List.of(allocation(leftLine, "300"), allocation(rightLine, "50")));
+        unbalanced.put("version", 1);
+        request(HttpMethod.PUT, path, receiver, unbalanced, 200);
+        request(HttpMethod.POST, path + "/submit", receiver, receiptAction(2), 400);
+
+        var complete = receiptInput(contract, delivery, "350", "350", "0",
+                List.of(allocation(leftLine, "300"), allocation(rightLine, "50")));
+        complete.put("version", 2);
+        request(HttpMethod.PUT, path, receiver, complete, 200);
+        var action = receiptAction(3);
+        var posted = request(HttpMethod.POST, path + "/submit", receiver, action, 200);
+        assertThat(posted.path("status").asText()).isEqualTo("POSTED");
+        assertThat(posted.path("history").size()).isEqualTo(1);
+        assertThat(request(HttpMethod.POST, path + "/submit", receiver, action, 200)).isEqualTo(posted);
+        assertThat(request(HttpMethod.POST, path + "/submit", receiver,
+                Map.of("version", 4, "requestId", action.get("requestId")), 409).path("code").asText()).isEqualTo("IDEMPOTENCY_KEY_REUSED");
+        var progress = request(HttpMethod.GET, contractPath, reviewer, null, 200);
+        assertThat(progress.at("/lines/0/acceptedQuantity").asText()).isEqualTo("350.000");
+        assertThat(progress.at("/lines/0/acceptedCoilCount").asLong()).isEqualTo(20);
+        assertThat(progress.at("/lines/0/coilCountComplete").asBoolean()).isTrue();
+        assertThat(progress.at("/recentReceipts/0/deliveryNo").asText()).isEqualTo(delivery);
+        assertThat(progress.path("version").asLong()).isEqualTo(contract.path("version").asLong() + 1);
+        assertThat(readContractPlan(buyer, left).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("300.000");
+        var rightProgress = readContractPlan(buyer, right).at("/lineCommitments/0");
+        assertThat(rightProgress.path("acceptedQuantity").asText()).isEqualTo("50.000");
+        assertThat(rightProgress.path("signedOutstandingQuantity").asText()).isEqualTo("150.000");
+        assertThat(request(HttpMethod.GET, "/purchase/receipts?status=POSTED&contractId=" + contract.path("contractId").asText(),
+                reviewer, null, 200).at("/items/0/deliveryNo").asText()).isEqualTo(delivery);
+        assertThat(request(HttpMethod.GET, path, reviewer, null, 200)).isEqualTo(posted);
+
+        var overflow = request(HttpMethod.POST, contractPath + "/receipts", receiver,
+                receiptInput(contract, "WB-" + UUID.randomUUID(), "1", "1", "0", List.of(allocation(leftLine, "1"))), 201);
+        String overflowPath = "/purchase/receipts/" + overflow.path("receiptId").asText();
+        assertThat(request(HttpMethod.POST, overflowPath + "/submit", receiver, receiptAction(1), 409)
+                .path("code").asText()).isEqualTo("PURCHASE_RECEIPT_QUANTITY_CONFLICT");
+        assertThat(request(HttpMethod.GET, overflowPath, reviewer, null, 200).path("status").asText()).isEqualTo("DRAFT");
+        assertThat(request(HttpMethod.GET, contractPath, reviewer, null, 200).at("/lines/0/acceptedQuantity").asText()).isEqualTo("350.000");
+    }
+
+    @Test
+    void receiptsSerializeRemainingCapacityAndRollBackWhenHistoryFails() throws Exception {
+        var buyer = login("buyer");
+        var receiver = login("receiver");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "20");
+        String line = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "20", List.of(allocation(line, "20"))), 200);
+        String prefix = "/purchase/contracts/" + contract.path("contractId").asText();
+        var paths = List.of(1, 2).stream().map(index -> "/purchase/receipts/" + request(HttpMethod.POST, prefix + "/receipts", receiver,
+                receiptInput(contract, "WB-" + index, "15", "15", "0", List.of(allocation(line, "15"))), 201).path("receiptId").asText()).toList();
+        var pool = Executors.newFixedThreadPool(2);
+        try (var other = secondServer()) {
+            var gate = new CyclicBarrier(2);
+            var endpoints = List.of(client.getRootUri(), "http://127.0.0.1:" + other.getWebServer().getPort());
+            var jobs = java.util.stream.IntStream.range(0, 2).mapToObj(index -> pool.submit(() -> {
+                var headers = new HttpHeaders();
+                headers.setBearerAuth(receiver);
+                gate.await(10, TimeUnit.SECONDS);
+                return client.exchange(endpoints.get(index) + "/api/v1" + paths.get(index) + "/submit", HttpMethod.POST,
+                        new HttpEntity<>(receiptAction(1), headers), JsonNode.class).getStatusCode().value();
+            })).toList();
+            assertThat(List.of(jobs.get(0).get(30, TimeUnit.SECONDS), jobs.get(1).get(30, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 409);
+        } finally {
+            pool.shutdownNow();
+        }
+        String remainingDraft = paths.stream().filter(path -> "DRAFT".equals(
+                request(HttpMethod.GET, path, receiver, null, 200).path("status").asText())).findFirst().orElseThrow();
+        var saved = request(HttpMethod.GET, remainingDraft, receiver, null, 200);
+        var corrected = receiptInput(contract, saved.path("deliveryNo").asText(), "5", "5", "0", List.of(allocation(line, "5")));
+        corrected.put("version", 1);
+        request(HttpMethod.PUT, remainingDraft, receiver, corrected, 200);
+        String id = saved.path("receiptId").asText();
+        // Reserve the next history version to force a database failure after the state and contract updates.
+        jdbc.sql("""
+                INSERT INTO purchase_receipt_action(receipt_id, action, actor_id, request_id, requested_version,
+                    result_version, occurred_at, snapshot)
+                VALUES (?, 'TEST', ?, ?, 2, 3, UTC_TIMESTAMP(6), '{}')
+                """).params(id, UUID.randomUUID().toString(), UUID.randomUUID().toString()).update();
+        var action = receiptAction(2);
+        try {
+            request(HttpMethod.POST, remainingDraft + "/submit", receiver, action, 500);
+            var rolledBack = request(HttpMethod.GET, remainingDraft, receiver, null, 200);
+            assertThat(rolledBack.path("status").asText()).isEqualTo("DRAFT");
+            assertThat(rolledBack.path("version").asLong()).isEqualTo(2);
+            assertThat(rolledBack.path("history").isEmpty()).isTrue();
+            assertThat(rolledBack.at("/lines/0/allocations/0/quantity").asText()).isEqualTo("5.000");
+            var rolledBackContract = request(HttpMethod.GET, prefix, receiver, null, 200);
+            assertThat(rolledBackContract.at("/lines/0/acceptedQuantity").asText()).isEqualTo("15.000");
+            assertThat(rolledBackContract.path("version").asLong()).isEqualTo(contract.path("version").asLong() + 1);
+            assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("15.000");
+        } finally {
+            jdbc.sql("DELETE FROM purchase_receipt_action WHERE receipt_id = ? AND action = 'TEST'").param(id).update();
+        }
+        request(HttpMethod.POST, remainingDraft + "/submit", receiver, action, 200);
+        assertThat(request(HttpMethod.GET, prefix, receiver, null, 200).at("/lines/0/acceptedQuantity").asText()).isEqualTo("20.000");
+    }
+
+    private Map<String, Object> receiptInput(JsonNode contract, String delivery, String weighed, String accepted, String returned,
+                                             List<Map<String, String>> assigned) {
+        return new java.util.HashMap<>(Map.of("deliveryNo", delivery, "arrivedAt", "2027-01-18T14:05:00+08:00",
+                "lines", List.of(Map.of("contractLineId", contract.at("/lines/0/contractLineId").asText(),
+                        "weighedQuantity", weighed, "acceptedQuantity", accepted, "returnedQuantity", returned,
+                        "acceptedCoilCount", 20, "allocations", assigned))));
+    }
+
+    private Map<String, Object> receiptAction(long version) {
+        return Map.of("version", version, "requestId", UUID.randomUUID());
+    }
+
     private String contractSupplier(String buyer) {
         return request(HttpMethod.POST, "/purchase/suppliers", buyer, Map.of("code", "CONT-" + UUID.randomUUID().toString().substring(0,8),
                 "name", "合同测试供应商", "type", "原材料"), 201).path("supplierId").asText();

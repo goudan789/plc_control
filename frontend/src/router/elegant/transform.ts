@@ -171,6 +171,7 @@ const routeMap: RouteMap = {
   "login": "/login/:module(pwd-login|code-login|register|reset-pwd|bind-wechat)?",
   "purchase-contracts": "/purchase-contracts",
   "purchase-plans": "/purchase-plans",
+  "purchase-receipts": "/purchase-receipts",
   "purchase-reviews": "/purchase-reviews",
   "suppliers": "/suppliers",
   "work-orders": "/work-orders"

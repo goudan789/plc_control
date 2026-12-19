@@ -148,6 +148,66 @@ CREATE TABLE IF NOT EXISTS purchase_contract_activation (
     FOREIGN KEY (contract_id) REFERENCES purchase_contract(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS purchase_receipt (
+    id CHAR(36) PRIMARY KEY,
+    contract_id CHAR(36) NOT NULL,
+    delivery_no VARCHAR(64) NOT NULL,
+    arrived_at DATETIME(6) NOT NULL,
+    status VARCHAR(24) NOT NULL,
+    version BIGINT NOT NULL,
+    created_by CHAR(36) NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    updated_by CHAR(36) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    UNIQUE (contract_id, delivery_no),
+    INDEX (contract_id, arrived_at, id),
+    INDEX (status, arrived_at, id),
+    FOREIGN KEY (contract_id) REFERENCES purchase_contract(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS purchase_receipt_line (
+    receipt_id CHAR(36) NOT NULL,
+    contract_line_id CHAR(36) NOT NULL,
+    position INT NOT NULL,
+    weighed_quantity DECIMAL(15,3) NOT NULL,
+    accepted_quantity DECIMAL(15,3) NOT NULL,
+    returned_quantity DECIMAL(15,3) NOT NULL,
+    accepted_coil_count INT,
+    return_reason VARCHAR(200),
+    PRIMARY KEY (receipt_id, contract_line_id),
+    INDEX (contract_line_id, receipt_id),
+    FOREIGN KEY (receipt_id) REFERENCES purchase_receipt(id),
+    FOREIGN KEY (contract_line_id) REFERENCES purchase_contract_line(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS purchase_receipt_allocation (
+    receipt_id CHAR(36) NOT NULL,
+    contract_line_id CHAR(36) NOT NULL,
+    plan_line_id CHAR(36) NOT NULL,
+    position INT NOT NULL,
+    quantity DECIMAL(15,3) NOT NULL,
+    PRIMARY KEY (receipt_id, contract_line_id, plan_line_id),
+    INDEX (contract_line_id, plan_line_id, receipt_id),
+    INDEX (plan_line_id, contract_line_id, receipt_id),
+    FOREIGN KEY (receipt_id, contract_line_id) REFERENCES purchase_receipt_line(receipt_id, contract_line_id)
+        ON DELETE CASCADE,
+    FOREIGN KEY (contract_line_id, plan_line_id) REFERENCES purchase_contract_allocation(contract_line_id, plan_line_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS purchase_receipt_action (
+    receipt_id CHAR(36) NOT NULL,
+    action VARCHAR(24) NOT NULL,
+    actor_id CHAR(36) NOT NULL,
+    request_id CHAR(36) NOT NULL,
+    requested_version BIGINT NOT NULL,
+    result_version BIGINT NOT NULL,
+    occurred_at DATETIME(6) NOT NULL,
+    snapshot JSON NOT NULL,
+    PRIMARY KEY (receipt_id, action, actor_id, request_id),
+    UNIQUE (receipt_id, result_version),
+    FOREIGN KEY (receipt_id) REFERENCES purchase_receipt(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS ingest_session (
     host_id CHAR(36) PRIMARY KEY,
     session_id CHAR(36) NOT NULL UNIQUE,

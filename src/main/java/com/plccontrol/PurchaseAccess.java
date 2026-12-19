@@ -26,7 +26,7 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(this).addPathPatterns("/api/v1/purchase/suppliers/**", PurchasePlans.API_PATH + "/**",
-                PurchaseContracts.API_PATH + "/**");
+                PurchaseContracts.API_PATH + "/**", PurchaseReceipts.API_PATH + "/**");
     }
 
     @Override
@@ -34,7 +34,7 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
         if (!(handler instanceof HandlerMethod method)) return true;
         var endpoint = method.getBeanType();
         if (!Suppliers.class.isAssignableFrom(endpoint) && !PurchasePlans.class.isAssignableFrom(endpoint)
-                && !PurchaseContracts.class.isAssignableFrom(endpoint)) return true;
+                && !PurchaseContracts.class.isAssignableFrom(endpoint) && !PurchaseReceipts.class.isAssignableFrom(endpoint)) return true;
         var principal = access.principal(request.getHeader(HttpHeaders.AUTHORIZATION));
         boolean read = HttpMethod.GET.matches(request.getMethod()) || HttpMethod.HEAD.matches(request.getMethod());
         if (read && principal.roles().stream().noneMatch(VIEWERS::contains)) {
@@ -43,8 +43,11 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
         if (!read) {
             boolean review = (PurchasePlans.API_PATH + PurchasePlans.REVIEW_PATH).equals(
                     request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE));
-            if (!principal.hasRole(review ? Access.PURCHASE_REVIEWER : Access.PURCHASE_BUYER)) {
-                throw new ApiError(403, "FORBIDDEN", review ? "需要审核权限才能审核计划" : "仅采购员可维护采购记录");
+            boolean receiving = PurchaseReceipts.class.isAssignableFrom(endpoint);
+            String role = receiving ? Access.PURCHASE_RECEIVER : review ? Access.PURCHASE_REVIEWER : Access.PURCHASE_BUYER;
+            if (!principal.hasRole(role)) {
+                throw new ApiError(403, "FORBIDDEN", receiving ? "仅收货员可登记常规到货"
+                        : review ? "需要审核权限才能审核计划" : "仅采购员可维护采购记录");
             }
         }
         request.setAttribute(ACTOR, principal.userId());

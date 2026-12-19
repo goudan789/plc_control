@@ -229,7 +229,8 @@
     "suppliers": "Suppliers",
     "purchase-plans": "Purchase plans",
     "purchase-reviews": "Purchase reviews",
-    "purchase-contracts": "Purchase contracts"
+    "purchase-contracts": "Purchase contracts",
+    "purchase-receipts": "Purchase receipts"
   },
   "page": {
     "login": {

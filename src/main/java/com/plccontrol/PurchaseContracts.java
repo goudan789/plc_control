@@ -48,11 +48,13 @@ class PurchaseContracts {
     private final JdbcClient db;
     private final ObjectMapper json;
     private final ContractAllocations allocations;
+    private final ReceiptTotals receiptTotals;
 
-    PurchaseContracts(JdbcClient db, ObjectMapper json, ContractAllocations allocations) {
+    PurchaseContracts(JdbcClient db, ObjectMapper json, ContractAllocations allocations, ReceiptTotals receiptTotals) {
         this.db = db;
         this.json = json;
         this.allocations = allocations;
+        this.receiptTotals = receiptTotals;
     }
 
     enum Status { DRAFT, ACTIVE }
@@ -61,18 +63,42 @@ class PurchaseContracts {
                   LocalDate signedOn, Status status, long version, String activatedBy, String activatedByName, String activatedAt) {}
     record Detail(String contractId, String number, String supplierId, String supplierCode, String supplierName,
                   LocalDate signedOn, Status status, long version, String activatedBy, String activatedByName,
-                  String activatedAt, List<Line> lines) {
-        Detail(Header header, List<Line> lines) {
+                  String activatedAt, List<Line> lines, List<UnitProgress> receiptProgress, List<ReceiptTotals.Batch> recentReceipts) {
+        Detail {
+            if (receiptProgress == null) receiptProgress = progress(lines);
+            if (recentReceipts == null) recentReceipts = List.of();
+        }
+
+        Detail(Header header, List<Line> lines, List<UnitProgress> receiptProgress) {
+            this(header, lines, receiptProgress, List.of());
+        }
+
+        Detail(Header header, List<Line> lines, List<UnitProgress> receiptProgress, List<ReceiptTotals.Batch> recentReceipts) {
             this(header.contractId(), header.number(), header.supplierId(), header.supplierCode(), header.supplierName(),
                     header.signedOn(), header.status(), header.version(), header.activatedBy(), header.activatedByName(),
-                    header.activatedAt(), lines);
+                    header.activatedAt(), lines, receiptProgress, recentReceipts);
         }
     }
     record Page(List<Header> items, int page, int size, long total) {}
     record Product(String materialName, ContractAllocations.Specification specification) {}
-    record Line(String contractLineId, String quantity, Product product, List<Allocation> allocations) {}
+    record Line(String contractLineId, String quantity, Product product, List<Allocation> allocations,
+                String acceptedQuantity, String outstandingQuantity, Long acceptedCoilCount, boolean coilCountComplete) {
+        Line {
+            // Older activation snapshots predate receipt tracking and had zero formal receipts.
+            if (acceptedQuantity == null) {
+                acceptedQuantity = "0.000";
+                outstandingQuantity = quantity;
+                coilCountComplete = true;
+            }
+        }
+    }
     record Allocation(String planLineId, String planId, String planNumber, String department, int planLinePosition,
-                      String quantity, Integer coilCount, String availableQuantity) {}
+                      String quantity, Integer coilCount, String availableQuantity, String acceptedQuantity) {
+        Allocation {
+            if (acceptedQuantity == null) acceptedQuantity = "0.000";
+        }
+    }
+    record UnitProgress(String unit, String signedQuantity, String acceptedQuantity, String outstandingQuantity) {}
     private record SavedLine(String id, BigDecimal quantity, String specification) {}
     private record SavedAllocation(String contractLineId, String planLineId, BigDecimal quantity, Integer coilCount) {}
     private record Activation(long requestedVersion, String responseSnapshot) {}
@@ -97,7 +123,9 @@ class PurchaseContracts {
     @GetMapping("/{contractId}")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Detail get(@PathVariable UUID contractId) {
-        return detail(header(contractId.toString()));
+        var header = header(contractId.toString());
+        var detail = detail(header);
+        return new Detail(header, detail.lines(), detail.receiptProgress(), receiptTotals.recentBatches(header.contractId()));
     }
 
     @PostMapping
@@ -260,22 +288,45 @@ class PurchaseContracts {
         }
     }
 
-    private Detail detail(Header header) {
+    Detail detail(Header header) {
         var saved = savedAllocations(header.contractId());
         var planIds = saved.stream().map(SavedAllocation::planLineId).distinct().toList();
         var sources = allocations.sources(planIds);
         var occupied = allocations.occupied(planIds);
+        var acceptedShares = receiptTotals.shares(planIds);
+        var acceptedLines = receiptTotals.lines(header.contractId());
         var linked = new LinkedHashMap<String, List<Allocation>>();
         for (var part : saved) {
             var source = sources.get(part.planLineId());
             var available = source.demand().subtract(occupied.getOrDefault(part.planLineId(), BigDecimal.ZERO)).max(BigDecimal.ZERO);
             linked.computeIfAbsent(part.contractLineId(), ignored -> new ArrayList<>()).add(new Allocation(
                     part.planLineId(), source.planId(), source.planNumber(), source.department(), source.planLinePosition(), quantity(part.quantity()),
-                    part.coilCount(), quantity(available)));
+                    part.coilCount(), quantity(available), quantity(acceptedShares.getOrDefault(
+                            new ReceiptTotals.Share(part.contractLineId(), part.planLineId()), BigDecimal.ZERO))));
         }
-        var lines = savedLines(header.contractId()).stream().map(row -> new Line(row.id(), quantity(row.quantity()),
-                decode(row.specification(), Product.class), linked.getOrDefault(row.id(), List.of()))).toList();
-        return new Detail(header, lines);
+        var lines = savedLines(header.contractId()).stream().map(row -> {
+            var progress = acceptedLines.getOrDefault(row.id(), ReceiptTotals.Line.EMPTY);
+            return new Line(row.id(), quantity(row.quantity()), decode(row.specification(), Product.class),
+                    linked.getOrDefault(row.id(), List.of()), quantity(progress.quantity()),
+                    quantity(row.quantity().subtract(progress.quantity()).max(BigDecimal.ZERO)),
+                    progress.coilCount(), progress.coilCountComplete());
+        }).toList();
+        return new Detail(header, lines, progress(lines));
+    }
+
+    private static List<UnitProgress> progress(List<Line> lines) {
+        record Amounts(BigDecimal signed, BigDecimal accepted, BigDecimal outstanding) {
+            Amounts plus(Amounts other) {
+                return new Amounts(signed.add(other.signed), accepted.add(other.accepted), outstanding.add(other.outstanding));
+            }
+        }
+        var byUnit = new LinkedHashMap<String, Amounts>();
+        for (var line : lines) {
+            byUnit.merge(line.product().specification().unit(), new Amounts(new BigDecimal(line.quantity()),
+                    new BigDecimal(line.acceptedQuantity()), new BigDecimal(line.outstandingQuantity())), Amounts::plus);
+        }
+        return byUnit.entrySet().stream().map(entry -> new UnitProgress(entry.getKey(), quantity(entry.getValue().signed()),
+                quantity(entry.getValue().accepted()), quantity(entry.getValue().outstanding()))).toList();
     }
 
     private Header header(String id) {
@@ -295,6 +346,16 @@ class PurchaseContracts {
     private Header lockContract(String id) {
         db.sql("SELECT id FROM purchase_contract WHERE id = ? FOR UPDATE").param(id).query(String.class).single();
         return header(id);
+    }
+
+    Header lockForReceiving(String id, boolean lockPlans) {
+        var observed = header(id);
+        // Only active contracts allow receipt writes. Their lines and allocations are immutable.
+        if (observed.status() != Status.ACTIVE) throw conflict(observed);
+        if (lockPlans) allocations.lockPlanLines(planLineIds(id));
+        var current = lockContract(id);
+        if (current.status() != Status.ACTIVE) throw conflict(current);
+        return current;
     }
 
     private boolean lockSupplier(String id) {

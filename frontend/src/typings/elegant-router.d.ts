@@ -25,6 +25,7 @@ declare module "@elegant-router/types" {
     "login": "/login/:module(pwd-login|code-login|register|reset-pwd|bind-wechat)?";
     "purchase-contracts": "/purchase-contracts";
     "purchase-plans": "/purchase-plans";
+    "purchase-receipts": "/purchase-receipts";
     "purchase-reviews": "/purchase-reviews";
     "suppliers": "/suppliers";
     "work-orders": "/work-orders";
@@ -67,6 +68,7 @@ declare module "@elegant-router/types" {
     | "login"
     | "purchase-contracts"
     | "purchase-plans"
+    | "purchase-receipts"
     | "purchase-reviews"
     | "suppliers"
     | "work-orders"
@@ -94,6 +96,7 @@ declare module "@elegant-router/types" {
     | "home"
     | "purchase-contracts"
     | "purchase-plans"
+    | "purchase-receipts"
     | "purchase-reviews"
     | "suppliers"
     | "work-orders"

@@ -67,6 +67,11 @@ export function setupElegantRouter() {
         meta.icon = 'mdi:file-document-outline';
         meta.order = 6;
       }
+      if (routeName === 'purchase-receipts') {
+        meta.roles = [...purchaseRoles];
+        meta.icon = 'mdi:truck-delivery-outline';
+        meta.order = 7;
+      }
       return meta;
     }
   });

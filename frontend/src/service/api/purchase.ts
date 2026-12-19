@@ -121,6 +121,8 @@ export interface PlanCommitment {
   demandQuantity: string;
   signedQuantity: string;
   availableQuantity: string;
+  acceptedQuantity: string;
+  signedOutstandingQuantity: string;
   contracts: {
     planLineId: string;
     contractId: string;
@@ -205,6 +207,7 @@ export interface ContractAllocation extends Omit<ContractAllocationInput, 'coilC
   department: string;
   planLinePosition: number;
   availableQuantity: string;
+  acceptedQuantity: string;
   coilCount: number | null;
 }
 
@@ -215,10 +218,16 @@ export interface ContractLine extends Omit<ContractLineInput, 'contractLineId' |
     specification: Omit<PurchasePlanLineInput, 'planLineId' | 'materialName' | 'quantity'>;
   };
   allocations: ContractAllocation[];
+  acceptedQuantity: string;
+  outstandingQuantity: string;
+  acceptedCoilCount: number | null;
+  coilCountComplete: boolean;
 }
 
 export interface ContractDetail extends ContractHeader {
   lines: ContractLine[];
+  receiptProgress: { unit: string; signedQuantity: string; acceptedQuantity: string; outstandingQuantity: string }[];
+  recentReceipts: { receiptId: string; deliveryNo: string; arrivedAt: string; status: ReceiptStatus }[];
 }
 
 export interface ContractFilters {
@@ -249,4 +258,80 @@ export function updatePurchaseContract(id: string, data: ContractDraftInput & { 
 
 export function activatePurchaseContract(id: string, data: { version: number; requestId: string }) {
   return request<ContractDetail>({ url: `${contractUrl(id)}/activate`, method: 'post', data });
+}
+
+export type ReceiptStatus = 'DRAFT' | 'POSTED' | 'RETURNED';
+
+export interface ReceiptAllocationInput {
+  planLineId: string;
+  quantity: string;
+}
+
+export interface ReceiptLineInput {
+  contractLineId: string;
+  weighedQuantity: string;
+  acceptedQuantity: string;
+  returnedQuantity: string;
+  acceptedCoilCount?: number | null;
+  returnReason?: string | null;
+  allocations: ReceiptAllocationInput[];
+}
+
+export interface ReceiptInput {
+  deliveryNo: string;
+  arrivedAt: string;
+  lines: ReceiptLineInput[];
+}
+
+export interface ReceiptHeader extends Omit<ReceiptInput, 'lines'> {
+  receiptId: string;
+  contractId: string;
+  contractNumber: string;
+  supplierName: string;
+  status: ReceiptStatus;
+  version: number;
+}
+
+interface ReceiptLine extends ReceiptLineInput {
+  unallocatedQuantity: string;
+  allocations: (ReceiptAllocationInput & {
+    planId: string;
+    planNumber: string;
+    planLinePosition: number;
+    department: string;
+  })[];
+}
+
+export interface ReceiptDetail extends ReceiptHeader {
+  lines: ReceiptLine[];
+  history: { action: 'SUBMIT'; actorId: string; actorName: string | null; occurredAt: string; resultVersion: number }[];
+}
+
+export interface ReceiptFilters {
+  keyword?: string;
+  contractId?: string;
+  status?: ReceiptStatus;
+}
+
+const receiptsUrl = '/purchase/receipts';
+const receiptUrl = (id: string) => `${receiptsUrl}/${encodeURIComponent(id)}`;
+
+export function fetchReceipts(params: ReceiptFilters & { page: number; size: number }, signal: AbortSignal) {
+  return request<{ items: ReceiptHeader[]; page: number; size: number; total: number }>({ url: receiptsUrl, params, signal });
+}
+
+export function fetchReceipt(id: string, signal: AbortSignal) {
+  return request<ReceiptDetail>({ url: receiptUrl(id), signal });
+}
+
+export function createReceipt(contractId: string, data: ReceiptInput) {
+  return request<ReceiptDetail>({ url: `${contractUrl(contractId)}/receipts`, method: 'post', data });
+}
+
+export function updateReceipt(id: string, data: ReceiptInput & { version: number }) {
+  return request<ReceiptDetail>({ url: receiptUrl(id), method: 'put', data });
+}
+
+export function submitReceipt(id: string, data: { version: number; requestId: string }) {
+  return request<ReceiptDetail>({ url: `${receiptUrl(id)}/submit`, method: 'post', data });
 }

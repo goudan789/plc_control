@@ -509,6 +509,7 @@ onUnmounted(() => {
           </div>
           <NCard v-for="{ line, commitment } in signingLines" :key="line.planLineId" size="small" class="mb-8px" :title="line.materialName">
             <p>需求 {{ commitment.demandQuantity }} · 已签 {{ commitment.signedQuantity }} · 可签 {{ commitment.availableQuantity }} {{ line.unit }}</p>
+            <p class="mt-4px">正式到货 {{ commitment.acceptedQuantity }} · 已签未到 {{ commitment.signedOutstandingQuantity }} {{ line.unit }}</p>
             <ul v-if="commitment.contracts.length" class="mt-8px grid gap-6px">
               <li v-for="link in commitment.contracts" :key="link.contractLineId" class="flex flex-wrap gap-8px">
                 <RouterLink class="text-primary" :to="{ path: '/purchase-contracts', query: { id: link.contractId } }">

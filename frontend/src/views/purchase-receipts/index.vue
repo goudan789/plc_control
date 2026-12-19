@@ -1,0 +1,429 @@
+<script setup lang="ts">
+import { computed, h, onUnmounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { NButton, NTag } from 'naive-ui';
+import type { DataTableColumns } from 'naive-ui';
+import { purchaseReceiver } from '@/constants/access';
+import { createReceipt, fetchPurchaseContract, fetchReceipt, fetchReceipts, submitReceipt, updateReceipt } from '@/service/api/purchase';
+import type { ContractDetail, ContractLine, ReceiptDetail, ReceiptFilters, ReceiptHeader, ReceiptInput, ReceiptStatus } from '@/service/api/purchase';
+import { useAuthStore } from '@/store/modules/auth';
+
+type EditorLine = {
+  contractLineId: string;
+  weighedQuantity: string;
+  acceptedQuantity: string;
+  returnedQuantity: string;
+  acceptedCoilCount: number | null;
+  returnReason: string;
+  amounts: Record<string, string>;
+};
+
+const path = '/purchase-receipts';
+const route = useRoute();
+const router = useRouter();
+const auth = useAuthStore();
+const canReceive = computed(() => auth.userInfo.roles.includes(purchaseReceiver));
+const scope = computed(() => typeof route.query.contractId === 'string' ? route.query.contractId : undefined);
+const selectedId = computed(() => typeof route.query.id === 'string' ? route.query.id : undefined);
+const newReceipt = computed(() => route.query.new === '1' && Boolean(scope.value) && canReceive.value);
+const drawer = computed(() => route.path === path && Boolean(selectedId.value || newReceipt.value));
+const labels: Record<ReceiptStatus, string> = { DRAFT: '草稿', POSTED: '正式到货', RETURNED: '已退回' };
+const statuses = Object.entries(labels).map(([value, label]) => ({ value, label }));
+const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
+
+const rows = ref<ReceiptHeader[]>([]);
+const keyword = ref('');
+const status = ref<ReceiptStatus | null>(null);
+const page = ref(1);
+const pageSize = 20;
+const total = ref(0);
+const listLoading = ref(false);
+const listError = ref('');
+let filters: ReceiptFilters = {};
+let listRequest: AbortController | undefined;
+
+const detail = ref<ReceiptDetail>();
+const contract = ref<ContractDetail>();
+const opening = ref(false);
+const action = ref<'save' | 'submit'>();
+const problem = ref('');
+const notice = ref('');
+const fields = ref<Record<string, string>>({});
+const stale = ref(false);
+const saved = ref('');
+const form = ref({ deliveryNo: '', arrivedAt: '', lines: [] as EditorLine[] });
+let detailRequest: AbortController | undefined;
+let detailGeneration = 0;
+let submission: { id: string; version: number; requestId: string } | undefined;
+const editable = computed(() => canReceive.value && contract.value?.status === 'ACTIVE'
+  && (newReceipt.value || detail.value?.status === 'DRAFT'));
+const dirty = computed(() => JSON.stringify(payload()) !== saved.value);
+const lineLookup = computed(() => new Map(contract.value?.lines.map(line => [line.contractLineId, line])));
+const remainingOptions = computed(() => (contract.value?.lines ?? []).flatMap((line, index) =>
+  form.value.lines.some(current => current.contractLineId === line.contractLineId) ? [] :
+    [{ value: line.contractLineId, label: (index + 1) + ' · ' + lineName(line.contractLineId) }]
+));
+const title = computed(() => detail.value ? '磅单 ' + detail.value.deliveryNo : newReceipt.value ? '登记到货' : '到货详情');
+const columns: DataTableColumns<ReceiptHeader> = [
+  { title: '磅单号', key: 'deliveryNo', minWidth: 155, render: row =>
+    h(NButton, { text: true, type: 'primary', onClick: () => router.push({ path, query: { contractId: scope.value, id: row.receiptId } }) },
+      () => row.deliveryNo) },
+  { title: '合同编号', key: 'contractNumber', minWidth: 145 },
+  { title: '供应商', key: 'supplierName', minWidth: 150 },
+  { title: '到货时间', key: 'arrivedAt', width: 176, render: row => time.format(new Date(row.arrivedAt)) },
+  { title: '状态', key: 'status', width: 105, render: row =>
+    h(NTag, { size: 'small', bordered: false, type: row.status === 'POSTED' ? 'success' : 'default' }, () => labels[row.status]) }
+];
+
+function lineName(id: string) {
+  const line = lineLookup.value.get(id);
+  if (!line) return '合同明细';
+  const spec = line.product.specification;
+  return [line.product.materialName, spec.materialCode, spec.grade, spec.widthMm && '宽 ' + spec.widthMm,
+    spec.thicknessMm && '厚 ' + spec.thicknessMm].filter(Boolean).join(' · ');
+}
+
+function allocations(id: string) {
+  return lineLookup.value.get(id)?.allocations ?? [];
+}
+
+function unit(id: string) {
+  return lineLookup.value.get(id)?.product.specification.unit ?? '';
+}
+
+function decimal(value: string) {
+  const normalized = value.trim();
+  if (!/^\d{1,12}(\.\d{1,3})?$/.test(normalized)) return null;
+  const [whole, fraction = ''] = normalized.split('.');
+  return BigInt(whole) * 1000n + BigInt(fraction.padEnd(3, '0'));
+}
+
+function difference(line: EditorLine) {
+  const accepted = decimal(line.acceptedQuantity);
+  const assigned = Object.values(line.amounts).filter(value => value.trim() !== '').map(decimal);
+  if (accepted === null || assigned.some(value => value === null)) return null;
+  return assigned.reduce<bigint>((remaining, value) => remaining - (value ?? 0n), accepted);
+}
+
+function displayAmount(value: bigint) {
+  const absolute = value < 0n ? -value : value;
+  return (absolute / 1000n).toString() + '.' + (absolute % 1000n).toString().padStart(3, '0');
+}
+
+function payload(): ReceiptInput {
+  const arrivedAt = new Date(form.value.arrivedAt);
+  const unchangedTime = detail.value && form.value.arrivedAt === localTime(new Date(detail.value.arrivedAt));
+  return {
+    deliveryNo: form.value.deliveryNo.trim(),
+    arrivedAt: unchangedTime && detail.value ? detail.value.arrivedAt : Number.isNaN(arrivedAt.getTime()) ? '' : arrivedAt.toISOString(),
+    lines: form.value.lines.map(line => ({
+      contractLineId: line.contractLineId,
+      weighedQuantity: line.weighedQuantity.trim(),
+      acceptedQuantity: line.acceptedQuantity.trim(),
+      returnedQuantity: line.returnedQuantity.trim(),
+      acceptedCoilCount: line.acceptedCoilCount,
+      returnReason: line.returnReason.trim() || null,
+      allocations: allocations(line.contractLineId).flatMap(part => {
+        const amount = line.amounts[part.planLineId]?.trim();
+        return amount && decimal(amount) !== 0n ? [{ planLineId: part.planLineId, quantity: amount }] : [];
+      })
+    }))
+  };
+}
+
+function localTime(value: Date) {
+  const local = new Date(value.getTime() - value.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 23);
+}
+
+function addLine(contractLineId: string) {
+  form.value.lines.push({ contractLineId, weighedQuantity: '', acceptedQuantity: '', returnedQuantity: '0',
+    acceptedCoilCount: null, returnReason: '', amounts: {} });
+}
+
+function setDetail(receipt: ReceiptDetail) {
+  detail.value = receipt;
+  form.value = {
+    deliveryNo: receipt.deliveryNo, arrivedAt: localTime(new Date(receipt.arrivedAt)),
+    lines: receipt.lines.map(line => ({
+      ...line, acceptedCoilCount: line.acceptedCoilCount ?? null, returnReason: line.returnReason ?? '',
+      amounts: Object.fromEntries(line.allocations.map(part => [part.planLineId, part.quantity]))
+    }))
+  };
+  saved.value = JSON.stringify(payload());
+}
+
+async function loadList() {
+  listRequest?.abort();
+  const request = new AbortController();
+  listRequest = request;
+  listLoading.value = true;
+  listError.value = '';
+  const result = await fetchReceipts({ ...filters, contractId: scope.value, page: page.value, size: pageSize }, request.signal);
+  if (request.signal.aborted) return;
+  listLoading.value = false;
+  if (result.error) {
+    listError.value = result.error.response?.data?.message || '读取到货记录失败，请重试。';
+    return;
+  }
+  rows.value = result.data.items;
+  total.value = result.data.total;
+}
+
+function search() {
+  filters = { keyword: keyword.value.trim() || undefined, status: status.value ?? undefined };
+  page.value = 1;
+  void loadList();
+}
+
+async function loadDetail(id: string | undefined, contractId: string | undefined) {
+  detailRequest?.abort();
+  detailGeneration++;
+  detail.value = contract.value = undefined;
+  opening.value = Boolean(id || contractId);
+  action.value = undefined;
+  submission = undefined;
+  stale.value = false;
+  problem.value = notice.value = '';
+  fields.value = {};
+  if (!id && !contractId) return;
+  const request = new AbortController();
+  detailRequest = request;
+  let receipt: ReceiptDetail | undefined;
+  if (id) {
+    const result = await fetchReceipt(id, request.signal);
+    if (request.signal.aborted) return;
+    if (result.error) {
+      problem.value = result.error.response?.data?.message || '读取到货详情失败。';
+      opening.value = false;
+      return;
+    }
+    receipt = result.data;
+  }
+  const source = receipt?.contractId ?? contractId;
+  if (!source) return;
+  const result = await fetchPurchaseContract(source, request.signal);
+  if (request.signal.aborted) return;
+  opening.value = false;
+  if (result.error) {
+    problem.value = result.error.response?.data?.message || '读取采购合同失败。';
+    return;
+  }
+  contract.value = result.data;
+  if (receipt) {
+    setDetail(receipt);
+  } else if (contract.value.status !== 'ACTIVE') {
+    problem.value = '请选择执行中的采购合同登记到货。';
+  } else {
+    form.value = { deliveryNo: '', arrivedAt: localTime(new Date()), lines: [] };
+    if (contract.value.lines.length === 1) addLine(contract.value.lines[0].contractLineId);
+  }
+}
+
+function close() {
+  void router.replace({ path, query: { contractId: scope.value } });
+}
+
+async function save() {
+  if (!editable.value || !contract.value || action.value) return;
+  const generation = detailGeneration;
+  const current = detail.value;
+  const source = contract.value.contractId;
+  const data = payload();
+  action.value = 'save';
+  problem.value = notice.value = '';
+  fields.value = {};
+  const result = current ? await updateReceipt(current.receiptId, { ...data, version: current.version }) : await createReceipt(source, data);
+  if (generation !== detailGeneration) return;
+  action.value = undefined;
+  if (result.error) {
+    const error = result.error.response?.data;
+    problem.value = error?.message || '保存结果未确认，可按磅单号查询。';
+    fields.value = error?.fields ?? {};
+    stale.value = error?.code === 'PURCHASE_RECEIPT_STATE_CONFLICT';
+    return;
+  }
+  setDetail(result.data);
+  submission = undefined;
+  notice.value = '到货草稿已保存';
+  if (!current) await router.replace({ path, query: { contractId: scope.value, id: result.data.receiptId } });
+  if (generation === detailGeneration) void loadList();
+}
+
+async function submit() {
+  const current = detail.value;
+  if (!current || !editable.value || dirty.value || action.value) return;
+  const generation = detailGeneration;
+  if (submission?.id !== current.receiptId || submission.version !== current.version) {
+    submission = { id: current.receiptId, version: current.version, requestId: crypto.randomUUID() };
+  }
+  action.value = 'submit';
+  problem.value = notice.value = '';
+  fields.value = {};
+  const result = await submitReceipt(current.receiptId, { version: submission.version, requestId: submission.requestId });
+  if (generation !== detailGeneration) return;
+  action.value = undefined;
+  if (result.error) {
+    const error = result.error.response?.data;
+    problem.value = error?.message || '提交结果未确认，可以重试。';
+    fields.value = error?.fields ?? {};
+    stale.value = error?.code === 'PURCHASE_RECEIPT_STATE_CONFLICT';
+    return;
+  }
+  setDetail(result.data);
+  notice.value = result.data.status === 'POSTED' ? '已计入正式到货' : '已登记整批退回';
+  void loadList();
+}
+
+watch(() => [route.path, scope.value] as const, ([current]) => {
+  if (current !== path) {
+    listRequest?.abort();
+    return;
+  }
+  page.value = 1;
+  void loadList();
+}, { immediate: true });
+watch(() => [route.path, selectedId.value, newReceipt.value ? scope.value : undefined] as const, ([current, id, source]) => {
+  if (current === path && id && id === detail.value?.receiptId && !opening.value) return;
+  void loadDetail(current === path ? id : undefined, current === path ? source : undefined);
+}, { immediate: true });
+onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abort(); });
+</script>
+
+<template>
+  <section class="min-w-0">
+    <NCard title="到货记录">
+      <template #header-extra>
+        <NButton v-if="canReceive && scope" type="primary"
+          @click="router.push({ path, query: { contractId: scope, new: '1' } })">登记到货</NButton>
+        <RouterLink v-else-if="canReceive" class="text-primary" to="/purchase-contracts">从采购合同登记</RouterLink>
+      </template>
+      <NForm class="mb-16px grid gap-12px sm:grid-cols-[minmax(0,1fr)_150px_auto] sm:items-end"
+        :show-feedback="false" @submit.prevent="search">
+        <NFormItem label="磅单号、合同编号或供应商" label-for="receipt-keyword">
+          <NInput v-model:value="keyword" clearable :input-props="{ id: 'receipt-keyword' }" />
+        </NFormItem>
+        <NFormItem label="状态"><NSelect v-model:value="status" :options="statuses" clearable placeholder="全部状态" /></NFormItem>
+        <NSpace>
+          <NButton type="primary" attr-type="submit">查询</NButton>
+          <NButton @click="keyword = ''; status = null; search()">重置</NButton>
+        </NSpace>
+      </NForm>
+      <NTag v-if="scope" closable class="mb-12px" @close="router.replace({ path })">指定采购合同</NTag>
+      <NAlert v-if="listError" type="error" role="alert" class="mb-12px">{{ listError }}</NAlert>
+      <NDataTable :columns="columns" :data="rows" :loading="listLoading" :row-key="row => row.receiptId" :scroll-x="726" />
+      <div class="mt-16px flex items-center justify-between gap-10px">
+        <span class="text-13px">共 {{ total }} 批</span>
+        <NPagination :page="page" :page-size="pageSize" :item-count="total" :page-slot="5" @update:page="value => { page = value; loadList(); }" />
+      </div>
+    </NCard>
+
+    <NDrawer :show="drawer" :width="850" :style="{ maxWidth: '100vw' }"
+      :mask-closable="!action" :close-on-esc="!action" @update:show="value => { if (!value && !action) close(); }">
+      <NDrawerContent :title="title" :closable="!action">
+        <NSpin v-if="opening" />
+        <NAlert v-if="problem" type="error" role="alert" class="mb-12px">{{ problem }}</NAlert>
+        <NAlert v-if="notice" type="success" role="status" class="mb-12px">{{ notice }}</NAlert>
+        <NDescriptions v-if="contract && !opening" :column="1" label-placement="left" bordered class="mb-16px">
+          <NDescriptionsItem label="采购合同">
+            <RouterLink class="text-primary" :to="{ path: '/purchase-contracts', query: { id: contract.contractId } }">{{ contract.number }}</RouterLink>
+          </NDescriptionsItem>
+          <NDescriptionsItem label="供应商">{{ contract.supplierName }}</NDescriptionsItem>
+          <NDescriptionsItem v-if="detail" label="状态">{{ labels[detail.status] }}</NDescriptionsItem>
+          <NDescriptionsItem v-if="detail && !editable" label="到货时间">{{ time.format(new Date(detail.arrivedAt)) }}</NDescriptionsItem>
+        </NDescriptions>
+
+        <NForm v-if="editable && !opening" id="receipt-form" :disabled="Boolean(action)" @submit.prevent="save">
+          <div class="grid gap-x-16px sm:grid-cols-2">
+            <NFormItem label="磅单号" label-for="receipt-number" required :feedback="fields.deliveryNo" :validation-status="fields.deliveryNo ? 'error' : undefined">
+              <NInput v-model:value="form.deliveryNo" :maxlength="64" :input-props="{ id: 'receipt-number' }" />
+            </NFormItem>
+            <NFormItem label="到货时间（本机时区）" label-for="receipt-time" required :feedback="fields.arrivedAt" :validation-status="fields.arrivedAt ? 'error' : undefined">
+              <input id="receipt-time" v-model="form.arrivedAt" type="datetime-local" step="0.001" :disabled="Boolean(action)"
+                class="h-34px w-full border border-solid border-gray-300 rounded-4px bg-transparent px-10px" />
+            </NFormItem>
+          </div>
+          <NFormItem v-if="remainingOptions.length" label="添加到货明细" :feedback="fields.lines" :validation-status="fields.lines ? 'error' : undefined">
+            <NSelect :value="null" :options="remainingOptions" placeholder="选择本批到货的合同明细" @update:value="addLine" />
+          </NFormItem>
+          <NCard v-for="(line, i) in form.lines" :key="line.contractLineId" size="small" class="mb-12px" :title="lineName(line.contractLineId)">
+            <template #header-extra>
+              <NButton text :disabled="Boolean(action)" @click="form.lines.splice(i, 1)">移除</NButton>
+            </template>
+            <div class="grid gap-x-12px sm:grid-cols-3">
+              <NFormItem v-for="field in [{ key: 'weighedQuantity', label: '过磅量' }, { key: 'acceptedQuantity', label: '接收量' }, { key: 'returnedQuantity', label: '退回量' }] as const"
+                :key="field.key" :label="field.label + '（' + unit(line.contractLineId) + '）'"
+                :label-for="'receipt-' + field.key + '-' + i" :feedback="fields['lines[' + i + '].' + field.key]"
+                :validation-status="fields['lines[' + i + '].' + field.key] ? 'error' : undefined">
+                <NInput v-model:value="line[field.key]" :maxlength="16" :input-props="{ id: 'receipt-' + field.key + '-' + i }" />
+              </NFormItem>
+            </div>
+            <div class="grid gap-x-12px sm:grid-cols-2">
+              <NFormItem label="实收卷数（选填）" :feedback="fields['lines[' + i + '].acceptedCoilCount']">
+                <NInputNumber v-model:value="line.acceptedCoilCount" :min="0" :max="2147483647" :precision="0" class="w-full" />
+              </NFormItem>
+              <NFormItem v-if="(decimal(line.returnedQuantity) ?? 0n) > 0n || line.returnReason" label="退回原因"
+                :feedback="fields['lines[' + i + '].returnReason']">
+                <NInput v-model:value="line.returnReason" :maxlength="200" />
+              </NFormItem>
+            </div>
+            <div class="mb-10px flex flex-wrap justify-between gap-6px">
+              <h3 class="font-600">计划实际分配</h3>
+              <span v-if="difference(line) === null">请填写有效的接收量和分配量</span>
+              <span v-else :class="{ 'text-warning': difference(line) !== 0n }">
+                {{ (difference(line) ?? 0n) < 0n ? '多分配' : '未分配' }} {{ displayAmount(difference(line) ?? 0n) }} {{ unit(line.contractLineId) }}
+              </span>
+            </div>
+            <div v-for="(part, j) in allocations(line.contractLineId)" :key="part.planLineId"
+              class="grid items-center gap-x-12px sm:grid-cols-[1fr_175px]">
+              <div>
+                <span>{{ part.planNumber }} · 第 {{ part.planLinePosition }} 行 · {{ part.department }}</span>
+                <p class="text-13px">签约分配 {{ part.quantity }} · 已收 {{ part.acceptedQuantity }} {{ unit(line.contractLineId) }}</p>
+              </div>
+              <NFormItem label="本批分配量" :label-for="'receipt-part-' + i + '-' + j">
+                <NInput v-model:value="line.amounts[part.planLineId]" :maxlength="16" placeholder="空白表示零"
+                  :input-props="{ id: 'receipt-part-' + i + '-' + j }" />
+              </NFormItem>
+            </div>
+          </NCard>
+        </NForm>
+
+        <template v-else-if="detail && !opening">
+          <NCard v-for="line in detail.lines" :key="line.contractLineId" size="small" class="mb-12px" :title="lineName(line.contractLineId)">
+            <p>过磅 {{ line.weighedQuantity }} · 接收 {{ line.acceptedQuantity }} · 退回 {{ line.returnedQuantity }} {{ unit(line.contractLineId) }}</p>
+            <p v-if="line.acceptedCoilCount !== null && line.acceptedCoilCount !== undefined" class="mt-6px">实收 {{ line.acceptedCoilCount }} 卷</p>
+            <p v-if="line.returnReason" class="mt-6px">退回原因 {{ line.returnReason }}</p>
+            <p v-if="detail.status === 'DRAFT'" class="mt-6px">接收与分配差额 {{ line.unallocatedQuantity }} {{ unit(line.contractLineId) }}</p>
+            <ul class="mt-10px grid gap-6px">
+              <li v-for="part in line.allocations" :key="part.planLineId">
+                <RouterLink class="text-primary" :to="{ path: '/purchase-plans', query: { id: part.planId } }">{{ part.planNumber }}</RouterLink>
+                · 第 {{ part.planLinePosition }} 行 · {{ part.department }} · {{ part.quantity }} {{ unit(line.contractLineId) }}
+              </li>
+            </ul>
+          </NCard>
+        </template>
+        <section v-if="detail?.history.length" class="mt-16px" aria-label="提交历史">
+          <h3 class="mb-8px font-600">提交历史</h3>
+          <ul class="grid gap-6px">
+            <li v-for="entry in detail.history" :key="entry.resultVersion">
+              {{ entry.actorName ?? entry.actorId }} · {{ time.format(new Date(entry.occurredAt)) }} · 提交到货
+            </li>
+          </ul>
+        </section>
+        <template #footer>
+          <NSpace>
+            <NButton :disabled="Boolean(action)" @click="close">关闭</NButton>
+            <NButton v-if="stale" @click="loadDetail(selectedId, undefined)">重新载入</NButton>
+            <NButton v-if="editable && !opening" attr-type="submit" form="receipt-form" :loading="action === 'save'" :disabled="Boolean(action) || stale">保存草稿</NButton>
+            <NPopconfirm v-if="editable && detail && !opening" positive-text="确认提交" negative-text="取消" @positive-click="submit">
+              <template #trigger>
+                <NButton type="primary" :loading="action === 'submit'" :disabled="dirty || Boolean(action) || stale">提交到货</NButton>
+              </template>
+              提交后，符合签约余量的接收量将计入合同和采购计划。
+            </NPopconfirm>
+          </NSpace>
+        </template>
+      </NDrawerContent>
+    </NDrawer>
+  </section>
+</template>

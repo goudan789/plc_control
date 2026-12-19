@@ -3,7 +3,7 @@ import { computed, h, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
-import { purchaseBuyer } from '@/constants/access';
+import { purchaseBuyer, purchaseReceiver } from '@/constants/access';
 import {
   activatePurchaseContract, createPurchaseContract, fetchPurchaseContract, fetchPurchaseContracts, fetchPurchasePlan,
   fetchPurchasePlans, fetchSuppliers, updatePurchaseContract
@@ -22,6 +22,7 @@ const auth = useAuthStore();
 const route = useRoute();
 const router = useRouter();
 const canEdit = computed(() => auth.userInfo.roles.includes(purchaseBuyer));
+const canReceive = computed(() => auth.userInfo.roles.includes(purchaseReceiver));
 const labels: Record<PurchaseContractStatus, string> = { DRAFT: '草稿', ACTIVE: '执行中' };
 const statuses = Object.entries(labels).map(([value, label]) => ({ value, label }));
 const page = ref(1);
@@ -509,18 +510,47 @@ onUnmounted(() => {
               {{ time.format(new Date(detail.activatedAt)) }}
             </NDescriptionsItem>
           </NDescriptions>
+          <div v-if="detail.status === 'ACTIVE'" class="mb-16px flex flex-wrap items-center justify-between gap-10px">
+            <div class="grid gap-4px">
+              <p v-for="progress in detail.receiptProgress" :key="progress.unit">
+                正式到货 {{ progress.acceptedQuantity }} / {{ progress.signedQuantity }} {{ progress.unit }} · 待到 {{ progress.outstandingQuantity }} {{ progress.unit }}
+              </p>
+            </div>
+            <NSpace align="center">
+              <RouterLink class="text-primary" :to="{ path: '/purchase-receipts', query: { contractId: detail.contractId } }">查看到货记录</RouterLink>
+              <NButton v-if="canReceive" type="primary" size="small"
+                @click="router.push({ path: '/purchase-receipts', query: { contractId: detail.contractId, new: '1' } })">登记到货</NButton>
+            </NSpace>
+          </div>
           <NCard v-for="line in detail.lines" :key="line.contractLineId" size="small" class="mb-12px"
             :title="`${line.product.materialName} · ${line.quantity} ${line.product.specification.unit}`">
             <p class="mb-8px">{{ specificationText(line.product.specification) }}</p>
+            <p v-if="detail.status === 'ACTIVE'" class="mb-8px">
+              正式到货 {{ line.acceptedQuantity }} {{ line.product.specification.unit }}
+              <span v-if="line.acceptedCoilCount !== null"> · 实收 {{ line.acceptedCoilCount }} 卷</span>
+              <span v-if="!line.coilCountComplete"> · 卷数统计不全</span>
+            </p>
             <ul class="grid gap-8px">
               <li v-for="part in line.allocations" :key="part.planLineId" class="flex flex-wrap items-center gap-10px">
                 <RouterLink class="text-primary" :to="{ path: '/purchase-plans', query: { id: part.planId } }">{{ part.planNumber }}</RouterLink>
                 <span>{{ part.department }} · 分配 {{ part.quantity }} {{ line.product.specification.unit }}</span>
+                <span v-if="detail.status === 'ACTIVE'">正式到货 {{ part.acceptedQuantity }} {{ line.product.specification.unit }}</span>
                 <span>计划余量 {{ part.availableQuantity }} {{ line.product.specification.unit }}</span>
                 <span v-if="part.coilCount">{{ part.coilCount }} 卷</span>
               </li>
             </ul>
           </NCard>
+          <section v-if="detail.recentReceipts.length" class="mt-16px" aria-label="最近到货">
+            <h3 class="mb-8px font-600">最近到货</h3>
+            <ul class="grid gap-6px">
+              <li v-for="receipt in detail.recentReceipts" :key="receipt.receiptId">
+                <RouterLink class="text-primary" :to="{ path: '/purchase-receipts', query: { contractId: detail.contractId, id: receipt.receiptId } }">
+                  {{ receipt.deliveryNo }}
+                </RouterLink>
+                · {{ time.format(new Date(receipt.arrivedAt)) }} · {{ receipt.status === 'POSTED' ? '正式到货' : receipt.status === 'RETURNED' ? '已退回' : '草稿' }}
+              </li>
+            </ul>
+          </section>
         </template>
         <template #footer>
           <NSpace>

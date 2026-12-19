@@ -14,9 +14,11 @@ import java.util.Map;
 @Component
 class ContractAllocations {
     private final JdbcClient db;
+    private final ReceiptTotals receiptTotals;
 
-    ContractAllocations(JdbcClient db) {
+    ContractAllocations(JdbcClient db, ReceiptTotals receiptTotals) {
         this.db = db;
+        this.receiptTotals = receiptTotals;
     }
 
     record Specification(String materialCode, String material, String grade, String unit,
@@ -26,7 +28,7 @@ class ContractAllocations {
     record Link(String planLineId, String contractId, String contractLineId, String contractNumber, String supplierName,
                 String status, String quantity) {}
     record Commitment(String planLineId, String demandQuantity, String signedQuantity, String availableQuantity,
-                      List<Link> contracts) {}
+                      String acceptedQuantity, String signedOutstandingQuantity, List<Link> contracts) {}
 
     void lockPlanLines(Collection<String> ids) {
         // Acquire the same global ordering even when contracts split and overlap several plans.
@@ -53,21 +55,24 @@ class ContractAllocations {
     Map<String, BigDecimal> occupied(Collection<String> ids) {
         if (ids.isEmpty()) return Map.of();
         var totals = new HashMap<String, BigDecimal>();
+        var received = receiptTotals.shares(ids);
         db.sql("""
-                SELECT a.plan_line_id, SUM(a.quantity) AS occupied
+                SELECT a.plan_line_id, a.contract_line_id, a.quantity
                 FROM purchase_contract_allocation a
                 JOIN purchase_contract_line l ON l.id = a.contract_line_id
                 JOIN purchase_contract c ON c.id = l.contract_id
                 WHERE c.status = 'ACTIVE' AND a.plan_line_id IN (:ids)
-                GROUP BY a.plan_line_id
-                """).param("ids", ids).query((row, index) -> Map.entry(row.getString("plan_line_id"), row.getBigDecimal("occupied")))
-                .list().forEach(entry -> totals.put(entry.getKey(), entry.getValue()));
+                """).param("ids", ids).query((row, index) -> {
+                    var share = new ReceiptTotals.Share(row.getString("contract_line_id"), row.getString("plan_line_id"));
+                    return Map.entry(share.planLineId(), row.getBigDecimal("quantity").max(received.getOrDefault(share, BigDecimal.ZERO)));
+                }).list().forEach(entry -> totals.merge(entry.getKey(), entry.getValue(), BigDecimal::add));
         return totals;
     }
 
     List<Commitment> commitments(List<PurchasePlans.Line> lines, boolean current) {
         if (lines.isEmpty()) return List.of();
         var ids = lines.stream().map(PurchasePlans.Line::planLineId).toList();
+        var received = current ? receiptTotals.shares(ids) : Map.<ReceiptTotals.Share, BigDecimal>of();
         var grouped = new HashMap<String, List<Link>>();
         if (current) {
             db.sql("""
@@ -86,9 +91,22 @@ class ContractAllocations {
             var linked = grouped.getOrDefault(line.planLineId(), List.of());
             BigDecimal signed = linked.stream().filter(link -> "ACTIVE".equals(link.status()))
                     .map(link -> new BigDecimal(link.quantity())).reduce(BigDecimal.ZERO, BigDecimal::add);
+            BigDecimal accepted = BigDecimal.ZERO;
+            BigDecimal outstanding = BigDecimal.ZERO;
+            BigDecimal occupied = BigDecimal.ZERO;
+            for (var link : linked) {
+                var share = new ReceiptTotals.Share(link.contractLineId(), link.planLineId());
+                var actual = received.getOrDefault(share, BigDecimal.ZERO);
+                accepted = accepted.add(actual);
+                if ("ACTIVE".equals(link.status())) {
+                    var assigned = new BigDecimal(link.quantity());
+                    outstanding = outstanding.add(assigned.subtract(actual).max(BigDecimal.ZERO));
+                    occupied = occupied.add(assigned.max(actual));
+                }
+            }
             BigDecimal demand = new BigDecimal(line.quantity());
             return new Commitment(line.planLineId(), quantity(demand), quantity(signed),
-                    quantity(demand.subtract(signed).max(BigDecimal.ZERO)), linked);
+                    quantity(demand.subtract(occupied).max(BigDecimal.ZERO)), quantity(accepted), quantity(outstanding), linked);
         }).toList();
     }
 

@@ -1,0 +1,347 @@
+package com.plccontrol;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+
+import java.math.BigDecimal;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+import static com.plccontrol.ContractAllocations.quantity;
+
+@RestController
+class PurchaseReceipts {
+    static final String API_PATH = "/api/v1/purchase/receipts";
+    private static final String CONTRACT_RECEIPTS = PurchaseContracts.API_PATH + "/{contractId}/receipts";
+    private static final String TABLES = """
+            FROM purchase_receipt r JOIN purchase_contract c ON c.id = r.contract_id
+                JOIN purchase_supplier s ON s.id = c.supplier_id
+            """;
+    private static final String HEADERS = """
+            SELECT r.id, r.contract_id, c.number AS contract_number, s.name AS supplier_name,
+                   r.delivery_no, r.arrived_at, r.status, r.version
+            """ + TABLES;
+    private static final String FILTER = """
+            WHERE (:keyword IS NULL OR LOCATE(:keyword, r.delivery_no) > 0
+                        OR LOCATE(:keyword, c.number) > 0 OR LOCATE(:keyword, s.name) > 0)
+                AND (:contract IS NULL OR r.contract_id = :contract) AND (:status IS NULL OR r.status = :status)
+            """;
+    private static final String HISTORY = """
+            SELECT a.*, u.username FROM purchase_receipt_action a LEFT JOIN workshop_user u ON u.id = a.actor_id
+            WHERE a.receipt_id = :id
+            """;
+
+    enum Status { DRAFT, POSTED, RETURNED }
+
+    record Header(String receiptId, String contractId, String contractNumber, String supplierName,
+                  String deliveryNo, String arrivedAt, Status status, long version) {}
+    record Page(List<Header> items, int page, int size, long total) {}
+    record Allocation(String planLineId, String planId, String planNumber, int planLinePosition, String department,
+                      String quantity) {}
+    record Line(String contractLineId, String weighedQuantity, String acceptedQuantity, String returnedQuantity,
+                Integer acceptedCoilCount, String returnReason, String unallocatedQuantity, List<Allocation> allocations) {}
+    record Snapshot(Header receipt, List<Line> lines) {}
+    record History(String action, String requestId, String actorId, String actorName, String occurredAt,
+                   long requestedVersion, long resultVersion, Snapshot snapshot) {}
+    record Detail(String receiptId, String contractId, String contractNumber, String supplierName, String deliveryNo,
+                  String arrivedAt, Status status, long version, List<Line> lines, List<History> history) {
+        Detail(Snapshot data, List<History> history) {
+            this(data.receipt().receiptId(), data.receipt().contractId(), data.receipt().contractNumber(),
+                    data.receipt().supplierName(), data.receipt().deliveryNo(), data.receipt().arrivedAt(),
+                    data.receipt().status(), data.receipt().version(), data.lines(), history);
+        }
+    }
+
+    private final JdbcClient db;
+    private final PurchaseContracts contracts;
+    private final ObjectMapper json;
+
+    PurchaseReceipts(JdbcClient db, PurchaseContracts contracts, ObjectMapper json) {
+        this.db = db;
+        this.contracts = contracts;
+        this.json = json;
+    }
+
+    @GetMapping(API_PATH)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Page list(@RequestParam(required = false) String keyword, @RequestParam(required = false) UUID contractId,
+              @RequestParam(required = false) Status status, @RequestParam(defaultValue = "1") int page,
+              @RequestParam(defaultValue = "20") int size) {
+        keyword = Suppliers.clean(keyword);
+        if (keyword != null && keyword.length() > 120) throw ApiError.field("keyword", "关键字最多 120 字符");
+        if (page < 1) throw ApiError.field("page", "页码必须大于零");
+        if (size < 1 || size > 100) throw ApiError.field("size", "每页条数须为 1 到 100");
+        var items = filter(HEADERS + FILTER + " ORDER BY r.arrived_at DESC, r.id DESC LIMIT :size OFFSET :offset",
+                keyword, contractId, status).param("size", size).param("offset", (long) (page - 1) * size)
+                .query(this::mapHeader).list();
+        long total = filter("SELECT COUNT(*) " + TABLES + FILTER, keyword, contractId, status).query(Long.class).single();
+        return new Page(items, page, size, total);
+    }
+
+    @GetMapping(API_PATH + "/{receiptId}")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Detail get(@PathVariable UUID receiptId) {
+        return detail(snapshot(header(receiptId.toString())));
+    }
+
+    @PostMapping(CONTRACT_RECEIPTS)
+    @ResponseStatus(HttpStatus.CREATED)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail create(@PathVariable UUID contractId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+        var input = ReceiptDraft.read(body, false);
+        String contract = contractId.toString();
+        var current = contracts.lockForReceiving(contract, false);
+        requireLinked(input.lines(), contracts.detail(current));
+        String id = UUID.randomUUID().toString();
+        try {
+            db.sql("""
+                    INSERT INTO purchase_receipt(id, contract_id, delivery_no, arrived_at, status, version,
+                        created_by, created_at, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, 'DRAFT', 1, ?, UTC_TIMESTAMP(6), ?, UTC_TIMESTAMP(6))
+                    """).params(id, contract, input.deliveryNo(), input.arrivedAt(), actor, actor).update();
+        } catch (DuplicateKeyException error) {
+            throw duplicateDelivery();
+        }
+        saveLines(id, input.lines());
+        return detail(snapshot(header(id)));
+    }
+
+    @PutMapping(API_PATH + "/{receiptId}")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail edit(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+        String id = receiptId.toString();
+        var input = ReceiptDraft.read(body, true);
+        var contract = contracts.lockForReceiving(header(id).contractId(), false);
+        var current = lockReceipt(id);
+        requireDraft(current, input.version());
+        requireLinked(input.lines(), contracts.detail(contract));
+        try {
+            db.sql("""
+                    UPDATE purchase_receipt SET delivery_no = ?, arrived_at = ?, version = version + 1,
+                        updated_by = ?, updated_at = UTC_TIMESTAMP(6) WHERE id = ?
+                    """).params(input.deliveryNo(), input.arrivedAt(), actor, id).update();
+        } catch (DuplicateKeyException error) {
+            throw duplicateDelivery();
+        }
+        db.sql("DELETE FROM purchase_receipt_line WHERE receipt_id = ?").param(id).update();
+        saveLines(id, input.lines());
+        return detail(snapshot(header(id)));
+    }
+
+    @PostMapping(API_PATH + "/{receiptId}/submit")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail submit(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+        var input = PlanDraft.Submit.read(body);
+        String id = receiptId.toString();
+        String request = input.requestId().toString();
+        var contract = contracts.lockForReceiving(header(id).contractId(), true);
+        var current = lockReceipt(id);
+        var replay = db.sql(HISTORY + " AND a.action = 'SUBMIT' AND a.actor_id = :actor AND a.request_id = :request")
+                .param("id", id).param("actor", actor).param("request", request).query(this::mapHistory).optional();
+        if (replay.isPresent()) {
+            var saved = replay.get();
+            if (saved.requestedVersion() != input.version()) {
+                throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "此请求号已用于另一到货批次版本");
+            }
+            return detail(saved.snapshot());
+        }
+        requireDraft(current, input.version());
+        var data = snapshot(current);
+        var posting = validateSubmission(data.lines(), contracts.detail(contract));
+        db.sql("""
+                UPDATE purchase_receipt SET status = ?, version = version + 1, updated_by = ?, updated_at = UTC_TIMESTAMP(6)
+                WHERE id = ?
+                """).params(posting.name(), actor, id).update();
+        if (posting == Status.POSTED) {
+            db.sql("""
+                    UPDATE purchase_contract SET version = version + 1, updated_by = ?, updated_at = UTC_TIMESTAMP(6)
+                    WHERE id = ?
+                    """).params(actor, current.contractId()).update();
+        }
+        var result = snapshot(header(id));
+        db.sql("""
+                INSERT INTO purchase_receipt_action(receipt_id, action, actor_id, request_id, requested_version,
+                    result_version, occurred_at, snapshot)
+                VALUES (?, 'SUBMIT', ?, ?, ?, ?, UTC_TIMESTAMP(6), ?)
+                """).params(id, actor, request, input.version(), result.receipt().version(), encode(result)).update();
+        return detail(result);
+    }
+
+    private static Status validateSubmission(List<Line> lines, PurchaseContracts.Detail contract) {
+        var options = indexLines(contract);
+        boolean hasReceipts = false;
+        for (int i = 0; i < lines.size(); i++) {
+            var line = lines.get(i);
+            var accepted = new BigDecimal(line.acceptedQuantity());
+            var returned = new BigDecimal(line.returnedQuantity());
+            String field = "lines[" + i + "].";
+            if (new BigDecimal(line.weighedQuantity()).compareTo(accepted.add(returned)) != 0) {
+                throw ApiError.field(field + "acceptedQuantity", "接收量与退回量之和必须等于过磅量");
+            }
+            if (returned.signum() > 0 && line.returnReason() == null) throw ApiError.field(field + "returnReason", "请填写退回原因");
+            if (accepted.signum() == 0 && line.acceptedCoilCount() != null && line.acceptedCoilCount() > 0) {
+                throw ApiError.field(field + "acceptedCoilCount", "接收量为零时实收卷数须为零或留空");
+            }
+            if (new BigDecimal(line.unallocatedQuantity()).signum() != 0) {
+                throw ApiError.field(field + "allocations", "分配合计必须等于本批接收量");
+            }
+            var signed = options.get(line.contractLineId());
+            checkLimit(accepted, signed.acceptedQuantity(), signed.quantity(), field + "acceptedQuantity", "合同明细");
+            var shares = signed.allocations().stream().collect(Collectors.toMap(PurchaseContracts.Allocation::planLineId, Function.identity()));
+            for (int position = 0; position < line.allocations().size(); position++) {
+                var part = line.allocations().get(position);
+                var share = shares.get(part.planLineId());
+                checkLimit(new BigDecimal(part.quantity()), share.acceptedQuantity(), share.quantity(),
+                        field + "allocations[" + position + "].quantity", "计划签约分配");
+            }
+            hasReceipts |= accepted.signum() > 0;
+        }
+        return hasReceipts ? Status.POSTED : Status.RETURNED;
+    }
+
+    private static void checkLimit(BigDecimal requested, String accepted, String signed, String field, String label) {
+        var limit = new BigDecimal(signed);
+        var next = new BigDecimal(accepted).add(requested);
+        if (requested.signum() > 0 && next.compareTo(limit) > 0) {
+            String message = label + "预计累计 " + quantity(next) + "，超出签约量 " + quantity(next.subtract(limit)) + "。本批仍为草稿";
+            throw new ApiError(409, "PURCHASE_RECEIPT_QUANTITY_CONFLICT", message).with("fields", Map.of(field, message));
+        }
+    }
+
+    private static void requireLinked(List<ReceiptDraft.Line> lines, PurchaseContracts.Detail contract) {
+        var options = indexLines(contract);
+        for (int i = 0; i < lines.size(); i++) {
+            var line = lines.get(i);
+            var contractLine = options.get(line.contractLineId());
+            String path = "lines[" + i + "].";
+            if (contractLine == null) throw ApiError.field(path + "contractLineId", "请选择这份合同的明细");
+            var planIds = contractLine.allocations().stream().map(PurchaseContracts.Allocation::planLineId).collect(Collectors.toSet());
+            for (int j = 0; j < line.allocations().size(); j++) {
+                if (!planIds.contains(line.allocations().get(j).planLineId())) {
+                    throw ApiError.field(path + "allocations[" + j + "].planLineId", "该计划明细不在本条合同明细的签约分配内");
+                }
+            }
+        }
+    }
+
+    private static Map<String, PurchaseContracts.Line> indexLines(PurchaseContracts.Detail contract) {
+        return contract.lines().stream().collect(Collectors.toMap(PurchaseContracts.Line::contractLineId, Function.identity()));
+    }
+
+    private void saveLines(String id, List<ReceiptDraft.Line> lines) {
+        for (int index = 0; index < lines.size(); index++) {
+            var line = lines.get(index);
+            db.sql("""
+                    INSERT INTO purchase_receipt_line(receipt_id, contract_line_id, position, weighed_quantity, accepted_quantity,
+                        returned_quantity, accepted_coil_count, return_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """).params(id, line.contractLineId(), index, line.weighedQuantity(), line.acceptedQuantity(),
+                    line.returnedQuantity(), line.acceptedCoilCount(), line.returnReason()).update();
+            for (int position = 0; position < line.allocations().size(); position++) {
+                var part = line.allocations().get(position);
+                db.sql("""
+                        INSERT INTO purchase_receipt_allocation(receipt_id, contract_line_id, plan_line_id, position, quantity)
+                        VALUES (?, ?, ?, ?, ?)
+                        """).params(id, line.contractLineId(), part.planLineId(), position, part.quantity()).update();
+            }
+        }
+    }
+
+    private Snapshot snapshot(Header header) {
+        var assigned = db.sql("""
+                SELECT a.contract_line_id, a.plan_line_id, p.id AS plan_id, p.number AS plan_number, l.position + 1 AS plan_line_position,
+                    p.department, a.quantity
+                FROM purchase_receipt_allocation a JOIN purchase_plan_line l ON l.id = a.plan_line_id
+                JOIN purchase_plan p ON p.id = l.plan_id WHERE a.receipt_id = ? ORDER BY a.position
+                """).param(header.receiptId()).query((row, index) -> Map.entry(row.getString("contract_line_id"),
+                new Allocation(row.getString("plan_line_id"), row.getString("plan_id"), row.getString("plan_number"),
+                        row.getInt("plan_line_position"), row.getString("department"), row.getString("quantity")))).list();
+        var byLine = assigned.stream().collect(Collectors.groupingBy(Map.Entry::getKey,
+                Collectors.mapping(Map.Entry::getValue, Collectors.toList())));
+        var lines = db.sql("SELECT * FROM purchase_receipt_line WHERE receipt_id = ? ORDER BY position").param(header.receiptId())
+                .query((row, index) -> {
+                    String lineId = row.getString("contract_line_id");
+                    List<Allocation> parts = byLine.getOrDefault(lineId, List.of());
+                    var distributed = parts.stream().map(part -> new BigDecimal(part.quantity())).reduce(BigDecimal.ZERO, BigDecimal::add);
+                    var accepted = row.getBigDecimal("accepted_quantity");
+                    return new Line(lineId, row.getString("weighed_quantity"), quantity(accepted), row.getString("returned_quantity"),
+                            row.getObject("accepted_coil_count", Integer.class), row.getString("return_reason"),
+                            quantity(accepted.subtract(distributed)), parts);
+                }).list();
+        return new Snapshot(header, lines);
+    }
+
+    private Detail detail(Snapshot data) {
+        var events = db.sql(HISTORY + " AND a.result_version <= :version ORDER BY a.result_version")
+                .param("id", data.receipt().receiptId()).param("version", data.receipt().version()).query(this::mapHistory).list();
+        return new Detail(data, events);
+    }
+
+    private Header header(String id) {
+        return db.sql(HEADERS + " WHERE r.id = ?").param(id).query(this::mapHeader).optional()
+                .orElseThrow(() -> new ApiError(404, "NOT_FOUND", "未找到到货批次"));
+    }
+
+    private Header lockReceipt(String id) {
+        db.sql("SELECT id FROM purchase_receipt WHERE id = ? FOR UPDATE").param(id).query(String.class).single();
+        return header(id);
+    }
+
+    private Header mapHeader(ResultSet row, int index) throws SQLException {
+        return new Header(row.getString("id"), row.getString("contract_id"), row.getString("contract_number"),
+                row.getString("supplier_name"), row.getString("delivery_no"), time(row, "arrived_at"),
+                Status.valueOf(row.getString("status")), row.getLong("version"));
+    }
+
+    private History mapHistory(ResultSet row, int index) throws SQLException {
+        try {
+            return new History(row.getString("action"), row.getString("request_id"), row.getString("actor_id"),
+                    row.getString("username"), time(row, "occurred_at"), row.getLong("requested_version"),
+                    row.getLong("result_version"), json.readValue(row.getString("snapshot"), Snapshot.class));
+        } catch (JsonProcessingException error) {
+            throw new IllegalStateException("Invalid stored receipt snapshot", error);
+        }
+    }
+
+    private String encode(Snapshot data) {
+        try {
+            return json.writeValueAsString(data);
+        } catch (JsonProcessingException error) {
+            throw new IllegalStateException("Could not write receipt snapshot", error);
+        }
+    }
+
+    private JdbcClient.StatementSpec filter(String sql, String keyword, UUID contract, Status status) {
+        return db.sql(sql).param("keyword", keyword).param("contract", contract == null ? null : contract.toString())
+                .param("status", status == null ? null : status.name());
+    }
+
+    private static String time(ResultSet row, String column) throws SQLException {
+        return row.getObject(column, LocalDateTime.class).toInstant(ZoneOffset.UTC).toString();
+    }
+
+    private static void requireDraft(Header receipt, long version) {
+        if (receipt.status() != Status.DRAFT || receipt.version() != version) {
+            throw new ApiError(409, "PURCHASE_RECEIPT_STATE_CONFLICT", "到货批次状态或版本已变化，请刷新后核对")
+                    .with("currentVersion", receipt.version()).with("currentStatus", receipt.status());
+        }
+    }
+
+    private static ApiError duplicateDelivery() {
+        return new ApiError(409, "RECEIPT_DELIVERY_NO_EXISTS", "该合同已登记此磅单号")
+                .with("fields", Map.of("deliveryNo", "该合同已登记此磅单号"));
+    }
+}

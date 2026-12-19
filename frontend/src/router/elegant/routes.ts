@@ -101,6 +101,18 @@ export const generatedRoutes: GeneratedRoute[] = [
     }
   },
   {
+    name: 'purchase-receipts',
+    path: '/purchase-receipts',
+    component: 'layout.base$view.purchase-receipts',
+    meta: {
+      title: 'purchase-receipts',
+      i18nKey: 'route.purchase-receipts',
+      roles: ['PURCHASE_BUYER', 'PURCHASE_REVIEWER', 'PURCHASE_RECEIVER'],
+      icon: 'mdi:truck-delivery-outline',
+      order: 7
+    }
+  },
+  {
     name: 'purchase-reviews',
     path: '/purchase-reviews',
     component: 'layout.base$view.purchase-reviews',
