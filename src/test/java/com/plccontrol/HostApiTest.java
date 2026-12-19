@@ -1120,11 +1120,20 @@ class HostApiTest {
 
         assertThat(request(HttpMethod.POST, "/purchase/suppliers", buyer, input, 409).path("code").asText())
                 .isEqualTo("CODE_EXISTS");
-        assertThat(request(HttpMethod.PUT, path, buyer, update, 409).path("code").asText())
-                .isEqualTo("SUPPLIER_VERSION_CONFLICT");
+        var conflict = request(HttpMethod.PUT, path, buyer, update, 409);
+        assertThat(conflict.path("code").asText()).isEqualTo("SUPPLIER_VERSION_CONFLICT");
+        assertThat(conflict.path("currentVersion").asLong()).isEqualTo(2);
         update.put("version", 2);
-        update.put("name", " ");
+        update.put("name", "\u00A0\uFEFF");
         assertThat(request(HttpMethod.PUT, path, buyer, update, 400).path("fields").has("name")).isTrue();
+        update.put("name", input.get("name"));
+        update.put("active", 1);
+        assertThat(request(HttpMethod.PUT, path, buyer, update, 400).path("fields").has("active")).isTrue();
+        update.put("active", false);
+        update.put("version", "2");
+        assertThat(request(HttpMethod.PUT, path, buyer, update, 400).path("fields").has("version")).isTrue();
+        assertThat(request(HttpMethod.POST, "/purchase/suppliers", buyer,
+                Map.of("code", 123, "name", true, "type", 44), 400).path("fields").has("code")).isTrue();
 
         String filter = "/purchase/suppliers?keyword=" + code + "&active=";
         assertThat(request(HttpMethod.GET, filter + "true", buyer, null, 200).path("total").asInt()).isZero();
@@ -1150,6 +1159,7 @@ class HostApiTest {
             String viewer = login(username);
             assertThat(request(HttpMethod.GET, filter, viewer, null, 200).path("items").get(0)).isEqualTo(created);
             request(HttpMethod.POST, "/purchase/suppliers", viewer, input, 403);
+            request(HttpMethod.POST, "/purchase/suppliers", viewer, Map.of(), 403);
             request(HttpMethod.PUT, path, viewer,
                     Map.of("code", code, "name", "不应被修改", "type", "原材料", "active", false, "version", 1), 403);
         }
@@ -1160,6 +1170,7 @@ class HostApiTest {
             request(HttpMethod.POST, "/purchase/suppliers", operator, input, 403);
         }
         request(HttpMethod.GET, filter, null, null, 401);
+        request(HttpMethod.POST, "/purchase/suppliers", null, Map.of(), 401);
         request(HttpMethod.GET, "/hosts", buyer, null, 403);
         request(HttpMethod.GET, "/work-orders", buyer, null, 403);
         assertThat(request(HttpMethod.GET, filter, buyer, null, 200).path("items").get(0)).isEqualTo(created);

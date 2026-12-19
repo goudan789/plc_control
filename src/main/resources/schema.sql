@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS purchase_supplier (
     phone VARCHAR(40),
     address VARCHAR(240),
     note VARCHAR(500),
+    created_by CHAR(36) NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    updated_by CHAR(36) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
     version BIGINT NOT NULL DEFAULT 1
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

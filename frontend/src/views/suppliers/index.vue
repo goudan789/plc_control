@@ -153,69 +153,71 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <NCard title="供应商管理" class="min-w-0">
-    <template #header-extra>
-      <NButton v-if="canEdit" type="primary" @click="openSupplier()">新增供应商</NButton>
-    </template>
-
-    <NForm class="mb-16px grid gap-12px sm:grid-cols-2 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_150px_auto] lg:items-end"
-      :show-feedback="false" @submit.prevent="search">
-      <NFormItem label="编码或名称" label-for="supplier-keyword">
-        <NInput v-model:value="keyword" :maxlength="120" clearable :input-props="{ id: 'supplier-keyword' }" />
-      </NFormItem>
-      <NFormItem label="供应商类型" label-for="supplier-filter-type">
-        <NInput v-model:value="type" :maxlength="40" clearable :input-props="{ id: 'supplier-filter-type' }" />
-      </NFormItem>
-      <NFormItem label="状态">
-        <NSelect v-model:value="status" :options="statusOptions" clearable placeholder="全部状态" aria-label="供应商状态" />
-      </NFormItem>
-      <NSpace>
-        <NButton type="primary" attr-type="submit">查询</NButton>
-        <NButton @click="resetFilters">重置</NButton>
-      </NSpace>
-    </NForm>
-
-    <NAlert v-if="listError" type="error" role="alert" class="mb-12px">
-      {{ listError }} <NButton text type="primary" @click="loadList">重试</NButton>
-    </NAlert>
-    <NDataTable :columns="columns" :data="rows" :loading="pending" :row-key="row => row.supplierId" :scroll-x="900">
-      <template #empty><NEmpty description="暂无符合条件的供应商" /></template>
-    </NDataTable>
-    <div class="mt-16px flex flex-wrap items-center justify-between gap-12px">
-      <span class="text-13px text-gray-500">共 {{ total }} 家供应商</span>
-      <NPagination :page="page" :page-size="pageSize" :item-count="total" :page-slot="5" @update:page="changePage" />
-    </div>
-  </NCard>
-
-  <NDrawer v-model:show="open" :width="480" :style="{ maxWidth: '100vw' }" :mask-closable="!saving" :close-on-esc="!saving">
-    <NDrawerContent :title="drawerTitle" :closable="!saving">
-      <NForm v-if="canEdit" id="supplier-form" :disabled="saving" @submit.prevent="save">
-        <NFormItem v-for="field in fields" :key="field.key" :label="field.label" :path="field.key"
-          :label-for="'supplier-' + field.key" :required="field.required" :feedback="fieldErrors[field.key]"
-          :validation-status="fieldErrors[field.key] ? 'error' : undefined">
-          <NInput v-model:value="form[field.key]" :type="field.key === 'note' ? 'textarea' : 'text'"
-            :maxlength="field.limit" :input-props="{ id: 'supplier-' + field.key }" />
-        </NFormItem>
-        <NFormItem v-if="selected" label="启用状态">
-          <NSwitch v-model:value="active" aria-label="启用供应商">
-            <template #checked>启用</template>
-            <template #unchecked>停用</template>
-          </NSwitch>
-        </NFormItem>
-        <NAlert v-if="formError" type="error" role="alert">{{ formError }}</NAlert>
-      </NForm>
-      <NDescriptions v-else-if="selected" :column="1" label-placement="left" bordered>
-        <NDescriptionsItem v-for="field in fields" :key="field.key" :label="field.label">
-          <span class="break-words">{{ selected[field.key] || '—' }}</span>
-        </NDescriptionsItem>
-        <NDescriptionsItem label="启用状态">{{ selected.active ? '启用' : '停用' }}</NDescriptionsItem>
-      </NDescriptions>
-      <template #footer>
-        <NSpace>
-          <NButton :disabled="saving" @click="open = false">{{ canEdit ? '取消' : '关闭' }}</NButton>
-          <NButton v-if="canEdit" type="primary" attr-type="submit" form="supplier-form" :loading="saving">保存</NButton>
-        </NSpace>
+  <section class="min-w-0">
+    <NCard title="供应商管理" class="min-w-0">
+      <template #header-extra>
+        <NButton v-if="canEdit" type="primary" @click="openSupplier()">新增供应商</NButton>
       </template>
-    </NDrawerContent>
-  </NDrawer>
+
+      <NForm class="mb-16px grid gap-12px sm:grid-cols-2 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_150px_auto] lg:items-end"
+        :show-feedback="false" @submit.prevent="search">
+        <NFormItem label="编码或名称" label-for="supplier-keyword">
+          <NInput v-model:value="keyword" :maxlength="120" clearable :input-props="{ id: 'supplier-keyword' }" />
+        </NFormItem>
+        <NFormItem label="供应商类型" label-for="supplier-filter-type">
+          <NInput v-model:value="type" :maxlength="40" clearable :input-props="{ id: 'supplier-filter-type' }" />
+        </NFormItem>
+        <NFormItem label="状态">
+          <NSelect v-model:value="status" :options="statusOptions" clearable placeholder="全部状态" aria-label="供应商状态" />
+        </NFormItem>
+        <NSpace>
+          <NButton type="primary" attr-type="submit">查询</NButton>
+          <NButton @click="resetFilters">重置</NButton>
+        </NSpace>
+      </NForm>
+
+      <NAlert v-if="listError" type="error" role="alert" class="mb-12px">
+        {{ listError }} <NButton text type="primary" @click="loadList">重试</NButton>
+      </NAlert>
+      <NDataTable :columns="columns" :data="rows" :loading="pending" :row-key="row => row.supplierId" :scroll-x="900">
+        <template #empty><NEmpty description="暂无符合条件的供应商" /></template>
+      </NDataTable>
+      <div class="mt-16px flex flex-wrap items-center justify-between gap-12px">
+        <span class="text-13px text-gray-500">共 {{ total }} 家供应商</span>
+        <NPagination :page="page" :page-size="pageSize" :item-count="total" :page-slot="5" @update:page="changePage" />
+      </div>
+    </NCard>
+
+    <NDrawer v-model:show="open" :width="480" :style="{ maxWidth: '100vw' }" :mask-closable="!saving" :close-on-esc="!saving">
+      <NDrawerContent :title="drawerTitle" :closable="!saving">
+        <NForm v-if="canEdit" id="supplier-form" :disabled="saving" @submit.prevent="save">
+          <NFormItem v-for="field in fields" :key="field.key" :label="field.label" :path="field.key"
+            :label-for="'supplier-' + field.key" :required="field.required" :feedback="fieldErrors[field.key]"
+            :validation-status="fieldErrors[field.key] ? 'error' : undefined">
+            <NInput v-model:value="form[field.key]" :type="field.key === 'note' ? 'textarea' : 'text'"
+              :maxlength="field.limit" :input-props="{ id: 'supplier-' + field.key }" />
+          </NFormItem>
+          <NFormItem v-if="selected" label="启用状态">
+            <NSwitch v-model:value="active" aria-label="启用供应商">
+              <template #checked>启用</template>
+              <template #unchecked>停用</template>
+            </NSwitch>
+          </NFormItem>
+          <NAlert v-if="formError" type="error" role="alert">{{ formError }}</NAlert>
+        </NForm>
+        <NDescriptions v-else-if="selected" :column="1" label-placement="left" bordered>
+          <NDescriptionsItem v-for="field in fields" :key="field.key" :label="field.label">
+            <span class="break-words">{{ selected[field.key] || '—' }}</span>
+          </NDescriptionsItem>
+          <NDescriptionsItem label="启用状态">{{ selected.active ? '启用' : '停用' }}</NDescriptionsItem>
+        </NDescriptions>
+        <template #footer>
+          <NSpace>
+            <NButton :disabled="saving" @click="open = false">{{ canEdit ? '取消' : '关闭' }}</NButton>
+            <NButton v-if="canEdit" type="primary" attr-type="submit" form="supplier-form" :loading="saving">保存</NButton>
+          </NSpace>
+        </template>
+      </NDrawerContent>
+    </NDrawer>
+  </section>
 </template>
