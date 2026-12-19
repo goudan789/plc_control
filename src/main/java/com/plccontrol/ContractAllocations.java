@@ -21,7 +21,7 @@ class ContractAllocations {
 
     record Specification(String materialCode, String material, String grade, String unit,
                          String widthMm, String thicknessMm, String widthToleranceMm, String thicknessToleranceMm) {}
-    record Source(String planLineId, String planId, String planNumber, String department, String status,
+    record Source(String planLineId, String planId, String planNumber, String department, int planLinePosition, String status,
                   String materialName, Specification specification, BigDecimal demand) {}
     record Link(String planLineId, String contractId, String contractLineId, String contractNumber, String supplierName,
                 String status, String quantity) {}
@@ -42,7 +42,7 @@ class ContractAllocations {
                 FROM purchase_plan_line l JOIN purchase_plan p ON p.id = l.plan_id WHERE l.id IN (:ids)
                 """).param("ids", ids).query((row, index) -> new Source(
                 row.getString("id"), row.getString("plan_id"), row.getString("plan_number"), row.getString("department"),
-                row.getString("status"), row.getString("material_name"), new Specification(
+                row.getInt("position") + 1, row.getString("status"), row.getString("material_name"), new Specification(
                         row.getString("material_code"), row.getString("material"), row.getString("grade"), row.getString("unit"),
                         row.getString("width_mm"), row.getString("thickness_mm"), row.getString("width_tolerance_mm"),
                         row.getString("thickness_tolerance_mm")), row.getBigDecimal("quantity"))).list()

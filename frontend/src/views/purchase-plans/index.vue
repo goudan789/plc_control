@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, ref } from 'vue';
+import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { purchaseBuyer, purchaseReviewer } from '@/constants/access';
 import {
   createPurchasePlan, fetchPurchasePlan, fetchPurchasePlans, reviewPurchasePlan, submitPurchasePlan, updatePurchasePlan
@@ -16,6 +16,8 @@ import { useAuthStore } from '@/store/modules/auth';
 const props = defineProps<{ reviewEntry?: boolean }>();
 const auth = useAuthStore();
 const route = useRoute();
+const router = useRouter();
+const planPagePath = props.reviewEntry ? '/purchase-reviews' : '/purchase-plans';
 const isBuyer = computed(() => auth.userInfo.roles.includes(purchaseBuyer));
 const isReviewer = computed(() => auth.userInfo.roles.includes(purchaseReviewer));
 const pageSize = 20;
@@ -36,6 +38,8 @@ let listRequest: AbortController | undefined;
 let detailRequest: AbortController | undefined;
 let submitAttempt: { id: string; version: number; requestId: string } | undefined;
 let reviewAttempt: { id: string; version: number; requestId: string; decision: PurchasePlanDecision; reason?: string } | undefined;
+let drawerVersion = 0;
+let mounted = true;
 
 type EditorLine = PurchasePlanLineInput & { key: string };
 const emptyLine = (): EditorLine => ({ key: crypto.randomUUID(), materialCode: '', materialName: '', unit: 'T', quantity: '' });
@@ -85,7 +89,7 @@ const time = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateS
 const columns: DataTableColumns<PurchasePlanHeader> = [
   {
     title: '计划号', key: 'number', width: 250,
-    render: plan => h(NButton, { text: true, type: 'primary', onClick: () => void showPlan(plan.planId) }, () => plan.number)
+    render: plan => h(NButton, { text: true, type: 'primary', onClick: () => openPlan(plan.planId) }, () => plan.number)
   },
   { title: '需求车间', key: 'department', minWidth: 150, ellipsis: { tooltip: true } },
   { title: '用途', key: 'purpose', minWidth: 175, ellipsis: { tooltip: true } },
@@ -203,9 +207,15 @@ function clearMessages() {
   notice.value = '';
 }
 
-function showNew() {
+function resetDrawerRequest() {
+  drawerVersion++;
+  action.value = undefined;
   detailRequest?.abort();
   detailRequest = undefined;
+}
+
+function showNew() {
+  resetDrawerRequest();
   detailLoading.value = false;
   detail.value = undefined;
   newDraft.value = true;
@@ -217,7 +227,7 @@ function showNew() {
 }
 
 async function showPlan(id: string) {
-  detailRequest?.abort();
+  resetDrawerRequest();
   const controller = new AbortController();
   detailRequest = controller;
   clearMessages();
@@ -227,24 +237,35 @@ async function showPlan(id: string) {
   detailLoading.value = true;
   drawer.value = true;
   const response = await fetchPurchasePlan(id, controller.signal);
-  if (detailRequest !== controller) return;
+  if (detailRequest !== controller) return false;
   detailLoading.value = false;
   if (response.error) {
     issue.value = response.error.response?.data?.message || '读取计划详情失败，请重试。';
-    return;
+    return false;
   }
   setDetail(response.data);
+  return true;
+}
+
+function openPlan(id: string) {
+  if (route.query.id === id) void showPlan(id);
+  else void router.push({ query: { ...route.query, id } });
 }
 
 async function save() {
   if (action.value || !editing.value || createUnconfirmed.value) return;
   clearMessages();
   action.value = 'save';
+  const version = drawerVersion;
   try {
     const current = detail.value;
     const data = payload();
     const result = current ? await updatePurchasePlan(current.planId, { ...data, version: current.version })
       : await createPurchasePlan(data);
+    if (version !== drawerVersion) {
+      if (mounted && !result.error) void loadList();
+      return;
+    }
     if (result.error) {
       fieldErrors.value = result.error.response?.data?.fields ?? {};
       const statusCode = result.error.response?.status;
@@ -263,7 +284,7 @@ async function save() {
     setDetail(result.data);
     void loadList();
   } finally {
-    action.value = undefined;
+    if (version === drawerVersion) action.value = undefined;
   }
 }
 
@@ -275,22 +296,26 @@ async function submit() {
   const previous = submitAttempt?.id === current.planId && submitAttempt.version === current.version ? submitAttempt : undefined;
   const attempt = previous ?? { id: current.planId, version: current.version, requestId: crypto.randomUUID() };
   submitAttempt = attempt;
+  const version = drawerVersion;
   try {
     const result = await submitPurchasePlan(current.planId, { version: current.version, requestId: attempt.requestId });
+    if (version !== drawerVersion) {
+      if (mounted && !result.error) void loadList();
+      return;
+    }
     if (result.error) {
       issue.value = result.error.response?.data?.message || '提交未确认，可用同一请求重试。';
       return;
     }
     submitAttempt = undefined;
     if (previous) {
-      await showPlan(current.planId);
-      if (detail.value?.planId === current.planId) notice.value = '原提交请求已确认，已刷新当前状态。';
+      if (await showPlan(current.planId)) notice.value = '原提交请求已确认，已刷新当前状态。';
     } else {
       setDetail(result.data);
     }
-    void loadList();
+    if (mounted) void loadList();
   } finally {
-    action.value = undefined;
+    if (version === drawerVersion) action.value = undefined;
   }
 }
 
@@ -308,16 +333,20 @@ async function review(decision: PurchasePlanDecision) {
   const attempt = previous ?? { id: current.planId, version: current.version, requestId: crypto.randomUUID(), decision, reason };
   reviewAttempt = attempt;
   action.value = decision;
+  const version = drawerVersion;
   try {
     const result = await reviewPurchasePlan(current.planId, {
       version: current.version, requestId: attempt.requestId, decision, reason
     });
+    if (version !== drawerVersion) {
+      if (mounted && !result.error) void loadList();
+      return;
+    }
     if (result.error) {
       const problem = result.error.response?.data;
       if (problem?.code === 'PURCHASE_PLAN_STATE_CONFLICT') {
-        await showPlan(current.planId);
-        if (detail.value?.planId === current.planId) notice.value = '计划状态或版本已变化，已刷新详情。';
-        void loadList();
+        if (await showPlan(current.planId)) notice.value = '计划状态或版本已变化，已刷新详情。';
+        if (mounted) void loadList();
       } else {
         fieldErrors.value = problem?.fields ?? {};
         issue.value = problem?.message || '审核结果未确认，可用同一请求重试。';
@@ -327,25 +356,36 @@ async function review(decision: PurchasePlanDecision) {
     reviewReason.value = '';
     reviewAttempt = undefined;
     if (previous) {
-      await showPlan(current.planId);
-      if (detail.value?.planId === current.planId) notice.value = '原审核请求已确认，已刷新当前状态。';
+      if (await showPlan(current.planId)) notice.value = '原审核请求已确认，已刷新当前状态。';
     } else {
       setDetail(result.data);
       notice.value = decision === 'APPROVE' ? '采购计划已通过' : '采购计划已驳回';
     }
-    void loadList();
+    if (mounted) void loadList();
   } finally {
-    action.value = undefined;
+    if (version === drawerVersion) action.value = undefined;
   }
 }
 
-onMounted(() => {
-  void loadList();
-  if (typeof route.query.id === 'string') void showPlan(route.query.id);
+onMounted(loadList);
+watch([() => route.path, () => route.query.id], ([path, id], previous) => {
+  if (path !== planPagePath) return;
+  if (typeof id === 'string') void showPlan(id);
+  else if (typeof previous?.[1] === 'string' && !newDraft.value) {
+    resetDrawerRequest();
+    drawer.value = false;
+  }
+}, { immediate: true });
+watch(drawer, show => {
+  if (!show) resetDrawerRequest();
+  if (!show && route.path === planPagePath && typeof route.query.id === 'string') {
+    void router.replace({ query: { ...route.query, id: undefined } });
+  }
 });
 onUnmounted(() => {
+  mounted = false;
+  resetDrawerRequest();
   listRequest?.abort();
-  detailRequest?.abort();
   listRequest = undefined;
   detailRequest = undefined;
 });

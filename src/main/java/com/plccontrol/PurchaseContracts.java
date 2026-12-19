@@ -31,8 +31,9 @@ class PurchaseContracts {
     static final String API_PATH = "/api/v1/purchase/contracts";
     private static final String HEADERS = """
             SELECT c.id AS contract_id, c.number, c.supplier_id, s.code AS supplier_code, s.name AS supplier_name,
-                   c.signed_on, c.status, c.version, c.activated_by, c.activated_at
+                   c.signed_on, c.status, c.version, c.activated_by, actor.username AS activated_by_name, c.activated_at
             FROM purchase_contract c JOIN purchase_supplier s ON s.id = c.supplier_id
+            LEFT JOIN workshop_user actor ON actor.id = c.activated_by
             """;
     private static final String FILTER = """
             WHERE (:keyword IS NULL OR LOCATE(:keyword, c.number) > 0 OR LOCATE(:keyword, s.name) > 0)
@@ -57,18 +58,20 @@ class PurchaseContracts {
     enum Status { DRAFT, ACTIVE }
 
     record Header(String contractId, String number, String supplierId, String supplierCode, String supplierName,
-                  LocalDate signedOn, Status status, long version, String activatedBy, String activatedAt) {}
+                  LocalDate signedOn, Status status, long version, String activatedBy, String activatedByName, String activatedAt) {}
     record Detail(String contractId, String number, String supplierId, String supplierCode, String supplierName,
-                  LocalDate signedOn, Status status, long version, String activatedBy, String activatedAt, List<Line> lines) {
+                  LocalDate signedOn, Status status, long version, String activatedBy, String activatedByName,
+                  String activatedAt, List<Line> lines) {
         Detail(Header header, List<Line> lines) {
             this(header.contractId(), header.number(), header.supplierId(), header.supplierCode(), header.supplierName(),
-                    header.signedOn(), header.status(), header.version(), header.activatedBy(), header.activatedAt(), lines);
+                    header.signedOn(), header.status(), header.version(), header.activatedBy(), header.activatedByName(),
+                    header.activatedAt(), lines);
         }
     }
     record Page(List<Header> items, int page, int size, long total) {}
     record Product(String materialName, ContractAllocations.Specification specification) {}
     record Line(String contractLineId, String quantity, Product product, List<Allocation> allocations) {}
-    record Allocation(String planLineId, String planId, String planNumber, String department,
+    record Allocation(String planLineId, String planId, String planNumber, String department, int planLinePosition,
                       String quantity, Integer coilCount, String availableQuantity) {}
     private record SavedLine(String id, BigDecimal quantity, String specification) {}
     private record SavedAllocation(String contractLineId, String planLineId, BigDecimal quantity, Integer coilCount) {}
@@ -123,9 +126,10 @@ class PurchaseContracts {
     @PutMapping("/{contractId}")
     @Transactional(isolation = Isolation.READ_COMMITTED)
     Detail edit(@PathVariable UUID contractId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
-        var draft = ContractDraft.read(body, true);
         String id = contractId.toString();
         var observed = header(id);
+        if (observed.status() != Status.DRAFT) throw conflict(observed);
+        var draft = ContractDraft.read(body, true);
         var currentIds = planLineIds(id);
         var lockIds = new HashSet<>(currentIds);
         lockIds.addAll(draft.planLineIds());
@@ -209,7 +213,9 @@ class PurchaseContracts {
             if (source == null || !"APPROVED".equals(source.status())) throw unapprovedPlan();
             BigDecimal remaining = source.demand().subtract(occupied.getOrDefault(source.planLineId(), BigDecimal.ZERO));
             if (entry.getValue().compareTo(remaining) > 0) {
-                throw new ApiError(409, "PURCHASE_PLAN_QUANTITY_CONFLICT", "计划可签约余量不足，请调整合同分配")
+                throw new ApiError(409, "PURCHASE_PLAN_QUANTITY_CONFLICT", "计划 " + source.planNumber() + " 第 "
+                        + source.planLinePosition() + " 行可签约余量为 " + quantity(remaining.max(BigDecimal.ZERO))
+                        + " " + source.specification().unit() + "，请调整合同分配")
                         .with("planLineId", source.planLineId()).with("planNumber", source.planNumber())
                         .with("availableQuantity", quantity(remaining.max(BigDecimal.ZERO)));
             }
@@ -264,7 +270,7 @@ class PurchaseContracts {
             var source = sources.get(part.planLineId());
             var available = source.demand().subtract(occupied.getOrDefault(part.planLineId(), BigDecimal.ZERO)).max(BigDecimal.ZERO);
             linked.computeIfAbsent(part.contractLineId(), ignored -> new ArrayList<>()).add(new Allocation(
-                    part.planLineId(), source.planId(), source.planNumber(), source.department(), quantity(part.quantity()),
+                    part.planLineId(), source.planId(), source.planNumber(), source.department(), source.planLinePosition(), quantity(part.quantity()),
                     part.coilCount(), quantity(available)));
         }
         var lines = savedLines(header.contractId()).stream().map(row -> new Line(row.id(), quantity(row.quantity()),
@@ -282,6 +288,7 @@ class PurchaseContracts {
         return new Header(row.getString("contract_id"), row.getString("number"), row.getString("supplier_id"),
                 row.getString("supplier_code"), row.getString("supplier_name"), row.getObject("signed_on", LocalDate.class),
                 Status.valueOf(row.getString("status")), row.getLong("version"), row.getString("activated_by"),
+                row.getString("activated_by_name"),
                 activated == null ? null : activated.toInstant(ZoneOffset.UTC).toString());
     }
 

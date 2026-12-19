@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, ref } from 'vue';
-import { useRoute } from 'vue-router';
+import { computed, h, onUnmounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { purchaseBuyer } from '@/constants/access';
@@ -14,12 +14,13 @@ import type {
 import { useAuthStore } from '@/store/modules/auth';
 
 type Option = { label: string; value: string };
-type PlanOption = Option & { available: string; unit: string };
+type PlanOption = Option & { planId: string; available: string; unit: string };
 type EditorAllocation = { key: string; planLineId: string | null; quantity: string; coilCount: number | null };
 type EditorLine = { key: string; contractLineId?: string; quantity: string; allocations: EditorAllocation[] };
 
 const auth = useAuthStore();
 const route = useRoute();
+const router = useRouter();
 const canEdit = computed(() => auth.userInfo.roles.includes(purchaseBuyer));
 const labels: Record<PurchaseContractStatus, string> = { DRAFT: '草稿', ACTIVE: '执行中' };
 const statuses = Object.entries(labels).map(([value, label]) => ({ value, label }));
@@ -45,6 +46,8 @@ const notice = ref('');
 const fields = ref<Record<string, string>>({});
 let detailRequest: AbortController | undefined;
 let activationAttempt: { id: string; version: number; requestId: string } | undefined;
+let drawerVersion = 0;
+let mounted = true;
 const emptyAllocation = (): EditorAllocation => ({ key: crypto.randomUUID(), planLineId: null, quantity: '', coilCount: null });
 const emptyLine = (): EditorLine => ({ key: crypto.randomUUID(), quantity: '', allocations: [emptyAllocation()] });
 const form = ref({ number: '', supplierId: null as string | null, signedOn: '', lines: [emptyLine()] });
@@ -52,6 +55,7 @@ const saved = ref('');
 const editing = computed(() => canEdit.value && (newDraft.value || detail.value?.status === 'DRAFT'));
 const changed = computed(() => JSON.stringify(payload()) !== saved.value);
 const title = computed(() => detail.value ? `采购合同 ${detail.value.number}` : newDraft.value ? '新增采购合同' : '采购合同详情');
+const time = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
 
 const supplierResults = ref<Option[]>([]);
 const selectedSuppliers = ref<Option[]>([]);
@@ -68,7 +72,7 @@ let planRequest: AbortController | undefined;
 const columns: DataTableColumns<ContractHeader> = [
   {
     title: '合同编号', key: 'number', width: 190,
-    render: row => h(NButton, { text: true, type: 'primary', onClick: () => void openDetail(row.contractId) }, () => row.number)
+    render: row => h(NButton, { text: true, type: 'primary', onClick: () => openContract(row.contractId) }, () => row.number)
   },
   { title: '供应商', key: 'supplierName', minWidth: 170 },
   { title: '签约日期', key: 'signedOn', width: 130 },
@@ -137,6 +141,21 @@ function search() {
   changePage(1);
 }
 
+function clearPlanFilter() {
+  if (typeof route.query.planId === 'string') {
+    void router.replace({ query: { ...route.query, planId: undefined } });
+  } else {
+    linkedPlan.value = undefined;
+    search();
+  }
+}
+
+function resetFilters() {
+  keyword.value = '';
+  status.value = null;
+  clearPlanFilter();
+}
+
 async function searchSuppliers(term: string) {
   supplierRequest?.abort();
   const controller = new AbortController();
@@ -175,10 +194,13 @@ async function searchPlanLines(term: string) {
     if (response.error) return [];
     const plan = response.data;
     const available = new Map(plan.lineCommitments.map(line => [line.planLineId, line.availableQuantity]));
-    return plan.lines.map(line => ({
-      label: `${plan.number} · ${line.materialName} · ${specificationText(line)} · ${plan.department}`,
-      value: line.planLineId, unit: line.unit, available: available.get(line.planLineId) ?? line.quantity
-    }));
+    return plan.lines.map((line, index) => {
+      const remaining = available.get(line.planLineId) ?? line.quantity;
+      return {
+        label: `${plan.number} 第 ${index + 1} 行 · ${line.materialName} · ${specificationText(line)} · 可签 ${remaining} ${line.unit}`,
+        value: line.planLineId, planId: plan.planId, unit: line.unit, available: remaining
+      };
+    });
   });
   if (details.some(response => response.error)) optionsError.value = '部分计划明细读取失败，可以重新搜索。';
 }
@@ -200,6 +222,10 @@ function availablePlan(id: string | null) {
   return option ? `计划可签约余量 ${option.available} ${option.unit}` : '';
 }
 
+function planLink(id: string | null) {
+  return planOptions.value.find(item => item.value === id)?.planId;
+}
+
 function resetMessages() {
   issue.value = '';
   notice.value = '';
@@ -207,12 +233,20 @@ function resetMessages() {
 }
 
 function setDetail(contract: ContractDetail) {
+  // An older option search must not overwrite the capacity just read in the contract detail.
+  supplierRequest?.abort();
+  planRequest?.abort();
+  supplierRequest = planRequest = undefined;
+  supplierResults.value = [];
+  planResults.value = [];
+  supplierLoading.value = planLoading.value = false;
+  optionsError.value = '';
   detail.value = contract;
   newDraft.value = false;
   selectedSuppliers.value = [{ label: `${contract.supplierCode} · ${contract.supplierName}`, value: contract.supplierId }];
   selectedPlans.value = mergeOptions([], contract.lines.flatMap(line => line.allocations.map(part => ({
-    label: `${part.planNumber} · ${line.product.materialName} · ${specificationText(line.product.specification)} · ${part.department}`,
-    value: part.planLineId, available: part.availableQuantity, unit: line.product.specification.unit
+    label: `${part.planNumber} 第 ${part.planLinePosition} 行 · ${line.product.materialName} · ${specificationText(line.product.specification)} · 可签 ${part.availableQuantity} ${line.product.specification.unit}`,
+    value: part.planLineId, planId: part.planId, available: part.availableQuantity, unit: line.product.specification.unit
   }))));
   form.value = {
     number: contract.number, supplierId: contract.supplierId, signedOn: contract.signedOn,
@@ -226,9 +260,15 @@ function setDetail(contract: ContractDetail) {
   saved.value = JSON.stringify(payload());
 }
 
-function openNew() {
+function resetDrawerRequest() {
+  drawerVersion++;
+  action.value = undefined;
   detailRequest?.abort();
   detailRequest = undefined;
+}
+
+function openNew() {
+  resetDrawerRequest();
   detail.value = undefined;
   newDraft.value = true;
   opening.value = false;
@@ -242,7 +282,7 @@ function openNew() {
 }
 
 async function openDetail(id: string) {
-  detailRequest?.abort();
+  resetDrawerRequest();
   const controller = new AbortController();
   detailRequest = controller;
   opening.value = true;
@@ -251,13 +291,19 @@ async function openDetail(id: string) {
   resetMessages();
   drawer.value = true;
   const result = await fetchPurchaseContract(id, controller.signal);
-  if (detailRequest !== controller) return;
+  if (detailRequest !== controller) return false;
   opening.value = false;
   if (result.error) {
     issue.value = result.error.response?.data?.message || '读取合同详情失败。';
-    return;
+    return false;
   }
   setDetail(result.data);
+  return true;
+}
+
+function openContract(id: string) {
+  if (route.query.id === id) void openDetail(id);
+  else void router.push({ query: { ...route.query, id } });
 }
 
 async function save() {
@@ -265,10 +311,15 @@ async function save() {
   resetMessages();
   action.value = 'save';
   const original = detail.value;
+  const version = drawerVersion;
   try {
     const data = payload();
     const result = original ? await updatePurchaseContract(original.contractId, { ...data, version: original.version })
       : await createPurchaseContract(data);
+    if (version !== drawerVersion) {
+      if (mounted && !result.error) void loadList();
+      return;
+    }
     if (result.error) {
       const problem = result.error.response?.data;
       fields.value = problem?.fields ?? {};
@@ -279,7 +330,7 @@ async function save() {
     notice.value = '合同草稿已保存';
     void loadList();
   } finally {
-    action.value = undefined;
+    if (version === drawerVersion) action.value = undefined;
   }
 }
 
@@ -292,36 +343,59 @@ async function activate() {
   const attempt = previous ?? { id: current.contractId, version: current.version, requestId: crypto.randomUUID() };
   activationAttempt = attempt;
   action.value = 'activate';
+  const version = drawerVersion;
   try {
     const result = await activatePurchaseContract(current.contractId, { version: current.version, requestId: attempt.requestId });
+    if (version !== drawerVersion) {
+      if (mounted && !result.error) void loadList();
+      return;
+    }
     if (result.error) {
       const problem = result.error.response?.data;
       if (problem?.code === 'PURCHASE_CONTRACT_STATE_CONFLICT' || problem?.code === 'PURCHASE_PLAN_QUANTITY_CONFLICT') {
-        await openDetail(current.contractId);
-        if (detail.value) issue.value = problem.message || '状态已变化，请核对当前合同和计划余量。';
-        void loadList();
+        if (await openDetail(current.contractId)) issue.value = problem.message || '状态已变化，请核对当前合同和计划余量。';
+        if (mounted) void loadList();
       } else {
         issue.value = problem?.message || '签约结果未确认，可用同一请求重试。';
       }
       return;
     }
     activationAttempt = undefined;
-    if (previous) await openDetail(current.contractId);
-    else setDetail(result.data);
-    if (detail.value) notice.value = '合同已生效';
-    void loadList();
+    if (previous) {
+      if (await openDetail(current.contractId)) notice.value = '合同已生效';
+    } else {
+      setDetail(result.data);
+      notice.value = '合同已生效';
+    }
+    if (mounted) void loadList();
   } finally {
-    action.value = undefined;
+    if (version === drawerVersion) action.value = undefined;
   }
 }
 
-onMounted(() => {
-  void loadList();
-  if (typeof route.query.id === 'string') void openDetail(route.query.id);
+watch([() => route.path, () => route.query.planId], ([path, id]) => {
+  if (path !== '/purchase-contracts') return;
+  linkedPlan.value = typeof id === 'string' ? id : undefined;
+  search();
+}, { immediate: true });
+watch([() => route.path, () => route.query.id], ([path, id], previous) => {
+  if (path !== '/purchase-contracts') return;
+  if (typeof id === 'string') void openDetail(id);
+  else if (typeof previous?.[1] === 'string' && !newDraft.value) {
+    resetDrawerRequest();
+    drawer.value = false;
+  }
+}, { immediate: true });
+watch(drawer, show => {
+  if (!show) resetDrawerRequest();
+  if (!show && route.path === '/purchase-contracts' && typeof route.query.id === 'string') {
+    void router.replace({ query: { ...route.query, id: undefined } });
+  }
 });
 onUnmounted(() => {
+  mounted = false;
+  resetDrawerRequest();
   listRequest?.abort();
-  detailRequest?.abort();
   supplierRequest?.abort();
   planRequest?.abort();
   listRequest = detailRequest = supplierRequest = planRequest = undefined;
@@ -344,10 +418,10 @@ onUnmounted(() => {
         </NFormItem>
         <NSpace>
           <NButton type="primary" attr-type="submit">查询</NButton>
-          <NButton @click="keyword = ''; status = null; linkedPlan = undefined; search()">重置</NButton>
+          <NButton @click="resetFilters">重置</NButton>
         </NSpace>
       </NForm>
-      <NTag v-if="linkedPlan" closable class="mb-12px" @close="linkedPlan = undefined; search()">指定采购计划</NTag>
+      <NTag v-if="linkedPlan" closable class="mb-12px" @close="clearPlanFilter">指定采购计划</NTag>
       <NAlert v-if="listError" type="error" role="alert" class="mb-12px">{{ listError }}</NAlert>
       <NDataTable :columns="columns" :data="rows" :loading="isLoading" :row-key="row => row.contractId" :scroll-x="670">
         <template #empty><NEmpty description="暂无符合条件的合同" /></template>
@@ -399,7 +473,11 @@ onUnmounted(() => {
                 <NSelect :id="`contract-plan-${i}-${j}`" :value="part.planLineId" :options="planOptions" :loading="planLoading" filterable remote clearable
                   placeholder="输入采购计划号查找明细" @search="searchPlanLines" @update:value="id => choosePlan(part, id)" />
               </NFormItem>
-              <p v-if="part.planLineId" class="mb-8px text-13px">{{ availablePlan(part.planLineId) }}</p>
+              <p v-if="part.planLineId" class="mb-8px flex flex-wrap gap-10px text-13px">
+                <span>{{ availablePlan(part.planLineId) }}</span>
+                <RouterLink v-if="planLink(part.planLineId)" class="text-primary"
+                  :to="{ path: '/purchase-plans', query: { id: planLink(part.planLineId) } }">查看计划</RouterLink>
+              </p>
               <div class="grid gap-x-12px sm:grid-cols-[1fr_1fr_auto] sm:items-center">
                 <NFormItem label="分配数量" :label-for="`contract-part-${i}-${j}-quantity`" required
                   :feedback="fields[`lines[${i}].allocations[${j}].quantity`]"
@@ -424,6 +502,12 @@ onUnmounted(() => {
             <NDescriptionsItem label="供应商">{{ detail.supplierName }}</NDescriptionsItem>
             <NDescriptionsItem label="签约日期">{{ detail.signedOn }}</NDescriptionsItem>
             <NDescriptionsItem label="状态">{{ labels[detail.status] }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="detail.activatedBy" label="签约确认人">
+              {{ detail.activatedByName ?? detail.activatedBy }}
+            </NDescriptionsItem>
+            <NDescriptionsItem v-if="detail.activatedAt" label="确认时间（北京时间）">
+              {{ time.format(new Date(detail.activatedAt)) }}
+            </NDescriptionsItem>
           </NDescriptions>
           <NCard v-for="line in detail.lines" :key="line.contractLineId" size="small" class="mb-12px"
             :title="`${line.product.materialName} · ${line.quantity} ${line.product.specification.unit}`">

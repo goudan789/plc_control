@@ -195,6 +195,7 @@ export interface ContractHeader extends Omit<ContractDraftInput, 'lines'> {
   status: PurchaseContractStatus;
   version: number;
   activatedBy: string | null;
+  activatedByName: string | null;
   activatedAt: string | null;
 }
 
@@ -202,6 +203,7 @@ export interface ContractAllocation extends Omit<ContractAllocationInput, 'coilC
   planId: string;
   planNumber: string;
   department: string;
+  planLinePosition: number;
   availableQuantity: string;
   coilCount: number | null;
 }

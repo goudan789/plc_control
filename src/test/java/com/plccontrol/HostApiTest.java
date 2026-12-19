@@ -1455,11 +1455,15 @@ class HostApiTest {
         var activation = Map.of("version", 2, "requestId", UUID.randomUUID());
         String path = "/purchase/contracts/" + id;
         var active = request(HttpMethod.POST, path + "/activate", buyer, activation, 200);
+        assertThat(active.path("activatedByName").asText()).isEqualTo("buyer");
+        assertThat(active.path("activatedAt").isTextual()).isTrue();
         assertThat(request(HttpMethod.POST, path + "/activate", buyer, activation, 200)).isEqualTo(active);
         request(HttpMethod.POST, path + "/activate", buyer, Map.of("version", 3, "requestId", activation.get("requestId")), 409);
         editedInput.put("version", 3);
         assertThat(request(HttpMethod.PUT, path, buyer, editedInput, 409).path("code").asText())
                 .isEqualTo("PURCHASE_CONTRACT_STATE_CONFLICT");
+        editedInput.put("lines", List.of(Map.of("quantity", "23", "allocations", List.of(allocation(line, "22")))));
+        request(HttpMethod.PUT, path, buyer, editedInput, 409);
     }
 
     @Test
@@ -1470,7 +1474,7 @@ class HostApiTest {
         var plan = approvedContractPlan(buyer, reviewer, "30");
         var allocations = List.of(allocation(plan.at("/lines/0/planLineId").asText(), "20"));
         var first = contractDraft(buyer, supplier, "20", allocations);
-        var second = contractDraft(buyer, supplier, "20", allocations);
+        var second = contractDraft(buyer, contractSupplier(buyer), "20", allocations);
         var pool = Executors.newFixedThreadPool(2);
         try (var other = secondServer()) {
             var barrier = new CyclicBarrier(2);
