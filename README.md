@@ -10,6 +10,8 @@
 
 [原材料采购与到货跟踪 V1 规格](docs/specs/0002-purchase-and-receiving.md)定义采购计划、合同、分批到货和异常处理。
 
+[原材料采购开发任务](docs/tickets/purchase/README.md)列出九份任务单、对应的 GitHub Issue 和依赖关系。
+
 ## 在 Windows 本机运行
 
 使用 Java 17、Maven 3.9 和 MySQL Server 8.0。前端采用 Naive UI，用 Node 24 和 pnpm 11.25.0 构建。[SoybeanAdmin v2.3.1](https://github.com/soybeanjs/soybean-admin/releases/tag/v2.3.1) · [模板许可证](frontend/LICENSE)。以下命令在项目根目录的 PowerShell 中执行，要求 `mysql.exe` 和 `mysqld.exe` 位于同一个 MySQL 安装目录，且能通过 PATH 找到 `mysql.exe`。
