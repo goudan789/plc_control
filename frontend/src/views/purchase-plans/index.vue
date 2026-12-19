@@ -1,0 +1,362 @@
+<script setup lang="ts">
+import { computed, h, onMounted, onUnmounted, ref } from 'vue';
+import { NButton, NTag } from 'naive-ui';
+import type { DataTableColumns } from 'naive-ui';
+import { purchaseBuyer } from '@/constants/access';
+import {
+  createPurchasePlan, fetchPurchasePlan, fetchPurchasePlans, submitPurchasePlan, updatePurchasePlan
+} from '@/service/api/purchase';
+import type {
+  PurchasePlanDetail, PurchasePlanDraft, PurchasePlanFilters, PurchasePlanHeader, PurchasePlanLineInput, PurchasePlanStatus
+} from '@/service/api/purchase';
+import { useAuthStore } from '@/store/modules/auth';
+
+const auth = useAuthStore();
+const isBuyer = computed(() => auth.userInfo.roles.includes(purchaseBuyer));
+const pageSize = 20;
+const page = ref(1);
+const total = ref(0);
+const rows = ref<PurchasePlanHeader[]>([]);
+const loading = ref(false);
+const listError = ref('');
+const keyword = ref('');
+const departmentFilter = ref('');
+const statusLabels: Record<PurchasePlanStatus, string> = { DRAFT: '草稿', PENDING_REVIEW: '待审核' };
+const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({ value, label }));
+const status = ref<PurchasePlanStatus | null>(auth.userInfo.roles.includes('PURCHASE_REVIEWER') ? 'PENDING_REVIEW' : null);
+let filters: PurchasePlanFilters = { status: status.value ?? undefined };
+let listRequest: AbortController | undefined;
+let detailRequest: AbortController | undefined;
+let submitAttempt: { id: string; version: number; requestId: string } | undefined;
+
+type EditorLine = PurchasePlanLineInput & { key: string };
+const emptyLine = (): EditorLine => ({ key: crypto.randomUUID(), materialCode: '', materialName: '', unit: 'T', quantity: '' });
+const form = ref({ department: '', purpose: '', neededOn: '', lines: [emptyLine()] });
+const detail = ref<PurchasePlanDetail>();
+const drawer = ref(false);
+const newDraft = ref(false);
+const detailLoading = ref(false);
+const action = ref<'save' | 'submit'>();
+const issue = ref('');
+const fieldErrors = ref<Record<string, string>>({});
+const savedDraft = ref('');
+const editing = computed(() => isBuyer.value && (newDraft.value || detail.value?.status === 'DRAFT'));
+const lastSubmission = computed(() => detail.value?.submissions.at(-1));
+const detailLines = computed(() => lastSubmission.value?.snapshot.lines ?? detail.value?.lines ?? []);
+const openTitle = computed(() => detail.value ? `采购计划 ${detail.value.number}` : newDraft.value ? '新增采购计划' : '采购计划详情');
+const changed = computed(() => JSON.stringify(payload()) !== savedDraft.value);
+const time = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
+
+const columns: DataTableColumns<PurchasePlanHeader> = [
+  {
+    title: '计划号', key: 'number', width: 250,
+    render: plan => h(NButton, { text: true, type: 'primary', onClick: () => void showPlan(plan.planId) }, () => plan.number)
+  },
+  { title: '需求车间', key: 'department', minWidth: 150, ellipsis: { tooltip: true } },
+  { title: '用途', key: 'purpose', minWidth: 175, ellipsis: { tooltip: true } },
+  { title: '需求日期', key: 'neededOn', width: 125 },
+  {
+    title: '状态', key: 'status', width: 90,
+    render: plan => h(NTag, { size: 'small', bordered: false, type: plan.status === 'PENDING_REVIEW' ? 'warning' : 'default' },
+      () => statusLabels[plan.status])
+  }
+];
+const lineColumns: DataTableColumns<PurchasePlanLineInput> = [
+  { title: '物料编码', key: 'materialCode', width: 140 },
+  { title: '物料名称', key: 'materialName', minWidth: 155 },
+  { title: '单位', key: 'unit', width: 70 },
+  { title: '需求数量', key: 'quantity', width: 105 },
+  {
+    title: '材质与规格', key: 'specification', minWidth: 170,
+    render: row => [
+      row.material, row.grade,
+      row.widthMm && `宽 ${row.widthMm}${row.widthToleranceMm ? ` ±${row.widthToleranceMm}` : ''} mm`,
+      row.thicknessMm && `厚 ${row.thicknessMm}${row.thicknessToleranceMm ? ` ±${row.thicknessToleranceMm}` : ''} mm`
+    ].filter(Boolean).join(' · ') || '—'
+  }
+];
+const lineFields = [
+  { key: 'materialCode', label: '物料编码', limit: 64 },
+  { key: 'materialName', label: '物料名称', limit: 120 },
+  { key: 'unit', label: '计量单位', limit: 20 },
+  { key: 'quantity', label: '需求数量', limit: 16 }
+] as const;
+const specs = [
+  { key: 'material', label: '材质', limit: 80 },
+  { key: 'grade', label: '牌号', limit: 80 },
+  { key: 'widthMm', label: '宽度（mm）', limit: 16 },
+  { key: 'thicknessMm', label: '厚度（mm）', limit: 16 },
+  { key: 'widthToleranceMm', label: '宽公差（mm）', limit: 16 },
+  { key: 'thicknessToleranceMm', label: '厚公差（mm）', limit: 16 }
+] as const;
+
+function payload(): PurchasePlanDraft {
+  return {
+    department: form.value.department,
+    purpose: form.value.purpose,
+    neededOn: form.value.neededOn,
+    lines: form.value.lines.map(({ key: _, ...line }) => ({
+      ...line,
+      widthMm: line.widthMm || null,
+      thicknessMm: line.thicknessMm || null,
+      widthToleranceMm: line.widthToleranceMm || null,
+      thicknessToleranceMm: line.thicknessToleranceMm || null
+    }))
+  };
+}
+
+async function loadList() {
+  listRequest?.abort();
+  const controller = new AbortController();
+  listRequest = controller;
+  loading.value = true;
+  listError.value = '';
+  const response = await fetchPurchasePlans({ ...filters, page: page.value, size: pageSize }, controller.signal);
+  if (listRequest !== controller) return;
+  loading.value = false;
+  if (response.error) {
+    rows.value = [];
+    total.value = 0;
+    listError.value = response.error.response?.data?.message || '读取采购计划失败，请重试。';
+    return;
+  }
+  const lastPage = Math.max(1, Math.ceil(response.data.total / pageSize));
+  if (page.value > lastPage) {
+    changePage(lastPage);
+    return;
+  }
+  rows.value = response.data.items;
+  total.value = response.data.total;
+}
+
+function changePage(value: number) {
+  page.value = value;
+  void loadList();
+}
+
+function search() {
+  filters = { keyword: keyword.value.trim() || undefined, department: departmentFilter.value.trim() || undefined,
+    status: status.value ?? undefined };
+  changePage(1);
+}
+
+function resetFilters() {
+  keyword.value = '';
+  departmentFilter.value = '';
+  status.value = null;
+  search();
+}
+
+function setDetail(plan: PurchasePlanDetail) {
+  newDraft.value = false;
+  detail.value = plan;
+  form.value = {
+    department: plan.department,
+    purpose: plan.purpose,
+    neededOn: plan.neededOn,
+    lines: plan.lines.map(line => ({ ...line, key: line.planLineId ?? crypto.randomUUID() }))
+  };
+  savedDraft.value = JSON.stringify(payload());
+}
+
+function clearMessages() {
+  fieldErrors.value = {};
+  issue.value = '';
+}
+
+function showNew() {
+  detailRequest?.abort();
+  detailRequest = undefined;
+  detailLoading.value = false;
+  detail.value = undefined;
+  newDraft.value = true;
+  form.value = { department: '', purpose: '', neededOn: '', lines: [emptyLine()] };
+  clearMessages();
+  drawer.value = true;
+}
+
+async function showPlan(id: string) {
+  detailRequest?.abort();
+  const controller = new AbortController();
+  detailRequest = controller;
+  clearMessages();
+  detail.value = undefined;
+  newDraft.value = false;
+  detailLoading.value = true;
+  drawer.value = true;
+  const response = await fetchPurchasePlan(id, controller.signal);
+  if (detailRequest !== controller) return;
+  detailLoading.value = false;
+  if (response.error) {
+    issue.value = response.error.response?.data?.message || '读取计划详情失败，请重试。';
+    return;
+  }
+  setDetail(response.data);
+}
+
+async function save() {
+  if (action.value || !editing.value) return;
+  clearMessages();
+  action.value = 'save';
+  try {
+    const current = detail.value;
+    const data = payload();
+    const result = current ? await updatePurchasePlan(current.planId, { ...data, version: current.version })
+      : await createPurchasePlan(data);
+    if (result.error) {
+      fieldErrors.value = result.error.response?.data?.fields ?? {};
+      issue.value = result.error.response?.data?.message || '保存未确认，请重试。';
+      return;
+    }
+    setDetail(result.data);
+    void loadList();
+  } finally {
+    action.value = undefined;
+  }
+}
+
+async function submit() {
+  const current = detail.value;
+  if (action.value || !current || !editing.value || changed.value) return;
+  clearMessages();
+  action.value = 'submit';
+  if (submitAttempt?.id !== current.planId || submitAttempt.version !== current.version) {
+    submitAttempt = { id: current.planId, version: current.version, requestId: crypto.randomUUID() };
+  }
+  try {
+    const result = await submitPurchasePlan(current.planId, { version: current.version, requestId: submitAttempt.requestId });
+    if (result.error) {
+      issue.value = result.error.response?.data?.message || '提交未确认，可用同一请求重试。';
+      return;
+    }
+    submitAttempt = undefined;
+    setDetail(result.data);
+    void loadList();
+  } finally {
+    action.value = undefined;
+  }
+}
+
+onMounted(loadList);
+onUnmounted(() => {
+  listRequest?.abort();
+  detailRequest?.abort();
+  listRequest = undefined;
+  detailRequest = undefined;
+});
+</script>
+
+<template>
+  <section class="min-w-0">
+    <NCard title="采购计划" class="min-w-0">
+      <template #header-extra>
+        <NButton v-if="isBuyer" type="primary" @click="showNew">新增采购计划</NButton>
+      </template>
+      <NForm class="mb-16px grid gap-12px sm:grid-cols-2 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_150px_auto] lg:items-end"
+        :show-feedback="false" @submit.prevent="search">
+        <NFormItem label="计划号或用途" label-for="plan-keyword">
+          <NInput v-model:value="keyword" :maxlength="120" clearable :input-props="{ id: 'plan-keyword' }" />
+        </NFormItem>
+        <NFormItem label="需求车间" label-for="plan-department-filter">
+          <NInput v-model:value="departmentFilter" :maxlength="120" clearable :input-props="{ id: 'plan-department-filter' }" />
+        </NFormItem>
+        <NFormItem label="状态">
+          <NSelect v-model:value="status" :options="statusOptions" clearable placeholder="全部状态" aria-label="计划状态" />
+        </NFormItem>
+        <NSpace>
+          <NButton type="primary" attr-type="submit">查询</NButton>
+          <NButton @click="resetFilters">重置</NButton>
+        </NSpace>
+      </NForm>
+      <NAlert v-if="listError" type="error" role="alert" class="mb-12px">
+        {{ listError }} <NButton text type="primary" @click="loadList">重试</NButton>
+      </NAlert>
+      <NDataTable :columns="columns" :data="rows" :loading="loading" :row-key="row => row.planId" :scroll-x="790">
+        <template #empty><NEmpty description="暂无符合条件的采购计划" /></template>
+      </NDataTable>
+      <div class="mt-16px flex flex-wrap items-center justify-between gap-12px">
+        <span class="text-13px">共 {{ total }} 张计划</span>
+        <NPagination :page="page" :page-size="pageSize" :item-count="total" :page-slot="5" @update:page="changePage" />
+      </div>
+    </NCard>
+
+    <NDrawer v-model:show="drawer" :width="760" :style="{ maxWidth: '100vw' }" :mask-closable="!action" :close-on-esc="!action">
+      <NDrawerContent :title="openTitle" :closable="!action">
+        <NSpin v-if="detailLoading" />
+        <NAlert v-if="issue" type="error" role="alert" class="mb-12px">{{ issue }}</NAlert>
+        <NForm v-if="editing && !detailLoading" id="plan-draft" :disabled="Boolean(action)"
+          @submit.prevent="save">
+          <div class="grid gap-x-14px sm:grid-cols-2">
+            <NFormItem label="需求车间" label-for="plan-department" required :feedback="fieldErrors.department"
+              :validation-status="fieldErrors.department ? 'error' : undefined">
+              <NInput v-model:value="form.department" :maxlength="120" :input-props="{ id: 'plan-department' }" />
+            </NFormItem>
+            <NFormItem label="需求日期" label-for="plan-needed-on" required :feedback="fieldErrors.neededOn"
+              :validation-status="fieldErrors.neededOn ? 'error' : undefined">
+              <input id="plan-needed-on" v-model="form.neededOn" type="date" :disabled="Boolean(action)"
+                class="h-34px w-full border border-solid border-gray-300 rounded-4px bg-transparent px-10px" />
+            </NFormItem>
+          </div>
+          <NFormItem label="用途" label-for="plan-purpose" required :feedback="fieldErrors.purpose"
+            :validation-status="fieldErrors.purpose ? 'error' : undefined">
+            <NInput v-model:value="form.purpose" type="textarea" :rows="2" :maxlength="500" :input-props="{ id: 'plan-purpose' }" />
+          </NFormItem>
+          <div class="mb-12px flex items-center justify-between">
+            <h3 class="font-600">物料明细</h3>
+            <NButton :disabled="Boolean(action) || form.lines.length >= 100" @click="form.lines.push(emptyLine())">添加物料</NButton>
+          </div>
+          <NAlert v-if="fieldErrors.lines" type="error" class="mb-10px">{{ fieldErrors.lines }}</NAlert>
+          <NCard v-for="(line, index) in form.lines" :key="line.key" size="small" class="mb-10px" :title="'物料 ' + (index + 1)">
+            <template #header-extra>
+              <NButton size="small" text :disabled="Boolean(action) || form.lines.length === 1" @click="form.lines.splice(index, 1)">
+                移除
+              </NButton>
+            </template>
+            <div class="grid grid-cols-2 gap-x-12px">
+              <NFormItem v-for="field in lineFields" :key="field.key" :label="field.label" required
+                :label-for="`plan-line-${index}-${field.key}`" :feedback="fieldErrors[`lines[${index}].${field.key}`]"
+                :validation-status="fieldErrors[`lines[${index}].${field.key}`] ? 'error' : undefined">
+                <NInput v-model:value="line[field.key]" :maxlength="field.limit"
+                  :input-props="{ id: `plan-line-${index}-${field.key}` }" />
+              </NFormItem>
+            </div>
+            <details :open="specs.some(field => Boolean(line[field.key] || fieldErrors[`lines[${index}].${field.key}`])) || undefined">
+              <summary class="mb-8px cursor-pointer text-13px">材质与规格</summary>
+              <div class="grid grid-cols-2 gap-x-12px">
+                <NFormItem v-for="field in specs" :key="field.key" :label="field.label"
+                  :label-for="`plan-line-${index}-${field.key}`" :feedback="fieldErrors[`lines[${index}].${field.key}`]"
+                  :validation-status="fieldErrors[`lines[${index}].${field.key}`] ? 'error' : undefined">
+                  <NInput :value="line[field.key] ?? ''" :maxlength="field.limit"
+                    :input-props="{ id: `plan-line-${index}-${field.key}` }"
+                    @update:value="value => line[field.key] = value" />
+                </NFormItem>
+              </div>
+            </details>
+          </NCard>
+        </NForm>
+        <template v-else-if="detail && !detailLoading">
+          <NDescriptions :column="1" label-placement="left" bordered class="mb-16px">
+            <NDescriptionsItem label="状态">{{ statusLabels[detail.status] }}</NDescriptionsItem>
+            <NDescriptionsItem label="需求车间">{{ detail.department }}</NDescriptionsItem>
+            <NDescriptionsItem label="用途">{{ detail.purpose }}</NDescriptionsItem>
+            <NDescriptionsItem label="需求日期">{{ detail.neededOn }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="lastSubmission" label="提交时间（北京时间）">
+              {{ time.format(new Date(lastSubmission.submittedAt)) }}
+            </NDescriptionsItem>
+          </NDescriptions>
+          <h3 class="mb-10px font-600">{{ lastSubmission ? '本次提交明细' : '物料明细' }}</h3>
+          <NDataTable :columns="lineColumns" :data="detailLines" :row-key="row => row.planLineId!" :scroll-x="650" />
+        </template>
+        <template #footer>
+          <NSpace>
+            <NButton :disabled="Boolean(action)" @click="drawer = false">关闭</NButton>
+            <NButton v-if="editing && !detailLoading" attr-type="submit" form="plan-draft" :loading="action === 'save'"
+              :disabled="Boolean(action) && action !== 'save'">保存草稿</NButton>
+            <NButton v-if="editing && detail" type="primary" :loading="action === 'submit'"
+              :disabled="changed || (Boolean(action) && action !== 'submit')" @click="submit">提交审核</NButton>
+          </NSpace>
+        </template>
+      </NDrawerContent>
+    </NDrawer>
+  </section>
+</template>

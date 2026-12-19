@@ -226,7 +226,8 @@
     "iframe-page": "外链页面",
     "home": "工控机总览",
     "work-orders": "工单列表",
-    "suppliers": "供应商管理"
+    "suppliers": "供应商管理",
+    "purchase-plans": "采购计划"
   },
   "page": {
     "login": {

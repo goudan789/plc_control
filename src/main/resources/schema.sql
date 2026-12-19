@@ -40,6 +40,52 @@ CREATE TABLE IF NOT EXISTS host (
     last_heartbeat DATETIME(6)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS purchase_plan (
+    id CHAR(36) PRIMARY KEY,
+    number VARCHAR(32) NOT NULL UNIQUE,
+    department VARCHAR(120) NOT NULL,
+    purpose VARCHAR(500) NOT NULL,
+    needed_on DATE NOT NULL,
+    status VARCHAR(24) NOT NULL,
+    version BIGINT NOT NULL,
+    created_by CHAR(36) NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    updated_by CHAR(36) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    INDEX purchase_plan_queue (status, created_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS purchase_plan_line (
+    id CHAR(36) PRIMARY KEY,
+    plan_id CHAR(36) NOT NULL,
+    position INT NOT NULL,
+    material_code VARCHAR(64) NOT NULL,
+    material_name VARCHAR(120) NOT NULL,
+    unit VARCHAR(20) NOT NULL,
+    quantity DECIMAL(15,3) NOT NULL,
+    material VARCHAR(80),
+    grade VARCHAR(80),
+    width_mm DECIMAL(15,3),
+    thickness_mm DECIMAL(15,3),
+    width_tolerance_mm DECIMAL(15,3),
+    thickness_tolerance_mm DECIMAL(15,3),
+    UNIQUE (plan_id, position),
+    FOREIGN KEY (plan_id) REFERENCES purchase_plan(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS purchase_plan_submission (
+    plan_id CHAR(36) NOT NULL,
+    submitted_by CHAR(36) NOT NULL,
+    request_id CHAR(36) NOT NULL,
+    requested_version BIGINT NOT NULL,
+    submitted_version BIGINT NOT NULL,
+    submitted_at DATETIME(6) NOT NULL,
+    snapshot JSON NOT NULL,
+    PRIMARY KEY (plan_id, submitted_by, request_id),
+    UNIQUE (plan_id, submitted_version),
+    FOREIGN KEY (plan_id) REFERENCES purchase_plan(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS ingest_session (
     host_id CHAR(36) PRIMARY KEY,
     session_id CHAR(36) NOT NULL UNIQUE,

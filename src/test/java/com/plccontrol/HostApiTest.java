@@ -1176,6 +1176,104 @@ class HostApiTest {
         assertThat(request(HttpMethod.GET, filter, buyer, null, 200).path("items").get(0)).isEqualTo(created);
     }
 
+    @Test
+    void buyerEditsTwoMaterialLinesAndReviewerSeesTheSubmittedSnapshot() {
+        String buyer = login("buyer");
+        String department = "轧钢-" + UUID.randomUUID();
+        String path = "/purchase/plans";
+        var created = request(HttpMethod.POST, path, buyer, purchasePlan(department, "12.500"), 201);
+        assertThat(created.path("status").asText()).isEqualTo("DRAFT");
+        assertThat(created.path("number").asText()).startsWith("CG-");
+        assertThat(created.path("lines")).hasSize(2);
+        String detailPath = path + "/" + created.path("planId").asText();
+        String firstLine = created.at("/lines/0/planLineId").asText();
+        var edit = purchasePlan(department, "25.125");
+        var line = new java.util.HashMap<>(Map.of("materialCode", "COIL-01", "materialName", "冷轧卷",
+                "unit", "T", "quantity", "25.125", "widthMm", "1250.000", "planLineId", firstLine));
+        edit.put("lines", List.of(line, Map.of("materialCode", "COIL-02", "materialName", "热轧卷", "unit", "T", "quantity", "3")));
+        edit.put("version", 1);
+        var edited = request(HttpMethod.PUT, detailPath, buyer, edit, 200);
+        assertThat(edited.at("/lines/0/planLineId").asText()).isEqualTo(firstLine);
+        assertThat(edited.at("/lines/0/quantity").asText()).isEqualTo("25.125");
+        assertThat(edited.path("version").asInt()).isEqualTo(2);
+
+        var submit = Map.of("version", 2, "requestId", UUID.randomUUID());
+        var submitted = request(HttpMethod.POST, detailPath + "/submit", buyer, submit, 200);
+        assertThat(submitted.path("status").asText()).isEqualTo("PENDING_REVIEW");
+        assertThat(submitted.at("/submissions/0/snapshot/lines/0/quantity").asText()).isEqualTo("25.125");
+        assertThat(submitted.at("/submissions/0/snapshot/lines/1/materialCode").asText()).isEqualTo("COIL-02");
+        assertThat(request(HttpMethod.POST, detailPath + "/submit", buyer, submit, 200)).isEqualTo(submitted);
+        assertThat(request(HttpMethod.POST, detailPath + "/submit", buyer,
+                Map.of("version", 3, "requestId", submit.get("requestId")), 409).path("code").asText())
+                .isEqualTo("IDEMPOTENCY_KEY_REUSED");
+        edit.put("version", 3);
+        request(HttpMethod.PUT, detailPath, buyer, edit, 409);
+
+        var reviewer = login("reviewer");
+        var queue = request(HttpMethod.GET, path + "?status=PENDING_REVIEW&keyword=" + created.path("number").asText(),
+                reviewer, null, 200);
+        assertThat(queue.path("total").asInt()).isEqualTo(1);
+        assertThat(queue.at("/items/0/planId").asText()).isEqualTo(created.path("planId").asText());
+        assertThat(request(HttpMethod.GET, detailPath, reviewer, null, 200)).isEqualTo(submitted);
+    }
+
+    @Test
+    void invalidPurchasePlanInputDoesNotReplaceDraftAndRolesAreEnforced() {
+        String buyer = login("buyer");
+        var input = purchasePlan("材料车间", "2.125");
+        String path = "/purchase/plans";
+        var draft = request(HttpMethod.POST, path, buyer, input, 201);
+        String detail = path + "/" + draft.path("planId").asText();
+        for (String quantity : List.of("0", "-1", "1.0001")) {
+            var invalid = purchasePlan("材料车间", quantity);
+            invalid.put("version", 1);
+            assertThat(request(HttpMethod.PUT, detail, buyer, invalid, 400).path("fields").has("lines[0].quantity")).isTrue();
+        }
+        input.put("version", 1);
+        input.put("neededOn", "2026-02-30");
+        assertThat(request(HttpMethod.PUT, detail, buyer, input, 400).path("fields").has("neededOn")).isTrue();
+        input.put("neededOn", "2027-01-15");
+        input.put("lines", List.of());
+        assertThat(request(HttpMethod.PUT, detail, buyer, input, 400).path("fields").has("lines")).isTrue();
+        var reviewer = login("reviewer");
+        request(HttpMethod.POST, path, reviewer, Map.of(), 403);
+        request(HttpMethod.PUT, detail, reviewer, input, 403);
+        request(HttpMethod.POST, detail + "/submit", reviewer, Map.of("version", 1, "requestId", UUID.randomUUID()), 403);
+        request(HttpMethod.GET, path, login("admin"), null, 403);
+        request(HttpMethod.GET, path, null, null, 401);
+        assertThat(request(HttpMethod.GET, detail, buyer, null, 200)).isEqualTo(draft);
+    }
+
+    @Test
+    void purchasePlanSubmissionCommitsAtMostOneSnapshotFromTheSameVersion() throws Exception {
+        String buyer = login("buyer");
+        var draft = request(HttpMethod.POST, "/purchase/plans", buyer, purchasePlan("竞争验收车间", "4"), 201);
+        String path = "/api/v1/purchase/plans/" + draft.path("planId").asText();
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var barrier = new CyclicBarrier(2);
+            var first = pool.submit(() -> postTogether(client.getRootUri() + path + "/submit", buyer,
+                    Map.of("version", 1, "requestId", UUID.randomUUID()), barrier));
+            var second = pool.submit(() -> postTogether(client.getRootUri() + path + "/submit", buyer,
+                    Map.of("version", 1, "requestId", UUID.randomUUID()), barrier));
+            assertThat(List.of(first.get(10, TimeUnit.SECONDS).getStatusCode().value(),
+                    second.get(10, TimeUnit.SECONDS).getStatusCode().value())).containsExactlyInAnyOrder(200, 409);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(request(HttpMethod.GET, path.substring("/api/v1".length()), buyer, null, 200).path("submissions")).hasSize(1);
+    }
+
+    private Map<String, Object> purchasePlan(String department, String quantity) {
+        var body = new java.util.HashMap<String, Object>();
+        body.put("department", department);
+        body.put("purpose", "下一班补充原材料");
+        body.put("neededOn", "2027-01-15");
+        body.put("lines", List.of(Map.of("materialCode", "COIL-01", "materialName", "冷轧卷", "unit", "T", "quantity", quantity),
+                Map.of("materialCode", "COIL-02", "materialName", "热轧卷", "unit", "T", "quantity", "3")));
+        return body;
+    }
+
     @Autowired TestRestTemplate client;
     @Autowired Environment environment;
 

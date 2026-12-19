@@ -1,0 +1,46 @@
+package com.plccontrol;
+
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.web.method.HandlerMethod;
+import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+
+import java.util.Set;
+
+@Configuration(proxyBeanMethods = false)
+class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
+    static final String ACTOR = "purchaseActor";
+    private static final Set<String> VIEWERS = Set.of(Access.PURCHASE_BUYER, Access.PURCHASE_REVIEWER, Access.PURCHASE_RECEIVER);
+    private final Access access;
+
+    PurchaseAccess(Access access) {
+        this.access = access;
+    }
+
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        registry.addInterceptor(this).addPathPatterns("/api/v1/purchase/suppliers/**", "/api/v1/purchase/plans/**");
+    }
+
+    @Override
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        if (!(handler instanceof HandlerMethod method)) return true;
+        var endpoint = method.getBeanType();
+        if (!Suppliers.class.isAssignableFrom(endpoint) && !PurchasePlans.class.isAssignableFrom(endpoint)) return true;
+        var principal = access.principal(request.getHeader(HttpHeaders.AUTHORIZATION));
+        boolean read = HttpMethod.GET.matches(request.getMethod()) || HttpMethod.HEAD.matches(request.getMethod());
+        if (read && !VIEWERS.contains(principal.userRole())) {
+            throw new ApiError(403, "FORBIDDEN", "仅采购角色可查看采购记录");
+        }
+        if (!read && !Access.PURCHASE_BUYER.equals(principal.userRole())) {
+            throw new ApiError(403, "FORBIDDEN", "仅采购员可维护采购记录");
+        }
+        request.setAttribute(ACTOR, principal.userId());
+        return true;
+    }
+}

@@ -1,8 +1,6 @@
 package com.plccontrol;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Validator;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -10,18 +8,11 @@ import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 import org.springframework.dao.DuplicateKeyException;
-import org.springframework.context.annotation.Configuration;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.method.HandlerMethod;
-import org.springframework.web.servlet.HandlerInterceptor;
-import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
-import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 import java.util.List;
 import java.util.Locale;
@@ -94,7 +85,7 @@ class Suppliers {
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     @Transactional
-    Supplier create(@RequestAttribute(SupplierAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+    Supplier create(@RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
         Input input = readInput(body);
         if (input.version() != null) throw ApiError.field("version", "登记供应商时无需填写版本");
         if (input.active() != null) throw ApiError.field("active", "新登记的供应商默认启用");
@@ -114,7 +105,7 @@ class Suppliers {
 
     @PutMapping("/{supplierId}")
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    Supplier update(@RequestAttribute(SupplierAccess.ACTOR) String actor, @PathVariable UUID supplierId,
+    Supplier update(@RequestAttribute(PurchaseAccess.ACTOR) String actor, @PathVariable UUID supplierId,
                     @RequestBody JsonNode body) {
         Input input = readInput(body);
         if (input.version() == null) throw ApiError.field("version", "请填写当前档案版本");
@@ -191,7 +182,7 @@ class Suppliers {
         return new ApiError(409, "CODE_EXISTS", "供应商编码已登记").with("fields", Map.of("code", "该编码已被使用"));
     }
 
-    private static String clean(String value) {
+    static String clean(String value) {
         if (value == null) return null;
         int start = 0;
         int end = value.length();
@@ -202,39 +193,5 @@ class Suppliers {
 
     private static boolean isSpace(char character) {
         return Character.isWhitespace(character) || Character.isSpaceChar(character) || character == '\uFEFF';
-    }
-}
-
-@Configuration(proxyBeanMethods = false)
-class SupplierAccess implements WebMvcConfigurer {
-    static final String ACTOR = "purchaseSupplierActor";
-    private static final Set<String> VIEWERS = Set.of(Access.PURCHASE_BUYER, Access.PURCHASE_REVIEWER,
-            Access.PURCHASE_RECEIVER);
-    private final Access access;
-
-    SupplierAccess(Access access) {
-        this.access = access;
-    }
-
-    @Override
-    public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(new HandlerInterceptor() {
-            @Override
-            public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
-                if (!(handler instanceof HandlerMethod method) || !Suppliers.class.isAssignableFrom(method.getBeanType())) {
-                    return true;
-                }
-                var principal = access.principal(request.getHeader(HttpHeaders.AUTHORIZATION));
-                boolean read = HttpMethod.GET.matches(request.getMethod()) || HttpMethod.HEAD.matches(request.getMethod());
-                if (read && !VIEWERS.contains(principal.userRole())) {
-                    throw new ApiError(403, "FORBIDDEN", "仅采购角色可查看供应商档案");
-                }
-                if (!read && !Access.PURCHASE_BUYER.equals(principal.userRole())) {
-                    throw new ApiError(403, "FORBIDDEN", "仅采购员可维护供应商档案");
-                }
-                request.setAttribute(ACTOR, principal.userId());
-                return true;
-            }
-        }).addPathPatterns("/api/v1/purchase/suppliers", "/api/v1/purchase/suppliers/*");
     }
 }

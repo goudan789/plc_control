@@ -226,7 +226,8 @@
     "iframe-page": "Iframe",
     "home": "Host Overview",
     "work-orders": "Work orders",
-    "suppliers": "Suppliers"
+    "suppliers": "Suppliers",
+    "purchase-plans": "Purchase plans"
   },
   "page": {
     "login": {

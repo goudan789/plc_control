@@ -52,6 +52,11 @@ export function setupElegantRouter() {
         meta.icon = 'mdi:domain';
         meta.order = 3;
       }
+      if (routeName === 'purchase-plans') {
+        meta.roles = [...purchaseRoles];
+        meta.icon = 'mdi:clipboard-text-outline';
+        meta.order = 4;
+      }
       return meta;
     }
   });

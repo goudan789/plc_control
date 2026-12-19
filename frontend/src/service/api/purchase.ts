@@ -48,3 +48,74 @@ export function createSupplier(data: SupplierInput) {
 export function updateSupplier(id: string, data: SupplierInput & { active: boolean; version: number }) {
   return request<Supplier>({ url: `${suppliersUrl}/${encodeURIComponent(id)}`, method: 'put', data });
 }
+
+export type PurchasePlanStatus = 'DRAFT' | 'PENDING_REVIEW';
+
+export interface PurchasePlanLineInput {
+  planLineId?: string;
+  materialCode: string;
+  materialName: string;
+  unit: string;
+  quantity: string;
+  material?: string | null;
+  grade?: string | null;
+  widthMm?: string | null;
+  thicknessMm?: string | null;
+  widthToleranceMm?: string | null;
+  thicknessToleranceMm?: string | null;
+}
+
+export interface PurchasePlanDraft {
+  department: string;
+  purpose: string;
+  neededOn: string;
+  lines: PurchasePlanLineInput[];
+}
+
+export interface PurchasePlanHeader extends Omit<PurchasePlanDraft, 'lines'> {
+  planId: string;
+  number: string;
+  status: PurchasePlanStatus;
+  version: number;
+}
+
+export interface PlanSubmission {
+  requestId: string;
+  submittedBy: string;
+  submittedAt: string;
+  snapshot: { plan: PurchasePlanHeader; lines: PurchasePlanLineInput[] };
+}
+
+export interface PurchasePlanDetail extends PurchasePlanHeader {
+  lines: PurchasePlanLineInput[];
+  submissions: PlanSubmission[];
+}
+
+export interface PurchasePlanFilters {
+  keyword?: string;
+  status?: PurchasePlanStatus;
+  department?: string;
+}
+
+const plansUrl = '/purchase/plans';
+const planUrl = (id: string) => `${plansUrl}/${encodeURIComponent(id)}`;
+
+export function fetchPurchasePlans(params: PurchasePlanFilters & { page: number; size: number }, signal: AbortSignal) {
+  return request<{ items: PurchasePlanHeader[]; page: number; size: number; total: number }>({ url: plansUrl, params, signal });
+}
+
+export function fetchPurchasePlan(id: string, signal: AbortSignal) {
+  return request<PurchasePlanDetail>({ url: planUrl(id), signal });
+}
+
+export function createPurchasePlan(data: PurchasePlanDraft) {
+  return request<PurchasePlanDetail>({ url: plansUrl, method: 'post', data });
+}
+
+export function updatePurchasePlan(id: string, data: PurchasePlanDraft & { version: number }) {
+  return request<PurchasePlanDetail>({ url: planUrl(id), method: 'put', data });
+}
+
+export function submitPurchasePlan(id: string, data: { version: number; requestId: string }) {
+  return request<PurchasePlanDetail>({ url: `${planUrl(id)}/submit`, method: 'post', data });
+}
