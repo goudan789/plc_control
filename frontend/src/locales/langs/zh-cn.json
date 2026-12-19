@@ -228,7 +228,8 @@
     "work-orders": "工单列表",
     "suppliers": "供应商管理",
     "purchase-plans": "采购计划",
-    "purchase-reviews": "采购审核"
+    "purchase-reviews": "采购审核",
+    "purchase-contracts": "采购合同"
   },
   "page": {
     "login": {

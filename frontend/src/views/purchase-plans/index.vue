@@ -2,6 +2,7 @@
 import { computed, h, onMounted, onUnmounted, ref } from 'vue';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
+import { useRoute } from 'vue-router';
 import { purchaseBuyer, purchaseReviewer } from '@/constants/access';
 import {
   createPurchasePlan, fetchPurchasePlan, fetchPurchasePlans, reviewPurchasePlan, submitPurchasePlan, updatePurchasePlan
@@ -14,6 +15,7 @@ import { useAuthStore } from '@/store/modules/auth';
 
 const props = defineProps<{ reviewEntry?: boolean }>();
 const auth = useAuthStore();
+const route = useRoute();
 const isBuyer = computed(() => auth.userInfo.roles.includes(purchaseBuyer));
 const isReviewer = computed(() => auth.userInfo.roles.includes(purchaseReviewer));
 const pageSize = 20;
@@ -64,6 +66,13 @@ const rounds = computed(() => {
   })) ?? [];
 });
 const detailLines = computed(() => detail.value?.lines ?? []);
+const signingLines = computed(() => {
+  const commitments = new Map(detail.value?.lineCommitments.map(item => [item.planLineId, item]));
+  return detailLines.value.flatMap(line => {
+    const commitment = commitments.get(line.planLineId);
+    return commitment ? [{ line, commitment }] : [];
+  });
+});
 const lineHeading = computed(() => {
   if (detail.value?.status === 'PENDING_REVIEW') return '本次提交明细';
   if (detail.value?.status === 'APPROVED') return '通过的物料明细';
@@ -330,7 +339,10 @@ async function review(decision: PurchasePlanDecision) {
   }
 }
 
-onMounted(loadList);
+onMounted(() => {
+  void loadList();
+  if (typeof route.query.id === 'string') void showPlan(route.query.id);
+});
 onUnmounted(() => {
   listRequest?.abort();
   detailRequest?.abort();
@@ -448,6 +460,25 @@ onUnmounted(() => {
           <NDataTable :columns="lineColumns" :data="detailLines" :row-key="row => row.planLineId" :scroll-x="650" />
         </template>
         <NAlert v-if="viewingOwnSubmission" type="info" class="mt-16px">本轮由你提交，请由另一位审核员处理。</NAlert>
+        <section v-if="detail?.status === 'APPROVED' && !detailLoading" class="mt-20px" aria-label="合同签约进度">
+          <div class="mb-8px flex flex-wrap items-center justify-between gap-8px">
+            <h3 class="font-600">合同签约进度</h3>
+            <RouterLink class="text-primary" :to="{ path: '/purchase-contracts', query: { planId: detail.planId } }">
+              查看关联采购合同
+            </RouterLink>
+          </div>
+          <NCard v-for="{ line, commitment } in signingLines" :key="line.planLineId" size="small" class="mb-8px" :title="line.materialName">
+            <p>需求 {{ commitment.demandQuantity }} · 已签 {{ commitment.signedQuantity }} · 可签 {{ commitment.availableQuantity }} {{ line.unit }}</p>
+            <ul v-if="commitment.contracts.length" class="mt-8px grid gap-6px">
+              <li v-for="link in commitment.contracts" :key="link.contractLineId" class="flex flex-wrap gap-8px">
+                <RouterLink class="text-primary" :to="{ path: '/purchase-contracts', query: { id: link.contractId } }">
+                  {{ link.contractNumber }}
+                </RouterLink>
+                <span>{{ link.supplierName }} · {{ link.status === 'ACTIVE' ? '执行中' : '草稿' }} · 分配 {{ link.quantity }} {{ line.unit }}</span>
+              </li>
+            </ul>
+          </NCard>
+        </section>
         <section v-if="rounds.length && !detailLoading" class="mt-20px" aria-labelledby="purchase-review-history">
           <h3 id="purchase-review-history" class="mb-8px font-600">提交与审核历史</h3>
           <NCollapse>

@@ -23,6 +23,7 @@ declare module "@elegant-router/types" {
     "home": "/home";
     "iframe-page": "/iframe-page/:url";
     "login": "/login/:module(pwd-login|code-login|register|reset-pwd|bind-wechat)?";
+    "purchase-contracts": "/purchase-contracts";
     "purchase-plans": "/purchase-plans";
     "purchase-reviews": "/purchase-reviews";
     "suppliers": "/suppliers";
@@ -64,6 +65,7 @@ declare module "@elegant-router/types" {
     | "home"
     | "iframe-page"
     | "login"
+    | "purchase-contracts"
     | "purchase-plans"
     | "purchase-reviews"
     | "suppliers"
@@ -90,6 +92,7 @@ declare module "@elegant-router/types" {
     | "iframe-page"
     | "login"
     | "home"
+    | "purchase-contracts"
     | "purchase-plans"
     | "purchase-reviews"
     | "suppliers"

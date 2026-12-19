@@ -45,10 +45,12 @@ class PurchasePlans {
 
     private final JdbcClient db;
     private final ObjectMapper json;
+    private final ContractAllocations contractAllocations;
 
-    PurchasePlans(JdbcClient db, ObjectMapper json) {
+    PurchasePlans(JdbcClient db, ObjectMapper json, ContractAllocations contractAllocations) {
         this.db = db;
         this.json = json;
+        this.contractAllocations = contractAllocations;
     }
 
     enum Status { DRAFT, PENDING_REVIEW, APPROVED, REJECTED }
@@ -74,11 +76,13 @@ class PurchasePlans {
                   Instant reviewedAt, Decision decision, String reason) {}
     record Detail(String planId, String number, String department, String purpose, LocalDate neededOn, Status status,
                   long version, List<Line> lines, List<Submission> submissions, List<Review> reviews,
-                  Snapshot approvedSnapshot) {
-        Detail(Snapshot data, List<Submission> submissions, List<Review> reviews) {
+                  Snapshot approvedSnapshot, List<ContractAllocations.Commitment> lineCommitments) {
+        Detail(Snapshot data, List<Submission> submissions, List<Review> reviews,
+               List<ContractAllocations.Commitment> lineCommitments) {
             this(data.plan().planId(), data.plan().number(), data.plan().department(), data.plan().purpose(),
                     data.plan().neededOn(), data.plan().status(), data.plan().version(), data.lines(), submissions, reviews,
-                    data.plan().status() == Status.APPROVED ? submissions.get(submissions.size() - 1).snapshot() : null);
+                    data.plan().status() == Status.APPROVED ? submissions.get(submissions.size() - 1).snapshot() : null,
+                    lineCommitments);
         }
     }
     record Page(List<Header> items, int page, int size, long total) {}
@@ -107,7 +111,7 @@ class PurchasePlans {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Detail get(@PathVariable UUID planId) {
         var header = header(planId.toString(), false);
-        return detail(snapshot(header));
+        return detail(snapshot(header), true);
     }
 
     @PostMapping
@@ -123,7 +127,7 @@ class PurchasePlans {
                 VALUES (?, ?, ?, ?, ?, 'DRAFT', 1, ?, UTC_TIMESTAMP(6), ?, UTC_TIMESTAMP(6))
                 """).params(id, number, input.department(), input.purpose(), input.neededOn(), actor, actor).update();
         saveLines(id, input.lines());
-        return new Detail(snapshot(header(id, false)), List.of(), List.of());
+        return new Detail(snapshot(header(id, false)), List.of(), List.of(), List.of());
     }
 
     @PutMapping("/{planId}")
@@ -216,13 +220,19 @@ class PurchasePlans {
     }
 
     private Detail detail(Snapshot data) {
+        return detail(data, false);
+    }
+
+    private Detail detail(Snapshot data, boolean current) {
         String id = data.plan().planId();
         long version = data.plan().version();
         var submitted = db.sql(SUBMISSIONS + " AND s.submitted_version <= :version ORDER BY s.submitted_version")
                 .param("id", id).param("version", version).query(this::mapSubmission).list();
         var reviewed = db.sql(REVIEWS + " AND r.submitted_version < :version ORDER BY r.submitted_version")
                 .param("id", id).param("version", version).query(this::mapReview).list();
-        return new Detail(data, submitted, reviewed);
+        // Approval replay describes the original decision. Later contracts belong to the current detail only.
+        var commitments = data.plan().status() == Status.APPROVED ? contractAllocations.commitments(data.lines(), current) : List.<ContractAllocations.Commitment>of();
+        return new Detail(data, submitted, reviewed, commitments);
     }
 
     private Optional<Submission> submission(String id, String actor, String requestId) {

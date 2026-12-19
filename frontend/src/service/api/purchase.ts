@@ -113,6 +113,23 @@ export interface PurchasePlanDetail extends PurchasePlanHeader {
   submissions: PlanSubmission[];
   reviews: PlanReview[];
   approvedSnapshot: PurchasePlanSnapshot | null;
+  lineCommitments: PlanCommitment[];
+}
+
+export interface PlanCommitment {
+  planLineId: string;
+  demandQuantity: string;
+  signedQuantity: string;
+  availableQuantity: string;
+  contracts: {
+    planLineId: string;
+    contractId: string;
+    contractLineId: string;
+    contractNumber: string;
+    supplierName: string;
+    status: PurchaseContractStatus;
+    quantity: string;
+  }[];
 }
 
 export interface PurchasePlanFilters {
@@ -148,4 +165,86 @@ export function reviewPurchasePlan(id: string, data: {
   version: number; requestId: string; decision: PurchasePlanDecision; reason?: string;
 }) {
   return request<PurchasePlanDetail>({ url: `${planUrl(id)}/review`, method: 'post', data });
+}
+
+export type PurchaseContractStatus = 'DRAFT' | 'ACTIVE';
+
+export interface ContractAllocationInput {
+  planLineId: string;
+  quantity: string;
+  coilCount?: number;
+}
+
+export interface ContractLineInput {
+  contractLineId?: string;
+  quantity: string;
+  allocations: ContractAllocationInput[];
+}
+
+export interface ContractDraftInput {
+  number: string;
+  supplierId: string;
+  signedOn: string;
+  lines: ContractLineInput[];
+}
+
+export interface ContractHeader extends Omit<ContractDraftInput, 'lines'> {
+  contractId: string;
+  supplierName: string;
+  supplierCode: string;
+  status: PurchaseContractStatus;
+  version: number;
+  activatedBy: string | null;
+  activatedAt: string | null;
+}
+
+export interface ContractAllocation extends Omit<ContractAllocationInput, 'coilCount'> {
+  planId: string;
+  planNumber: string;
+  department: string;
+  availableQuantity: string;
+  coilCount: number | null;
+}
+
+export interface ContractLine extends Omit<ContractLineInput, 'contractLineId' | 'allocations'> {
+  contractLineId: string;
+  product: {
+    materialName: string;
+    specification: Omit<PurchasePlanLineInput, 'planLineId' | 'materialName' | 'quantity'>;
+  };
+  allocations: ContractAllocation[];
+}
+
+export interface ContractDetail extends ContractHeader {
+  lines: ContractLine[];
+}
+
+export interface ContractFilters {
+  keyword?: string;
+  status?: PurchaseContractStatus;
+  supplierId?: string;
+  planId?: string;
+}
+
+const contractsUrl = '/purchase/contracts';
+const contractUrl = (id: string) => `${contractsUrl}/${encodeURIComponent(id)}`;
+
+export function fetchPurchaseContracts(params: ContractFilters & { page: number; size: number }, signal: AbortSignal) {
+  return request<{ items: ContractHeader[]; page: number; size: number; total: number }>({ url: contractsUrl, params, signal });
+}
+
+export function fetchPurchaseContract(id: string, signal: AbortSignal) {
+  return request<ContractDetail>({ url: contractUrl(id), signal });
+}
+
+export function createPurchaseContract(data: ContractDraftInput) {
+  return request<ContractDetail>({ url: contractsUrl, method: 'post', data });
+}
+
+export function updatePurchaseContract(id: string, data: ContractDraftInput & { version: number }) {
+  return request<ContractDetail>({ url: contractUrl(id), method: 'put', data });
+}
+
+export function activatePurchaseContract(id: string, data: { version: number; requestId: string }) {
+  return request<ContractDetail>({ url: `${contractUrl(id)}/activate`, method: 'post', data });
 }

@@ -1,0 +1,356 @@
+package com.plccontrol;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+
+import java.math.BigDecimal;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import static com.plccontrol.ContractAllocations.quantity;
+
+@RestController
+@RequestMapping(PurchaseContracts.API_PATH)
+class PurchaseContracts {
+    static final String API_PATH = "/api/v1/purchase/contracts";
+    private static final String HEADERS = """
+            SELECT c.id AS contract_id, c.number, c.supplier_id, s.code AS supplier_code, s.name AS supplier_name,
+                   c.signed_on, c.status, c.version, c.activated_by, c.activated_at
+            FROM purchase_contract c JOIN purchase_supplier s ON s.id = c.supplier_id
+            """;
+    private static final String FILTER = """
+            WHERE (:keyword IS NULL OR LOCATE(:keyword, c.number) > 0 OR LOCATE(:keyword, s.name) > 0)
+              AND (:status IS NULL OR c.status = :status) AND (:supplier IS NULL OR c.supplier_id = :supplier)
+              AND (:plan IS NULL OR EXISTS (
+                SELECT 1 FROM purchase_contract_line l
+                JOIN purchase_contract_allocation a ON a.contract_line_id = l.id
+                JOIN purchase_plan_line p ON p.id = a.plan_line_id
+                WHERE l.contract_id = c.id AND p.plan_id = :plan))
+            """;
+
+    private final JdbcClient db;
+    private final ObjectMapper json;
+    private final ContractAllocations allocations;
+
+    PurchaseContracts(JdbcClient db, ObjectMapper json, ContractAllocations allocations) {
+        this.db = db;
+        this.json = json;
+        this.allocations = allocations;
+    }
+
+    enum Status { DRAFT, ACTIVE }
+
+    record Header(String contractId, String number, String supplierId, String supplierCode, String supplierName,
+                  LocalDate signedOn, Status status, long version, String activatedBy, String activatedAt) {}
+    record Detail(String contractId, String number, String supplierId, String supplierCode, String supplierName,
+                  LocalDate signedOn, Status status, long version, String activatedBy, String activatedAt, List<Line> lines) {
+        Detail(Header header, List<Line> lines) {
+            this(header.contractId(), header.number(), header.supplierId(), header.supplierCode(), header.supplierName(),
+                    header.signedOn(), header.status(), header.version(), header.activatedBy(), header.activatedAt(), lines);
+        }
+    }
+    record Page(List<Header> items, int page, int size, long total) {}
+    record Product(String materialName, ContractAllocations.Specification specification) {}
+    record Line(String contractLineId, String quantity, Product product, List<Allocation> allocations) {}
+    record Allocation(String planLineId, String planId, String planNumber, String department,
+                      String quantity, Integer coilCount, String availableQuantity) {}
+    private record SavedLine(String id, BigDecimal quantity, String specification) {}
+    private record SavedAllocation(String contractLineId, String planLineId, BigDecimal quantity, Integer coilCount) {}
+    private record Activation(long requestedVersion, String responseSnapshot) {}
+
+    @GetMapping
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Page list(@RequestParam(required = false) String keyword, @RequestParam(required = false) Status status,
+              @RequestParam(required = false) UUID supplierId, @RequestParam(required = false) UUID planId,
+              @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
+        keyword = Suppliers.clean(keyword);
+        if (keyword != null && keyword.length() > 120) throw ApiError.field("keyword", "关键字最多 120 字符");
+        if (page < 1) throw ApiError.field("page", "页码必须大于零");
+        if (size < 1 || size > 100) throw ApiError.field("size", "每页条数须为 1 到 100");
+        var items = filters(HEADERS + FILTER + " ORDER BY c.signed_on DESC, c.id DESC LIMIT :size OFFSET :offset",
+                keyword, status, supplierId, planId).param("size", size).param("offset", (long) (page - 1) * size)
+                .query(this::mapHeader).list();
+        long total = filters("SELECT COUNT(*) FROM purchase_contract c JOIN purchase_supplier s ON s.id = c.supplier_id " + FILTER,
+                keyword, status, supplierId, planId).query(Long.class).single();
+        return new Page(items, page, size, total);
+    }
+
+    @GetMapping("/{contractId}")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Detail get(@PathVariable UUID contractId) {
+        return detail(header(contractId.toString()));
+    }
+
+    @PostMapping
+    @ResponseStatus(HttpStatus.CREATED)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail create(@RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+        var draft = ContractDraft.read(body, false);
+        var planIds = draft.planLineIds();
+        allocations.lockPlanLines(planIds);
+        requireActiveSupplier(lockSupplier(draft.supplierId()));
+        var products = products(draft.lines(), allocations.sources(planIds));
+        String id = UUID.randomUUID().toString();
+        try {
+            db.sql("""
+                    INSERT INTO purchase_contract(id, number, supplier_id, signed_on, status, version,
+                                                  created_by, created_at, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, 'DRAFT', 1, ?, UTC_TIMESTAMP(6), ?, UTC_TIMESTAMP(6))
+                    """).params(id, draft.number(), draft.supplierId(), draft.signedOn(), actor, actor).update();
+        } catch (DuplicateKeyException error) {
+            throw duplicateNumber();
+        }
+        saveLines(id, draft.lines(), products);
+        return detail(header(id));
+    }
+
+    @PutMapping("/{contractId}")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail edit(@PathVariable UUID contractId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+        var draft = ContractDraft.read(body, true);
+        String id = contractId.toString();
+        var observed = header(id);
+        var currentIds = planLineIds(id);
+        var lockIds = new HashSet<>(currentIds);
+        lockIds.addAll(draft.planLineIds());
+        allocations.lockPlanLines(lockIds);
+        boolean supplierActive = lockSupplier(draft.supplierId());
+        var current = lockContract(id);
+        requireDraft(current, draft.version());
+        if (current.version() != observed.version() || !lockIds.containsAll(planLineIds(id))) throw conflict(current);
+        requireActiveSupplier(supplierActive);
+        var products = products(draft.lines(), allocations.sources(draft.planLineIds()));
+        var oldLines = new HashSet<>(savedLines(id).stream().map(SavedLine::id).toList());
+        for (int index = 0; index < draft.lines().size(); index++) {
+            String lineId = draft.lines().get(index).contractLineId();
+            if (lineId != null && !oldLines.remove(lineId)) {
+                throw ApiError.field("lines[" + index + "].contractLineId", "合同明细不属于当前合同或已重复填写");
+            }
+        }
+        try {
+            db.sql("""
+                    UPDATE purchase_contract SET number = ?, supplier_id = ?, signed_on = ?, version = version + 1,
+                        updated_by = ?, updated_at = UTC_TIMESTAMP(6) WHERE id = ?
+                    """).params(draft.number(), draft.supplierId(), draft.signedOn(), actor, id).update();
+        } catch (DuplicateKeyException error) {
+            throw duplicateNumber();
+        }
+        db.sql("""
+                DELETE a FROM purchase_contract_allocation a JOIN purchase_contract_line l ON l.id = a.contract_line_id
+                WHERE l.contract_id = ?
+                """).param(id).update();
+        db.sql("DELETE FROM purchase_contract_line WHERE contract_id = ?").param(id).update();
+        saveLines(id, draft.lines(), products);
+        return detail(header(id));
+    }
+
+    @PostMapping("/{contractId}/activate")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail activate(@PathVariable UUID contractId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+        var input = PlanDraft.Submit.read(body);
+        String id = contractId.toString();
+        var observed = header(id);
+        var lockedIds = planLineIds(id);
+        allocations.lockPlanLines(lockedIds);
+        boolean supplierActive = lockSupplier(observed.supplierId());
+        var current = lockContract(id);
+        String requestId = input.requestId().toString();
+        var replay = db.sql("""
+                SELECT requested_version, response_snapshot FROM purchase_contract_activation
+                WHERE contract_id = ? AND actor_id = ? AND request_id = ?
+                """).params(id, actor, requestId).query(Activation.class).optional();
+        if (replay.isPresent()) {
+            var result = replay.get();
+            if (result.requestedVersion() != input.version()) {
+                throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "此请求号已用于另一合同版本");
+            }
+            return decode(result.responseSnapshot(), Detail.class);
+        }
+        requireDraft(current, input.version());
+        if (current.version() != observed.version() || !current.supplierId().equals(observed.supplierId())
+                || !lockedIds.equals(planLineIds(id))) throw conflict(current);
+        requireActiveSupplier(supplierActive);
+        requireCapacity(lockedIds, savedAllocations(id));
+        db.sql("""
+                UPDATE purchase_contract SET status = 'ACTIVE', version = version + 1, updated_by = ?,
+                    updated_at = UTC_TIMESTAMP(6), activated_by = ?, activated_at = UTC_TIMESTAMP(6) WHERE id = ?
+                """).params(actor, actor, id).update();
+        var activated = detail(header(id));
+        db.sql("""
+                INSERT INTO purchase_contract_activation(contract_id, actor_id, request_id, requested_version, response_snapshot)
+                VALUES (?, ?, ?, ?, ?)
+                """).params(id, actor, requestId, input.version(), encode(activated)).update();
+        return activated;
+    }
+
+    private void requireCapacity(List<String> ids, List<SavedAllocation> assigned) {
+        var sources = allocations.sources(ids);
+        var occupied = allocations.occupied(ids);
+        var totals = new LinkedHashMap<String, BigDecimal>();
+        assigned.forEach(row -> totals.merge(row.planLineId(), row.quantity(), BigDecimal::add));
+        for (var entry : totals.entrySet()) {
+            var source = sources.get(entry.getKey());
+            if (source == null || !"APPROVED".equals(source.status())) throw unapprovedPlan();
+            BigDecimal remaining = source.demand().subtract(occupied.getOrDefault(source.planLineId(), BigDecimal.ZERO));
+            if (entry.getValue().compareTo(remaining) > 0) {
+                throw new ApiError(409, "PURCHASE_PLAN_QUANTITY_CONFLICT", "计划可签约余量不足，请调整合同分配")
+                        .with("planLineId", source.planLineId()).with("planNumber", source.planNumber())
+                        .with("availableQuantity", quantity(remaining.max(BigDecimal.ZERO)));
+            }
+        }
+    }
+
+    private static List<Product> products(List<ContractDraft.Line> lines, Map<String, ContractAllocations.Source> sources) {
+        var products = new ArrayList<Product>(lines.size());
+        for (int index = 0; index < lines.size(); index++) {
+            var assigned = lines.get(index).allocations();
+            Product product = null;
+            for (int position = 0; position < assigned.size(); position++) {
+                var source = sources.get(assigned.get(position).planLineId());
+                String field = "lines[" + index + "].allocations[" + position + "].planLineId";
+                if (source == null) throw ApiError.field(field, "计划明细不存在");
+                if (!"APPROVED".equals(source.status())) throw unapprovedPlan().with("fields", Map.of(field, "计划尚未通过"));
+                if (product == null) {
+                    product = new Product(source.materialName(), source.specification());
+                } else if (!product.specification().equals(source.specification())) {
+                    throw ApiError.field(field, "同一合同明细的物料规格和计量单位必须一致");
+                }
+            }
+            products.add(product);
+        }
+        return products;
+    }
+
+    private void saveLines(String id, List<ContractDraft.Line> lines, List<Product> products) {
+        for (int index = 0; index < lines.size(); index++) {
+            var line = lines.get(index);
+            String lineId = line.contractLineId() == null ? UUID.randomUUID().toString() : line.contractLineId();
+            db.sql("""
+                    INSERT INTO purchase_contract_line(id, contract_id, position, quantity, specification) VALUES (?, ?, ?, ?, ?)
+                    """).params(lineId, id, index, line.quantity(), encode(products.get(index))).update();
+            for (int position = 0; position < line.allocations().size(); position++) {
+                var part = line.allocations().get(position);
+                db.sql("""
+                        INSERT INTO purchase_contract_allocation(contract_line_id, plan_line_id, quantity, coil_count, position)
+                        VALUES (?, ?, ?, ?, ?)
+                        """).params(lineId, part.planLineId(), part.quantity(), part.coilCount(), position).update();
+            }
+        }
+    }
+
+    private Detail detail(Header header) {
+        var saved = savedAllocations(header.contractId());
+        var planIds = saved.stream().map(SavedAllocation::planLineId).distinct().toList();
+        var sources = allocations.sources(planIds);
+        var occupied = allocations.occupied(planIds);
+        var linked = new LinkedHashMap<String, List<Allocation>>();
+        for (var part : saved) {
+            var source = sources.get(part.planLineId());
+            var available = source.demand().subtract(occupied.getOrDefault(part.planLineId(), BigDecimal.ZERO)).max(BigDecimal.ZERO);
+            linked.computeIfAbsent(part.contractLineId(), ignored -> new ArrayList<>()).add(new Allocation(
+                    part.planLineId(), source.planId(), source.planNumber(), source.department(), quantity(part.quantity()),
+                    part.coilCount(), quantity(available)));
+        }
+        var lines = savedLines(header.contractId()).stream().map(row -> new Line(row.id(), quantity(row.quantity()),
+                decode(row.specification(), Product.class), linked.getOrDefault(row.id(), List.of()))).toList();
+        return new Detail(header, lines);
+    }
+
+    private Header header(String id) {
+        return db.sql(HEADERS + " WHERE c.id = ?").param(id).query(this::mapHeader).optional()
+                .orElseThrow(() -> new ApiError(404, "NOT_FOUND", "未找到采购合同"));
+    }
+
+    private Header mapHeader(ResultSet row, int index) throws SQLException {
+        var activated = row.getObject("activated_at", LocalDateTime.class);
+        return new Header(row.getString("contract_id"), row.getString("number"), row.getString("supplier_id"),
+                row.getString("supplier_code"), row.getString("supplier_name"), row.getObject("signed_on", LocalDate.class),
+                Status.valueOf(row.getString("status")), row.getLong("version"), row.getString("activated_by"),
+                activated == null ? null : activated.toInstant(ZoneOffset.UTC).toString());
+    }
+
+    private Header lockContract(String id) {
+        db.sql("SELECT id FROM purchase_contract WHERE id = ? FOR UPDATE").param(id).query(String.class).single();
+        return header(id);
+    }
+
+    private boolean lockSupplier(String id) {
+        return db.sql("SELECT active FROM purchase_supplier WHERE id = ? FOR UPDATE").param(id).query(Boolean.class).optional()
+                .orElseThrow(() -> ApiError.field("supplierId", "供应商不存在"));
+    }
+
+    private List<SavedLine> savedLines(String id) {
+        return db.sql("SELECT id, quantity, specification FROM purchase_contract_line WHERE contract_id = ? ORDER BY position")
+                .param(id).query(SavedLine.class).list();
+    }
+
+    private List<SavedAllocation> savedAllocations(String id) {
+        return db.sql("""
+                SELECT a.contract_line_id, a.plan_line_id, a.quantity, a.coil_count
+                FROM purchase_contract_allocation a JOIN purchase_contract_line l ON l.id = a.contract_line_id
+                WHERE l.contract_id = ? ORDER BY l.position, a.position
+                """).param(id).query(SavedAllocation.class).list();
+    }
+
+    private List<String> planLineIds(String id) {
+        return savedAllocations(id).stream().map(SavedAllocation::planLineId).distinct().sorted().toList();
+    }
+
+    private JdbcClient.StatementSpec filters(String sql, String keyword, Status status, UUID supplierId, UUID planId) {
+        return db.sql(sql).param("keyword", keyword).param("status", status == null ? null : status.name())
+                .param("supplier", supplierId == null ? null : supplierId.toString()).param("plan", planId == null ? null : planId.toString());
+    }
+
+    private static void requireDraft(Header header, long version) {
+        if (header.status() != Status.DRAFT || header.version() != version) throw conflict(header);
+    }
+
+    private static void requireActiveSupplier(boolean active) {
+        if (!active) throw new ApiError(409, "PURCHASE_SUPPLIER_INACTIVE", "供应商已停用，不能签订新合同");
+    }
+
+    private static ApiError conflict(Header header) {
+        return new ApiError(409, "PURCHASE_CONTRACT_STATE_CONFLICT", "合同状态或版本已变化，请刷新后核对")
+                .with("currentVersion", header.version()).with("currentStatus", header.status());
+    }
+
+    private static ApiError unapprovedPlan() {
+        return new ApiError(409, "PURCHASE_PLAN_NOT_APPROVED", "合同只能关联已通过的采购计划");
+    }
+
+    private static ApiError duplicateNumber() {
+        return new ApiError(409, "CONTRACT_NUMBER_EXISTS", "合同编号已登记").with("fields", Map.of("number", "该编号已被使用"));
+    }
+
+    private String encode(Object value) {
+        try {
+            return json.writeValueAsString(value);
+        } catch (JsonProcessingException error) {
+            throw new IllegalStateException("Could not write purchase contract data", error);
+        }
+    }
+
+    private <T> T decode(String value, Class<T> type) {
+        try {
+            return json.readValue(value, type);
+        } catch (JsonProcessingException error) {
+            throw new IllegalStateException("Invalid stored purchase contract data", error);
+        }
+    }
+}

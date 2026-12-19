@@ -169,6 +169,7 @@ const routeMap: RouteMap = {
   "home": "/home",
   "iframe-page": "/iframe-page/:url",
   "login": "/login/:module(pwd-login|code-login|register|reset-pwd|bind-wechat)?",
+  "purchase-contracts": "/purchase-contracts",
   "purchase-plans": "/purchase-plans",
   "purchase-reviews": "/purchase-reviews",
   "suppliers": "/suppliers",

@@ -48,7 +48,7 @@ record PlanDraft(String department, String purpose, LocalDate neededOn, List<Lin
         Long version = readVersion(body, editing);
         String department = text(body, "department", "", 120, true);
         String purpose = text(body, "purpose", "", 500, true);
-        LocalDate neededOn = date(body);
+        LocalDate neededOn = date(body, "neededOn");
         var items = body.get("lines");
         if (items == null || !items.isArray() || items.isEmpty() || items.size() > 100) {
             throw ApiError.field("lines", "请填写 1 到 100 条物料明细");
@@ -70,7 +70,7 @@ record PlanDraft(String department, String purpose, LocalDate neededOn, List<Lin
         return new PlanDraft(department, purpose, neededOn, lines, version);
     }
 
-    private static void requireObject(JsonNode body, Set<String> fields, String prefix) {
+    static void requireObject(JsonNode body, Set<String> fields, String prefix) {
         if (!body.isObject()) {
             throw ApiError.field(prefix.isEmpty() ? "body" : prefix.substring(0, prefix.length() - 1), "须为 JSON 对象");
         }
@@ -79,7 +79,7 @@ record PlanDraft(String department, String purpose, LocalDate neededOn, List<Lin
         });
     }
 
-    private static String text(JsonNode body, String field, String prefix, int limit, boolean required) {
+    static String text(JsonNode body, String field, String prefix, int limit, boolean required) {
         var value = body.path(field);
         if (!value.isMissingNode() && !value.isNull() && !value.isTextual()) throw ApiError.field(prefix + field, "须为文本");
         String text = Suppliers.clean(value.textValue());
@@ -88,7 +88,7 @@ record PlanDraft(String department, String purpose, LocalDate neededOn, List<Lin
         return text;
     }
 
-    private static Long readVersion(JsonNode body, boolean required) {
+    static Long readVersion(JsonNode body, boolean required) {
         var value = body.path("version");
         if (!required && (value.isMissingNode() || value.isNull())) return null;
         if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < 1) {
@@ -97,7 +97,7 @@ record PlanDraft(String department, String purpose, LocalDate neededOn, List<Lin
         return value.longValue();
     }
 
-    private static UUID readId(JsonNode body, String field, String prefix, boolean required) {
+    static UUID readId(JsonNode body, String field, String prefix, boolean required) {
         String value = text(body, field, prefix, 36, required);
         if (value == null) return null;
         try {
@@ -109,18 +109,18 @@ record PlanDraft(String department, String purpose, LocalDate neededOn, List<Lin
         throw ApiError.field(prefix + field, "须为有效 UUID");
     }
 
-    private static LocalDate date(JsonNode body) {
-        String value = text(body, "neededOn", "", 10, true);
+    static LocalDate date(JsonNode body, String field) {
+        String value = text(body, field, "", 10, true);
         try {
             LocalDate date = LocalDate.parse(value);
             if (date.getYear() >= 1000 && date.toString().equals(value)) return date;
         } catch (DateTimeParseException ignored) {
             // A well-formed but nonexistent date is also a field error.
         }
-        throw ApiError.field("neededOn", "请填写有效日期，格式为 YYYY-MM-DD");
+        throw ApiError.field(field, "请填写有效日期，格式为 YYYY-MM-DD");
     }
 
-    private static BigDecimal decimal(JsonNode body, String field, String prefix, boolean required, boolean positive) {
+    static BigDecimal decimal(JsonNode body, String field, String prefix, boolean required, boolean positive) {
         var value = body.path(field);
         if (!required && (value.isMissingNode() || value.isNull())) return null;
         String decimal = value.isTextual() ? value.textValue() : !required && value.isNumber() ? value.asText() : "";

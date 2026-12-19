@@ -99,6 +99,55 @@ CREATE TABLE IF NOT EXISTS purchase_plan_review (
     FOREIGN KEY (plan_id, submitted_version) REFERENCES purchase_plan_submission(plan_id, submitted_version)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS purchase_contract (
+    id CHAR(36) PRIMARY KEY,
+    number VARCHAR(32) NOT NULL UNIQUE,
+    supplier_id CHAR(36) NOT NULL,
+    signed_on DATE NOT NULL,
+    status VARCHAR(24) NOT NULL,
+    version BIGINT NOT NULL,
+    created_by CHAR(36) NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    updated_by CHAR(36) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    activated_by CHAR(36),
+    activated_at DATETIME(6),
+    FOREIGN KEY (supplier_id) REFERENCES purchase_supplier(id),
+    INDEX (status, signed_on, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS purchase_contract_line (
+    id CHAR(36) PRIMARY KEY,
+    contract_id CHAR(36) NOT NULL,
+    position INT NOT NULL,
+    quantity DECIMAL(15,3) NOT NULL,
+    specification JSON NOT NULL,
+    UNIQUE (contract_id, position),
+    FOREIGN KEY (contract_id) REFERENCES purchase_contract(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS purchase_contract_allocation (
+    contract_line_id CHAR(36) NOT NULL,
+    plan_line_id CHAR(36) NOT NULL,
+    quantity DECIMAL(15,3) NOT NULL,
+    coil_count INT,
+    position INT NOT NULL,
+    PRIMARY KEY (contract_line_id, plan_line_id),
+    UNIQUE (contract_line_id, position),
+    INDEX (plan_line_id, contract_line_id),
+    FOREIGN KEY (contract_line_id) REFERENCES purchase_contract_line(id),
+    FOREIGN KEY (plan_line_id) REFERENCES purchase_plan_line(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS purchase_contract_activation (
+    contract_id CHAR(36) PRIMARY KEY,
+    actor_id CHAR(36) NOT NULL,
+    request_id CHAR(36) NOT NULL,
+    requested_version BIGINT NOT NULL,
+    response_snapshot JSON NOT NULL,
+    FOREIGN KEY (contract_id) REFERENCES purchase_contract(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS ingest_session (
     host_id CHAR(36) PRIMARY KEY,
     session_id CHAR(36) NOT NULL UNIQUE,

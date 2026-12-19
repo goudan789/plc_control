@@ -1377,6 +1377,158 @@ class HostApiTest {
         }
     }
 
+    @Test
+    void contractsSplitAndCombineApprovedQuantitiesAcrossSuppliers() {
+        String buyer = login("buyer");
+        String reviewer = login("reviewer");
+        String supplier = contractSupplier(buyer);
+        String otherSupplier = contractSupplier(buyer);
+        var large = approvedContractPlan(buyer, reviewer, "1000");
+        String largeLine = large.at("/lines/0/planLineId").asText();
+        var first = contractDraft(buyer, supplier, "600", List.of(allocation(largeLine, "600")));
+        var second = contractDraft(buyer, otherSupplier, "400", List.of(allocation(largeLine, "400")));
+        assertThat(readContractPlan(buyer, large).at("/lineCommitments/0/availableQuantity").asText()).isEqualTo("1000.000");
+        var created = activateContract(buyer, first, 200);
+        activateContract(buyer, second, 200);
+        assertThat(created.at("/lines/0/allocations/0/planNumber").asText()).isEqualTo(large.path("number").asText());
+        var linked = readContractPlan(buyer, large).at("/lineCommitments/0");
+        assertThat(linked.path("contracts")).hasSize(2);
+        assertThat(linked.path("signedQuantity").asText()).isEqualTo("1000.000");
+        assertThat(linked.path("availableQuantity").asText()).isEqualTo("0.000");
+
+        var left = approvedContractPlan(buyer, reviewer, "300");
+        var right = approvedContractPlan(buyer, reviewer, "200");
+        var combined = contractDraft(buyer, supplier, "500", List.of(
+                allocation(left.at("/lines/0/planLineId").asText(), "300"),
+                allocation(right.at("/lines/0/planLineId").asText(), "200")));
+        var active = activateContract(buyer, combined, 200);
+        assertThat(active.at("/lines/0/allocations")).hasSize(2);
+        assertThat(active.at("/lines/0/quantity").asText()).isEqualTo("500.000");
+        assertThat(readContractPlan(buyer, right).at("/lineCommitments/0/contracts/0/contractId")).isEqualTo(active.path("contractId"));
+        var list = request(HttpMethod.GET, "/purchase/contracts?status=ACTIVE&planId=" + right.path("planId").asText(),
+                reviewer, null, 200);
+        assertThat(list.at("/items/0/contractId")).isEqualTo(active.path("contractId"));
+    }
+
+    @Test
+    void contractValidatesSupplierPlanSpecificationsAndLocksAnActivatedDraft() {
+        String buyer = login("buyer");
+        String reviewer = login("reviewer");
+        String supplier = contractSupplier(buyer);
+        var approved = approvedContractPlan(buyer, reviewer, "30");
+        String line = approved.at("/lines/0/planLineId").asText();
+        var pendingPath = submittedPurchasePlan(buyer, "30");
+        var pending = request(HttpMethod.GET, pendingPath, buyer, null, 200);
+        var invalid = contractInput(supplier, "20", List.of(allocation(pending.at("/lines/0/planLineId").asText(), "20")));
+        assertThat(request(HttpMethod.POST, "/purchase/contracts", buyer, invalid, 409).path("code").asText())
+                .isEqualTo("PURCHASE_PLAN_NOT_APPROVED");
+        request(HttpMethod.POST, pendingPath + "/review", reviewer,
+                Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "REJECT", "reason", "待核对"), 200);
+        request(HttpMethod.POST, "/purchase/contracts", buyer, invalid, 409);
+        assertThat(request(HttpMethod.POST, "/purchase/contracts", buyer,
+                contractInput(supplier, "20", List.of(allocation(line, "19"))), 400).path("fields").has("lines[0].quantity")).isTrue();
+        assertThat(request(HttpMethod.POST, "/purchase/contracts", buyer,
+                contractInput(supplier, "20", List.of(allocation(line, "10"),
+                        allocation(approved.at("/lines/1/planLineId").asText(), "10"))), 400)
+                .path("fields").has("lines[0].allocations[1].planLineId")).isTrue();
+        request(HttpMethod.POST, "/purchase/contracts", reviewer, Map.of(), 403);
+
+        var draft = contractDraft(buyer, supplier, "20", List.of(allocation(line, "20")));
+        String id = draft.path("contractId").asText();
+        var supplierRow = request(HttpMethod.GET, "/purchase/suppliers?keyword=" + draft.path("supplierCode").asText(),
+                buyer, null, 200).at("/items/0");
+        var supplierEdit = new java.util.HashMap<>(Map.<String, Object>of(
+                "code", supplierRow.path("code").asText(), "name", "合同测试供应商", "type", "原材料",
+                "active", false, "version", 1));
+        request(HttpMethod.PUT, "/purchase/suppliers/" + supplier, buyer, supplierEdit, 200);
+        assertThat(activateContract(buyer, draft, 409).path("code").asText()).isEqualTo("PURCHASE_SUPPLIER_INACTIVE");
+        supplierEdit.put("active", true);
+        supplierEdit.put("version", 2);
+        request(HttpMethod.PUT, "/purchase/suppliers/" + supplier, buyer, supplierEdit, 200);
+
+        var editedInput = contractInput(supplier, "22", List.of(allocation(line, "22")));
+        editedInput.put("number", draft.path("number").asText());
+        editedInput.put("version", 1);
+        var edited = request(HttpMethod.PUT, "/purchase/contracts/" + id, buyer, editedInput, 200);
+        assertThat(edited.at("/lines/0/quantity").asText()).isEqualTo("22.000");
+        assertThat(edited.path("version").asInt()).isEqualTo(2);
+        var activation = Map.of("version", 2, "requestId", UUID.randomUUID());
+        String path = "/purchase/contracts/" + id;
+        var active = request(HttpMethod.POST, path + "/activate", buyer, activation, 200);
+        assertThat(request(HttpMethod.POST, path + "/activate", buyer, activation, 200)).isEqualTo(active);
+        request(HttpMethod.POST, path + "/activate", buyer, Map.of("version", 3, "requestId", activation.get("requestId")), 409);
+        editedInput.put("version", 3);
+        assertThat(request(HttpMethod.PUT, path, buyer, editedInput, 409).path("code").asText())
+                .isEqualTo("PURCHASE_CONTRACT_STATE_CONFLICT");
+    }
+
+    @Test
+    void opposedContractActivationsCannotConsumeTheSameRemainingPlanQuantity() throws Exception {
+        String buyer = login("buyer");
+        String reviewer = login("reviewer");
+        String supplier = contractSupplier(buyer);
+        var plan = approvedContractPlan(buyer, reviewer, "30");
+        var allocations = List.of(allocation(plan.at("/lines/0/planLineId").asText(), "20"));
+        var first = contractDraft(buyer, supplier, "20", allocations);
+        var second = contractDraft(buyer, supplier, "20", allocations);
+        var pool = Executors.newFixedThreadPool(2);
+        try (var other = secondServer()) {
+            var barrier = new CyclicBarrier(2);
+            var a = pool.submit(() -> postTogether(client.getRootUri() + contractActivationPath(first), buyer,
+                    Map.of("version", 1, "requestId", UUID.randomUUID()), barrier));
+            var b = pool.submit(() -> postTogether("http://127.0.0.1:" + other.getWebServer().getPort() + contractActivationPath(second),
+                    buyer, Map.of("version", 1, "requestId", UUID.randomUUID()), barrier));
+            var outcomes = List.of(a.get(10, TimeUnit.SECONDS), b.get(10, TimeUnit.SECONDS));
+            assertThat(outcomes.stream().map(result -> result.getStatusCode().value()).toList()).containsExactlyInAnyOrder(200, 409);
+            assertThat(outcomes.stream().filter(result -> result.getStatusCode().value() == 409).findFirst().orElseThrow()
+                    .getBody().path("code").asText()).isEqualTo("PURCHASE_PLAN_QUANTITY_CONFLICT");
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/availableQuantity").asText()).isEqualTo("10.000");
+        var states = List.of(first, second).stream().map(contract -> request(HttpMethod.GET,
+                "/purchase/contracts/" + contract.path("contractId").asText(), reviewer, null, 200).path("status").asText()).toList();
+        assertThat(states).containsExactlyInAnyOrder("ACTIVE", "DRAFT");
+    }
+
+    private String contractSupplier(String buyer) {
+        return request(HttpMethod.POST, "/purchase/suppliers", buyer, Map.of("code", "CONT-" + UUID.randomUUID().toString().substring(0,8),
+                "name", "合同测试供应商", "type", "原材料"), 201).path("supplierId").asText();
+    }
+
+    private JsonNode approvedContractPlan(String buyer, String reviewer, String quantity) {
+        String path = submittedPurchasePlan(buyer, quantity);
+        return request(HttpMethod.POST, path + "/review", reviewer,
+                Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "APPROVE"), 200);
+    }
+
+    private JsonNode readContractPlan(String buyer, JsonNode plan) {
+        return request(HttpMethod.GET, "/purchase/plans/" + plan.path("planId").asText(), buyer, null, 200);
+    }
+
+    private Map<String, String> allocation(String planLineId, String quantity) {
+        return Map.of("planLineId", planLineId, "quantity", quantity);
+    }
+
+    private Map<String, Object> contractInput(String supplier, String quantity, List<Map<String, String>> allocations) {
+        return new java.util.HashMap<>(Map.of("number", "HT-" + UUID.randomUUID().toString().substring(0, 12),
+                "supplierId", supplier, "signedOn", "2027-01-15",
+                "lines", List.of(Map.of("quantity", quantity, "allocations", allocations))));
+    }
+
+    private JsonNode contractDraft(String buyer, String supplier, String quantity, List<Map<String, String>> allocations) {
+        return request(HttpMethod.POST, "/purchase/contracts", buyer, contractInput(supplier, quantity, allocations), 201);
+    }
+
+    private String contractActivationPath(JsonNode draft) {
+        return "/api/v1/purchase/contracts/" + draft.path("contractId").asText() + "/activate";
+    }
+
+    private JsonNode activateContract(String buyer, JsonNode draft, int expected) {
+        return request(HttpMethod.POST, contractActivationPath(draft).substring("/api/v1".length()), buyer,
+                Map.of("version", draft.path("version").asInt(), "requestId", UUID.randomUUID()), expected);
+    }
+
     private String submittedPurchasePlan(String buyer, String quantity) {
         var draft = request(HttpMethod.POST, "/purchase/plans", buyer, purchasePlan("采购审核验收车间", quantity), 201);
         String path = "/purchase/plans/" + draft.path("planId").asText();

@@ -77,6 +77,18 @@ export const generatedRoutes: GeneratedRoute[] = [
     }
   },
   {
+    name: 'purchase-contracts',
+    path: '/purchase-contracts',
+    component: 'layout.base$view.purchase-contracts',
+    meta: {
+      title: 'purchase-contracts',
+      i18nKey: 'route.purchase-contracts',
+      roles: ['PURCHASE_BUYER', 'PURCHASE_REVIEWER', 'PURCHASE_RECEIVER'],
+      icon: 'mdi:file-document-outline',
+      order: 6
+    }
+  },
+  {
     name: 'purchase-plans',
     path: '/purchase-plans',
     component: 'layout.base$view.purchase-plans',

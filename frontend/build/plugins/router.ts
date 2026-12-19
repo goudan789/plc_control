@@ -62,6 +62,11 @@ export function setupElegantRouter() {
         meta.icon = 'mdi:clipboard-check-outline';
         meta.order = 5;
       }
+      if (routeName === 'purchase-contracts') {
+        meta.roles = [...purchaseRoles];
+        meta.icon = 'mdi:file-document-outline';
+        meta.order = 6;
+      }
       return meta;
     }
   });

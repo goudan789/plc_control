@@ -1,0 +1,98 @@
+package com.plccontrol;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Component;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+@Component
+class ContractAllocations {
+    private final JdbcClient db;
+
+    ContractAllocations(JdbcClient db) {
+        this.db = db;
+    }
+
+    record Specification(String materialCode, String material, String grade, String unit,
+                         String widthMm, String thicknessMm, String widthToleranceMm, String thicknessToleranceMm) {}
+    record Source(String planLineId, String planId, String planNumber, String department, String status,
+                  String materialName, Specification specification, BigDecimal demand) {}
+    record Link(String planLineId, String contractId, String contractLineId, String contractNumber, String supplierName,
+                String status, String quantity) {}
+    record Commitment(String planLineId, String demandQuantity, String signedQuantity, String availableQuantity,
+                      List<Link> contracts) {}
+
+    void lockPlanLines(Collection<String> ids) {
+        // Acquire the same global ordering even when contracts split and overlap several plans.
+        ids.stream().distinct().sorted().forEach(id ->
+                db.sql("SELECT id FROM purchase_plan_line WHERE id = ? FOR UPDATE").param(id).query(String.class).optional());
+    }
+
+    Map<String, Source> sources(Collection<String> ids) {
+        if (ids.isEmpty()) return Map.of();
+        var result = new LinkedHashMap<String, Source>();
+        db.sql("""
+                SELECT l.*, p.number AS plan_number, p.department, p.status
+                FROM purchase_plan_line l JOIN purchase_plan p ON p.id = l.plan_id WHERE l.id IN (:ids)
+                """).param("ids", ids).query((row, index) -> new Source(
+                row.getString("id"), row.getString("plan_id"), row.getString("plan_number"), row.getString("department"),
+                row.getString("status"), row.getString("material_name"), new Specification(
+                        row.getString("material_code"), row.getString("material"), row.getString("grade"), row.getString("unit"),
+                        row.getString("width_mm"), row.getString("thickness_mm"), row.getString("width_tolerance_mm"),
+                        row.getString("thickness_tolerance_mm")), row.getBigDecimal("quantity"))).list()
+                .forEach(source -> result.put(source.planLineId(), source));
+        return result;
+    }
+
+    Map<String, BigDecimal> occupied(Collection<String> ids) {
+        if (ids.isEmpty()) return Map.of();
+        var totals = new HashMap<String, BigDecimal>();
+        db.sql("""
+                SELECT a.plan_line_id, SUM(a.quantity) AS occupied
+                FROM purchase_contract_allocation a
+                JOIN purchase_contract_line l ON l.id = a.contract_line_id
+                JOIN purchase_contract c ON c.id = l.contract_id
+                WHERE c.status = 'ACTIVE' AND a.plan_line_id IN (:ids)
+                GROUP BY a.plan_line_id
+                """).param("ids", ids).query((row, index) -> Map.entry(row.getString("plan_line_id"), row.getBigDecimal("occupied")))
+                .list().forEach(entry -> totals.put(entry.getKey(), entry.getValue()));
+        return totals;
+    }
+
+    List<Commitment> commitments(List<PurchasePlans.Line> lines, boolean current) {
+        if (lines.isEmpty()) return List.of();
+        var ids = lines.stream().map(PurchasePlans.Line::planLineId).toList();
+        var grouped = new HashMap<String, List<Link>>();
+        if (current) {
+            db.sql("""
+                    SELECT a.plan_line_id, c.id AS contract_id, l.id AS contract_line_id, c.number AS contract_number,
+                           s.name AS supplier_name, c.status, a.quantity
+                    FROM purchase_contract_allocation a
+                    JOIN purchase_contract_line l ON l.id = a.contract_line_id
+                    JOIN purchase_contract c ON c.id = l.contract_id
+                    JOIN purchase_supplier s ON s.id = c.supplier_id
+                    WHERE a.plan_line_id IN (:ids)
+                    ORDER BY c.signed_on DESC, c.number, l.position
+                    """).param("ids", ids).query(Link.class).list().forEach(link ->
+                    grouped.computeIfAbsent(link.planLineId(), ignored -> new ArrayList<>()).add(link));
+        }
+        return lines.stream().map(line -> {
+            var linked = grouped.getOrDefault(line.planLineId(), List.of());
+            BigDecimal signed = linked.stream().filter(link -> "ACTIVE".equals(link.status()))
+                    .map(link -> new BigDecimal(link.quantity())).reduce(BigDecimal.ZERO, BigDecimal::add);
+            BigDecimal demand = new BigDecimal(line.quantity());
+            return new Commitment(line.planLineId(), quantity(demand), quantity(signed),
+                    quantity(demand.subtract(signed).max(BigDecimal.ZERO)), linked);
+        }).toList();
+    }
+
+    static String quantity(BigDecimal number) {
+        return number.setScale(3).toPlainString();
+    }
+}

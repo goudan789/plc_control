@@ -228,7 +228,8 @@
     "work-orders": "Work orders",
     "suppliers": "Suppliers",
     "purchase-plans": "Purchase plans",
-    "purchase-reviews": "Purchase reviews"
+    "purchase-reviews": "Purchase reviews",
+    "purchase-contracts": "Purchase contracts"
   },
   "page": {
     "login": {

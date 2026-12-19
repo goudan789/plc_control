@@ -25,14 +25,16 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(this).addPathPatterns("/api/v1/purchase/suppliers/**", PurchasePlans.API_PATH + "/**");
+        registry.addInterceptor(this).addPathPatterns("/api/v1/purchase/suppliers/**", PurchasePlans.API_PATH + "/**",
+                PurchaseContracts.API_PATH + "/**");
     }
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
         if (!(handler instanceof HandlerMethod method)) return true;
         var endpoint = method.getBeanType();
-        if (!Suppliers.class.isAssignableFrom(endpoint) && !PurchasePlans.class.isAssignableFrom(endpoint)) return true;
+        if (!Suppliers.class.isAssignableFrom(endpoint) && !PurchasePlans.class.isAssignableFrom(endpoint)
+                && !PurchaseContracts.class.isAssignableFrom(endpoint)) return true;
         var principal = access.principal(request.getHeader(HttpHeaders.AUTHORIZATION));
         boolean read = HttpMethod.GET.matches(request.getMethod()) || HttpMethod.HEAD.matches(request.getMethod());
         if (read && principal.roles().stream().noneMatch(VIEWERS::contains)) {
