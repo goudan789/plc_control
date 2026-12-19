@@ -34,10 +34,10 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
         if (!Suppliers.class.isAssignableFrom(endpoint) && !PurchasePlans.class.isAssignableFrom(endpoint)) return true;
         var principal = access.principal(request.getHeader(HttpHeaders.AUTHORIZATION));
         boolean read = HttpMethod.GET.matches(request.getMethod()) || HttpMethod.HEAD.matches(request.getMethod());
-        if (read && !VIEWERS.contains(principal.userRole())) {
+        if (read && principal.roles().stream().noneMatch(VIEWERS::contains)) {
             throw new ApiError(403, "FORBIDDEN", "仅采购角色可查看采购记录");
         }
-        if (!read && !Access.PURCHASE_BUYER.equals(principal.userRole())) {
+        if (!read && !principal.hasRole(Access.PURCHASE_BUYER)) {
             throw new ApiError(403, "FORBIDDEN", "仅采购员可维护采购记录");
         }
         request.setAttribute(ACTOR, principal.userId());

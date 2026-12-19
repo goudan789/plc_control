@@ -63,7 +63,7 @@ class Pauses {
 
     private String duty(String header) {
         var user = access.principal(header);
-        if (!"DUTY".equals(user.userRole())) throw new ApiError(403, "FORBIDDEN", "仅值班员可操作监控暂停");
+        if (!user.hasRole("DUTY")) throw new ApiError(403, "FORBIDDEN", "需要值班权限才能操作监控暂停");
         return user.userId();
     }
 

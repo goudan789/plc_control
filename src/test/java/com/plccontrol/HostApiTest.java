@@ -489,7 +489,7 @@ class HostApiTest {
         try {
             String active = loseHost(host, base);
             var path = "/alerts/" + active + "/work-order";
-            request(HttpMethod.POST, path, host.admin(), null, 403);
+            request(HttpMethod.POST, path, login("buyer"), null, 403);
             request(HttpMethod.POST, path, login("repair1"), null, 403);
             var created = request(HttpMethod.POST, path, duty, Map.of("note", "  检查网线  "), 201);
             String id = created.path("workOrderId").asText();
@@ -622,7 +622,7 @@ class HostApiTest {
             String childId = initial.at("/collectors/0/collectorId").asText();
             String hostId = initial.at("/host/hostId").asText();
             var body = pauseBody("HOST", hostId, base.plusSeconds(40));
-            request(HttpMethod.POST, "/monitoring-pauses", host.admin(), body, 403);
+            request(HttpMethod.POST, "/monitoring-pauses", login("repair1"), body, 403);
             var tooFar = request(HttpMethod.POST, "/monitoring-pauses", duty,
                     pauseBody("HOST", hostId, Instant.parse("+10000-01-01T00:00:00Z")), 400);
             assertThat(tooFar.at("/fields/endsAt").isTextual()).isTrue();
@@ -897,7 +897,7 @@ class HostApiTest {
             var assigned = request(HttpMethod.POST, path + "/claim", repair1, Map.of("version", 1), 200);
             Map<String, Object> release = Map.of("version", 2, "reason", " \u00a0维修员交班\u202f ");
             request(HttpMethod.POST, path + "/release", repair1, release, 403);
-            request(HttpMethod.POST, path + "/release", host.admin(), release, 403);
+            request(HttpMethod.POST, path + "/release", login("receiver"), release, 403);
             request(HttpMethod.POST, path + "/release", duty, Map.of("version", 2, "reason", "  "), 400);
             request(HttpMethod.POST, path + "/release", duty, Map.of("version", 2, "reason", "\u00a0\u202f"), 400);
             request(HttpMethod.POST, path + "/release", duty, Map.of("version", 2, "reason", false), 400);
@@ -1163,7 +1163,7 @@ class HostApiTest {
             request(HttpMethod.PUT, path, viewer,
                     Map.of("code", code, "name", "不应被修改", "type", "原材料", "active", false, "version", 1), 403);
         }
-        for (var username : List.of("admin", "duty", "repair1")) {
+        for (var username : List.of("duty", "repair1")) {
             String operator = login(username);
             request(HttpMethod.GET, "/hosts", operator, null, 200);
             request(HttpMethod.GET, filter, operator, null, 403);
@@ -1239,7 +1239,7 @@ class HostApiTest {
         request(HttpMethod.POST, path, reviewer, Map.of(), 403);
         request(HttpMethod.PUT, detail, reviewer, input, 403);
         request(HttpMethod.POST, detail + "/submit", reviewer, Map.of("version", 1, "requestId", UUID.randomUUID()), 403);
-        request(HttpMethod.GET, path, login("admin"), null, 403);
+        request(HttpMethod.GET, path, login("duty"), null, 403);
         request(HttpMethod.GET, path, null, null, 401);
         assertThat(request(HttpMethod.GET, detail, buyer, null, 200)).isEqualTo(draft);
     }
@@ -1262,6 +1262,33 @@ class HostApiTest {
             pool.shutdownNow();
         }
         assertThat(request(HttpMethod.GET, path.substring("/api/v1".length()), buyer, null, 200).path("submissions")).hasSize(1);
+    }
+
+    @Test
+    void oneAdministratorSessionCanOperateWorkshopAndPurchaseWithoutChangingActorIdentity() {
+        var signedIn = request(HttpMethod.POST, "/auth/login", null,
+                Map.of("username", "admin", "password", "integration-password"), 200);
+        assertThat(signedIn.path("roles").valueStream().map(JsonNode::asText).toList())
+                .containsExactly("ADMIN", "DUTY", "REPAIR", "PURCHASE_BUYER", "PURCHASE_REVIEWER", "PURCHASE_RECEIVER");
+        String admin = signedIn.path("accessToken").asText();
+        String actorId = signedIn.path("userId").asText();
+        var host = connectHost();
+        var base = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try {
+            var lost = loseHost(host, base);
+            var order = request(HttpMethod.POST, "/alerts/" + lost + "/work-order", admin, null, 201);
+            var claim = request(HttpMethod.POST, "/work-orders/" + order.path("workOrderId").asText() + "/claim",
+                    admin, Map.of("version", 1), 200);
+            assertThat(claim.path("assigneeId").asText()).isEqualTo(actorId);
+        } finally {
+            TimeConfig.fixed = null;
+        }
+        String code = "ALLY-" + UUID.randomUUID().toString().substring(0, 8);
+        request(HttpMethod.POST, "/purchase/suppliers", admin, Map.of("code", code, "name", "统一采购验收", "type", "原材料"), 201);
+        var plan = request(HttpMethod.POST, "/purchase/plans", admin, purchasePlan("统一管理车间", "7.5"), 201);
+        var sent = request(HttpMethod.POST, "/purchase/plans/" + plan.path("planId").asText() + "/submit", admin,
+                Map.of("version", 1, "requestId", UUID.randomUUID()), 200);
+        assertThat(sent.at("/submissions/0/submittedBy").asText()).isEqualTo(actorId);
     }
 
     private Map<String, Object> purchasePlan(String department, String quantity) {

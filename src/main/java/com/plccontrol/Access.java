@@ -20,6 +20,8 @@ class Access {
     static final String PURCHASE_BUYER = "PURCHASE_BUYER";
     static final String PURCHASE_REVIEWER = "PURCHASE_REVIEWER";
     static final String PURCHASE_RECEIVER = "PURCHASE_RECEIVER";
+    private static final List<String> ADMIN_ROLES = List.of("ADMIN", "DUTY", "REPAIR", PURCHASE_BUYER,
+            PURCHASE_REVIEWER, PURCHASE_RECEIVER);
     private static final Set<String> WORKSHOP_ROLES = Set.of("ADMIN", "DUTY", "REPAIR");
     private static final SecureRandom RANDOM = new SecureRandom();
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
@@ -94,10 +96,19 @@ class Access {
         db.sql("DELETE FROM access_session WHERE expires_at <= UTC_TIMESTAMP(6)").update();
         db.sql("INSERT INTO access_session(token_hash, user_id, expires_at) VALUES (?, ?, ?)")
                 .params(hash(token), user.id(), LocalDateTime.ofInstant(expires, ZoneOffset.UTC)).update();
-        return Map.of("userId", user.id(), "roles", List.of(user.userRole()), "accessToken", token, "expiresAt", expires);
+        return Map.of("userId", user.id(), "roles", new Principal(user.id(), user.userRole()).roles(),
+                "accessToken", token, "expiresAt", expires);
     }
 
-    record Principal(String userId, String userRole) {}
+    record Principal(String userId, String userRole) {
+        List<String> roles() {
+            return "ADMIN".equals(userRole) ? ADMIN_ROLES : List.of(userRole);
+        }
+
+        boolean hasRole(String role) {
+            return roles().contains(role);
+        }
+    }
 
     String role(String header) {
         return principal(header).userRole();

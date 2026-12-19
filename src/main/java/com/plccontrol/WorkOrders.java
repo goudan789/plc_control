@@ -71,7 +71,7 @@ class WorkOrders {
     ResponseEntity<Summary> create(@RequestHeader(value = "Authorization", required = false) String header,
                                   @PathVariable UUID alertId, @Valid @RequestBody(required = false) Create input) {
         var actor = access.principal(header);
-        if (!"DUTY".equals(actor.userRole())) throw new ApiError(403, "FORBIDDEN", "仅值班员可从告警建单");
+        if (!actor.hasRole("DUTY")) throw new ApiError(403, "FORBIDDEN", "需要值班权限才能从告警建单");
         String alert = alertId.toString();
         String hostId = db.sql("SELECT host_id FROM (" + Alerts.ALERT_ROWS + ") a WHERE id=?")
                 .param(alert).query(String.class).optional()
@@ -112,7 +112,7 @@ class WorkOrders {
     Summary release(@RequestHeader(value = "Authorization", required = false) String header,
                     @PathVariable UUID workOrderId, @Valid @RequestBody Release input) {
         var actor = access.principal(header);
-        if (!"DUTY".equals(actor.userRole())) throw new ApiError(403, "FORBIDDEN", "仅值班员可退回工单");
+        if (!actor.hasRole("DUTY")) throw new ApiError(403, "FORBIDDEN", "需要值班权限才能退回工单");
         String reason = requiredText(input.reason(), "reason", "退回原因", 200);
         String id = workOrderId.toString();
         var current = lockForAction(id);
@@ -183,7 +183,7 @@ class WorkOrders {
 
     private String repairer(String header) {
         var actor = access.principal(header);
-        if (!"REPAIR".equals(actor.userRole())) throw new ApiError(403, "FORBIDDEN", "仅维修员可处理工单");
+        if (!actor.hasRole("REPAIR")) throw new ApiError(403, "FORBIDDEN", "需要维修权限才能处理工单");
         return actor.userId();
     }
 

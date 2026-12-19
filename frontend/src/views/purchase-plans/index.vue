@@ -24,7 +24,9 @@ const keyword = ref('');
 const departmentFilter = ref('');
 const statusLabels: Record<PurchasePlanStatus, string> = { DRAFT: '草稿', PENDING_REVIEW: '待审核' };
 const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({ value, label }));
-const status = ref<PurchasePlanStatus | null>(auth.userInfo.roles.includes('PURCHASE_REVIEWER') ? 'PENDING_REVIEW' : null);
+const status = ref<PurchasePlanStatus | null>(
+  !isBuyer.value && auth.userInfo.roles.includes('PURCHASE_REVIEWER') ? 'PENDING_REVIEW' : null
+);
 let filters: PurchasePlanFilters = { status: status.value ?? undefined };
 let listRequest: AbortController | undefined;
 let detailRequest: AbortController | undefined;

@@ -40,7 +40,9 @@ java -jar target/workshop-0.1.0.jar
 
 首次启动在空库创建演示账号 `admin`、`duty`、`repair1` 和 `repair2`，共用你输入的初始密码。后续启动使用已存密码。上述隐藏输入命令适用于 PowerShell 7。
 
-供应商管理使用采购演示账号 `buyer`、`reviewer` 和 `receiver`。采购员 `buyer` 可新增、编辑、启用或停用供应商；审核员和收货员可查询。首次启用采购账号前可在启动平台的 PowerShell 中设置 `$env:WORKSHOP_PURCHASE_INITIAL_PASSWORD = Read-Host '设置采购账号初始密码' -MaskInput`。也可沿用本次启动设置的 `WORKSHOP_INITIAL_PASSWORD`。如果已有账号，重启保留原密码，只会补齐缺失的采购账号。
+用 `admin` 登录一次，侧栏可以同时进入「工控机总览」「工单列表」「供应商管理」和「采购计划」。管理员操作沿用自己的账号身份，工单结单仍校验当前认领人，采购计划独立审批仍区分提交人与审核人。已有登录需要退出并重新登录以加载菜单权限。
+
+分岗演练可用采购演示账号 `buyer`、`reviewer` 和 `receiver`。采购员 `buyer` 可新增、编辑、启用或停用供应商；审核员和收货员可查询。首次启用采购账号前可在启动平台的 PowerShell 中设置 `$env:WORKSHOP_PURCHASE_INITIAL_PASSWORD = Read-Host '设置采购账号初始密码' -MaskInput`。也可沿用本次启动设置的 `WORKSHOP_INITIAL_PASSWORD`。如果已有账号，重启保留原密码，只会补齐缺失的采购账号。
 
 用 `buyer` 打开侧栏「采购计划」，新增计划并填写至少一条物料明细，先保存草稿，再点「提交审核」。用 `reviewer` 打开同一菜单时默认显示待审核列表，打开计划可核对本次提交的明细。
 
