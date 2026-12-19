@@ -72,6 +72,10 @@ export interface PurchasePlanDraft {
   lines: PurchasePlanLineInput[];
 }
 
+export interface PurchasePlanLine extends PurchasePlanLineInput {
+  planLineId: string;
+}
+
 export interface PurchasePlanHeader extends Omit<PurchasePlanDraft, 'lines'> {
   planId: string;
   number: string;
@@ -83,11 +87,11 @@ export interface PlanSubmission {
   requestId: string;
   submittedBy: string;
   submittedAt: string;
-  snapshot: { plan: PurchasePlanHeader; lines: PurchasePlanLineInput[] };
+  snapshot: { plan: PurchasePlanHeader; lines: PurchasePlanLine[] };
 }
 
 export interface PurchasePlanDetail extends PurchasePlanHeader {
-  lines: PurchasePlanLineInput[];
+  lines: PurchasePlanLine[];
   submissions: PlanSubmission[];
 }
 

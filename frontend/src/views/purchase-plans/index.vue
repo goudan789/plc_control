@@ -7,7 +7,8 @@ import {
   createPurchasePlan, fetchPurchasePlan, fetchPurchasePlans, submitPurchasePlan, updatePurchasePlan
 } from '@/service/api/purchase';
 import type {
-  PurchasePlanDetail, PurchasePlanDraft, PurchasePlanFilters, PurchasePlanHeader, PurchasePlanLineInput, PurchasePlanStatus
+  PurchasePlanDetail, PurchasePlanDraft, PurchasePlanFilters, PurchasePlanHeader, PurchasePlanLine, PurchasePlanLineInput,
+  PurchasePlanStatus
 } from '@/service/api/purchase';
 import { useAuthStore } from '@/store/modules/auth';
 
@@ -35,6 +36,7 @@ const form = ref({ department: '', purpose: '', neededOn: '', lines: [emptyLine(
 const detail = ref<PurchasePlanDetail>();
 const drawer = ref(false);
 const newDraft = ref(false);
+const createUnconfirmed = ref(false);
 const detailLoading = ref(false);
 const action = ref<'save' | 'submit'>();
 const issue = ref('');
@@ -61,7 +63,7 @@ const columns: DataTableColumns<PurchasePlanHeader> = [
       () => statusLabels[plan.status])
   }
 ];
-const lineColumns: DataTableColumns<PurchasePlanLineInput> = [
+const lineColumns: DataTableColumns<PurchasePlanLine> = [
   { title: '物料编码', key: 'materialCode', width: 140 },
   { title: '物料名称', key: 'materialName', minWidth: 155 },
   { title: '单位', key: 'unit', width: 70 },
@@ -70,8 +72,10 @@ const lineColumns: DataTableColumns<PurchasePlanLineInput> = [
     title: '材质与规格', key: 'specification', minWidth: 170,
     render: row => [
       row.material, row.grade,
-      row.widthMm && `宽 ${row.widthMm}${row.widthToleranceMm ? ` ±${row.widthToleranceMm}` : ''} mm`,
-      row.thicknessMm && `厚 ${row.thicknessMm}${row.thicknessToleranceMm ? ` ±${row.thicknessToleranceMm}` : ''} mm`
+      row.widthMm && `宽 ${row.widthMm} mm`,
+      row.widthToleranceMm && `宽公差 ±${row.widthToleranceMm} mm`,
+      row.thicknessMm && `厚 ${row.thicknessMm} mm`,
+      row.thicknessToleranceMm && `厚公差 ±${row.thicknessToleranceMm} mm`
     ].filter(Boolean).join(' · ') || '—'
   }
 ];
@@ -149,12 +153,13 @@ function resetFilters() {
 
 function setDetail(plan: PurchasePlanDetail) {
   newDraft.value = false;
+  createUnconfirmed.value = false;
   detail.value = plan;
   form.value = {
     department: plan.department,
     purpose: plan.purpose,
     neededOn: plan.neededOn,
-    lines: plan.lines.map(line => ({ ...line, key: line.planLineId ?? crypto.randomUUID() }))
+    lines: plan.lines.map(line => ({ ...line, key: line.planLineId }))
   };
   savedDraft.value = JSON.stringify(payload());
 }
@@ -170,6 +175,7 @@ function showNew() {
   detailLoading.value = false;
   detail.value = undefined;
   newDraft.value = true;
+  createUnconfirmed.value = false;
   form.value = { department: '', purpose: '', neededOn: '', lines: [emptyLine()] };
   clearMessages();
   drawer.value = true;
@@ -195,7 +201,7 @@ async function showPlan(id: string) {
 }
 
 async function save() {
-  if (action.value || !editing.value) return;
+  if (action.value || !editing.value || createUnconfirmed.value) return;
   clearMessages();
   action.value = 'save';
   try {
@@ -205,7 +211,17 @@ async function save() {
       : await createPurchasePlan(data);
     if (result.error) {
       fieldErrors.value = result.error.response?.data?.fields ?? {};
-      issue.value = result.error.response?.data?.message || '保存未确认，请重试。';
+      const statusCode = result.error.response?.status;
+      if (!current && (!statusCode || statusCode >= 500)) {
+        createUnconfirmed.value = true;
+        issue.value = '新计划保存结果未确认，请关闭窗口并在列表核对。';
+        keyword.value = data.purpose.trim().slice(0, 120);
+        departmentFilter.value = data.department.trim();
+        status.value = 'DRAFT';
+        search();
+      } else {
+        issue.value = result.error.response?.data?.message || '保存未确认，请核对草稿版本。';
+      }
       return;
     }
     setDetail(result.data);
@@ -345,13 +361,13 @@ onUnmounted(() => {
             </NDescriptionsItem>
           </NDescriptions>
           <h3 class="mb-10px font-600">{{ lastSubmission ? '本次提交明细' : '物料明细' }}</h3>
-          <NDataTable :columns="lineColumns" :data="detailLines" :row-key="row => row.planLineId!" :scroll-x="650" />
+          <NDataTable :columns="lineColumns" :data="detailLines" :row-key="row => row.planLineId" :scroll-x="650" />
         </template>
         <template #footer>
           <NSpace>
             <NButton :disabled="Boolean(action)" @click="drawer = false">关闭</NButton>
             <NButton v-if="editing && !detailLoading" attr-type="submit" form="plan-draft" :loading="action === 'save'"
-              :disabled="Boolean(action) && action !== 'save'">保存草稿</NButton>
+              :disabled="createUnconfirmed || (Boolean(action) && action !== 'save')">保存草稿</NButton>
             <NButton v-if="editing && detail" type="primary" :loading="action === 'submit'"
               :disabled="changed || (Boolean(action) && action !== 'submit')" @click="submit">提交审核</NButton>
           </NSpace>
