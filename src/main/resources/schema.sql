@@ -13,6 +13,20 @@ CREATE TABLE IF NOT EXISTS access_session (
     INDEX (expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS purchase_supplier (
+    id CHAR(36) PRIMARY KEY,
+    code VARCHAR(32) NOT NULL UNIQUE,
+    name VARCHAR(120) NOT NULL,
+    type VARCHAR(40) NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    credit_grade VARCHAR(16),
+    contact_name VARCHAR(80),
+    phone VARCHAR(40),
+    address VARCHAR(240),
+    note VARCHAR(500),
+    version BIGINT NOT NULL DEFAULT 1
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS host (
     id CHAR(36) PRIMARY KEY,
     code VARCHAR(32) NOT NULL UNIQUE,

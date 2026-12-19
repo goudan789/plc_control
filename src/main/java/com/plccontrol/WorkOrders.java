@@ -232,7 +232,7 @@ class WorkOrders {
                             @RequestParam(required = false) UUID alertId,
                             @RequestParam(defaultValue = "1") int page,
                             @RequestParam(defaultValue = "20") int size) {
-        access.role(header);
+        access.requireWorkshopViewer(header);
         if (page < 1) throw ApiError.field("page", "页码至少为 1");
         if (size < 1 || size > 100) throw ApiError.field("size", "每页数量应在 1 到 100 之间");
         if (status != null && !Set.of(UNASSIGNED, IN_PROGRESS, CLOSED).contains(status))
@@ -262,7 +262,7 @@ class WorkOrders {
     @Transactional(readOnly = true)
     Detail detail(@RequestHeader(value = "Authorization", required = false) String header,
                   @PathVariable UUID workOrderId) {
-        access.role(header);
+        access.requireWorkshopViewer(header);
         String id = workOrderId.toString();
         var order = order(id);
         var events = db.sql("""

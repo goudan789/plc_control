@@ -47,7 +47,8 @@ export const generatedRoutes: GeneratedRoute[] = [
       title: 'home',
       i18nKey: 'route.home',
       icon: 'mdi:monitor-dashboard',
-      order: 1
+      order: 1,
+      roles: ['ADMIN', 'DUTY', 'REPAIR']
     }
   },
   {
@@ -76,6 +77,18 @@ export const generatedRoutes: GeneratedRoute[] = [
     }
   },
   {
+    name: 'suppliers',
+    path: '/suppliers',
+    component: 'layout.base$view.suppliers',
+    meta: {
+      title: 'suppliers',
+      i18nKey: 'route.suppliers',
+      roles: ['PURCHASE_BUYER', 'PURCHASE_REVIEWER', 'PURCHASE_RECEIVER'],
+      icon: 'mdi:domain',
+      order: 3
+    }
+  },
+  {
     name: 'work-orders',
     path: '/work-orders',
     component: 'layout.base$view.work-orders',
@@ -84,7 +97,8 @@ export const generatedRoutes: GeneratedRoute[] = [
       i18nKey: 'route.work-orders',
       icon: 'mdi:clipboard-list-outline',
       tabPathOnly: true,
-      order: 2
+      order: 2,
+      roles: ['ADMIN', 'DUTY', 'REPAIR']
     }
   }
 ];

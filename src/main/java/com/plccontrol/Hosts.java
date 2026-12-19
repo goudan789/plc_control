@@ -163,7 +163,7 @@ class Hosts {
     @GetMapping("/{hostId}")
     Map<String, Object> detail(@RequestHeader(value = "Authorization", required = false) String header,
                                @PathVariable UUID hostId) {
-        access.role(header);
+        access.requireWorkshopViewer(header);
         Host host = db.sql(COLUMNS + SOURCE + " WHERE h.id=?").param(hostId.toString()).query(ROW).optional()
                 .orElseThrow(() -> new ApiError(404, "NOT_FOUND", "未找到工控机"));
         return Map.of("host", host, "collectors", collectors(hostId), "pauses", pauses.history(hostId.toString()));
@@ -175,7 +175,7 @@ class Hosts {
                              @RequestParam(defaultValue = "") String state,
                              @RequestParam(defaultValue = "1") int page,
                              @RequestParam(defaultValue = "20") int size) {
-        access.role(header);
+        access.requireWorkshopViewer(header);
         if (page < 1) throw ApiError.field("page", "页码至少为 1");
         if (size < 1 || size > 100) throw ApiError.field("size", "每页数量应在 1 到 100 之间");
         if (!Set.of("", "PENDING", "ONLINE", "OFFLINE", "RECOVERING", "PAUSED", "RESUMING").contains(state)) throw ApiError.field("state", "未知监控状态");

@@ -17,6 +17,10 @@ import java.util.*;
 
 @RestController
 class Access {
+    static final String PURCHASE_BUYER = "PURCHASE_BUYER";
+    static final String PURCHASE_REVIEWER = "PURCHASE_REVIEWER";
+    static final String PURCHASE_RECEIVER = "PURCHASE_RECEIVER";
+    private static final Set<String> WORKSHOP_ROLES = Set.of("ADMIN", "DUTY", "REPAIR");
     private static final SecureRandom RANDOM = new SecureRandom();
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
     private final JdbcClient db;
@@ -26,16 +30,33 @@ class Access {
     }
 
     @Bean
-    ApplicationRunner bootstrapUsers(@Value("${workshop.initial-password}") String password, TransactionTemplate tx) {
+    ApplicationRunner bootstrapUsers(@Value("${workshop.initial-password}") String password,
+                                     @Value("${workshop.purchase-initial-password}") String purchasePassword,
+                                     TransactionTemplate tx) {
         return args -> tx.executeWithoutResult(status -> {
-            if (db.sql("SELECT COUNT(*) FROM workshop_user").query(Integer.class).single() > 0) return;
-            if (password.isBlank() || password.getBytes(StandardCharsets.UTF_8).length > 72) {
-                throw new IllegalStateException("Set WORKSHOP_INITIAL_PASSWORD (1-72 bytes) on first startup");
+            Set<String> existing = db.sql("SELECT username FROM workshop_user").query(String.class).set();
+            if (existing.isEmpty()) {
+                seedUsers(Map.of("admin", "ADMIN", "duty", "DUTY", "repair1", "REPAIR", "repair2", "REPAIR"),
+                        existing, password, "WORKSHOP_INITIAL_PASSWORD");
             }
-            var roles = Map.of("admin", "ADMIN", "duty", "DUTY", "repair1", "REPAIR", "repair2", "REPAIR");
-            roles.forEach((name, role) -> db.sql("""
-                    INSERT IGNORE INTO workshop_user(id, username, password_hash, user_role) VALUES (?, ?, ?, ?)
-                    """).params(UUID.randomUUID().toString(), name, passwords.encode(password), role).update());
+            if (!purchasePassword.isBlank()) {
+                seedUsers(Map.of("buyer", PURCHASE_BUYER, "reviewer", PURCHASE_REVIEWER, "receiver", PURCHASE_RECEIVER),
+                        existing, purchasePassword, "WORKSHOP_PURCHASE_INITIAL_PASSWORD");
+            }
+        });
+    }
+
+    private void seedUsers(Map<String, String> roles, Set<String> existing, String password, String setting) {
+        if (existing.containsAll(roles.keySet())) return;
+        if (password.isBlank() || password.getBytes(StandardCharsets.UTF_8).length > 72) {
+            throw new IllegalStateException("Set " + setting + " (1-72 bytes) to initialize accounts");
+        }
+        roles.forEach((name, role) -> {
+            if (!existing.contains(name)) {
+                db.sql("""
+                        INSERT IGNORE INTO workshop_user(id, username, password_hash, user_role) VALUES (?, ?, ?, ?)
+                        """).params(UUID.randomUUID().toString(), name, passwords.encode(password), role).update();
+            }
         });
     }
 
@@ -80,6 +101,10 @@ class Access {
 
     String role(String header) {
         return principal(header).userRole();
+    }
+
+    void requireWorkshopViewer(String header) {
+        if (!WORKSHOP_ROLES.contains(role(header))) throw new ApiError(403, "FORBIDDEN", "仅运维角色可查看");
     }
 
     Principal principal(String header) {

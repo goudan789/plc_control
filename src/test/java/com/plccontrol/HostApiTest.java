@@ -1077,6 +1077,94 @@ class HostApiTest {
         return request(HttpMethod.GET, host.hostPath(), viewer, null, 200).path("host");
     }
 
+    @Test
+    void purchaserRegistersAndFindsASupplierByCodeOrName() {
+        String buyer = login("buyer");
+        String code = "SUP-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT);
+        String name = "测试原材料供应商 " + code;
+        var created = request(HttpMethod.POST, "/purchase/suppliers", buyer,
+                Map.of("code", code.toLowerCase(Locale.ROOT), "name", name, "type", "原材料",
+                        "creditGrade", "A", "contactName", "收货联系人", "phone", "010-12345678",
+                        "address", "测试厂区", "note", "钢卷"), 201);
+
+        assertThat(created.path("code").asText()).isEqualTo(code);
+        assertThat(created.path("active").asBoolean()).isTrue();
+        assertThat(created.path("version").asInt()).isEqualTo(1);
+        for (String keyword : List.of(code, name)) {
+            var search = org.springframework.web.util.UriUtils.encodeQueryParam(keyword, java.nio.charset.StandardCharsets.UTF_8);
+            var uri = java.net.URI.create(client.getRootUri() + "/api/v1/purchase/suppliers?keyword=" + search + "&size=1");
+            var headers = new HttpHeaders();
+            headers.setBearerAuth(buyer);
+            var response = client.exchange(uri, HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class);
+            assertThat(response.getStatusCode().value()).isEqualTo(200);
+            assertThat(response.getBody().path("items").get(0)).isEqualTo(created);
+            assertThat(response.getBody().path("total").asInt()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void purchaserEditsAndDisablesASupplierWithoutOverwritingAConcurrentChange() {
+        String buyer = login("buyer");
+        String code = "SUP-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT);
+        var input = Map.<String, Object>of("code", code, "name", "钢卷供应商", "type", "原材料", "phone", "12345");
+        var created = request(HttpMethod.POST, "/purchase/suppliers", buyer, input, 201);
+        var update = new java.util.HashMap<>(input);
+        update.put("active", false);
+        update.put("version", created.path("version").asLong());
+        update.put("phone", "67890");
+        String path = "/purchase/suppliers/" + created.path("supplierId").asText();
+        var changed = request(HttpMethod.PUT, path, buyer, update, 200);
+        assertThat(changed.path("active").asBoolean()).isFalse();
+        assertThat(changed.path("phone").asText()).isEqualTo("67890");
+        assertThat(changed.path("version").asLong()).isEqualTo(2);
+
+        assertThat(request(HttpMethod.POST, "/purchase/suppliers", buyer, input, 409).path("code").asText())
+                .isEqualTo("CODE_EXISTS");
+        assertThat(request(HttpMethod.PUT, path, buyer, update, 409).path("code").asText())
+                .isEqualTo("SUPPLIER_VERSION_CONFLICT");
+        update.put("version", 2);
+        update.put("name", " ");
+        assertThat(request(HttpMethod.PUT, path, buyer, update, 400).path("fields").has("name")).isTrue();
+
+        String filter = "/purchase/suppliers?keyword=" + code + "&active=";
+        assertThat(request(HttpMethod.GET, filter + "true", buyer, null, 200).path("total").asInt()).isZero();
+        assertThat(request(HttpMethod.GET, filter + "false", buyer, null, 200).path("items").get(0)).isEqualTo(changed);
+        var headers = new HttpHeaders();
+        headers.setBearerAuth(buyer);
+        var emptyPage = client.exchange("/api/v1" + filter + "false&type={type}&page=2&size=1", HttpMethod.GET,
+                new HttpEntity<>(headers), JsonNode.class, "原材料").getBody();
+        assertThat(emptyPage.path("page").asInt()).isEqualTo(2);
+        assertThat(emptyPage.path("total").asInt()).isEqualTo(1);
+        assertThat(emptyPage.path("items")).isEmpty();
+    }
+
+    @Test
+    void supplierAccessIsSeparateFromWorkshopRoles() {
+        String buyer = login("buyer");
+        String code = "SUP-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT);
+        var input = Map.of("code", code, "name", "钢卷供应商", "type", "原材料");
+        var created = request(HttpMethod.POST, "/purchase/suppliers", buyer, input, 201);
+        String filter = "/purchase/suppliers?keyword=" + code;
+        String path = "/purchase/suppliers/" + created.path("supplierId").asText();
+        for (var username : List.of("reviewer", "receiver")) {
+            String viewer = login(username);
+            assertThat(request(HttpMethod.GET, filter, viewer, null, 200).path("items").get(0)).isEqualTo(created);
+            request(HttpMethod.POST, "/purchase/suppliers", viewer, input, 403);
+            request(HttpMethod.PUT, path, viewer,
+                    Map.of("code", code, "name", "不应被修改", "type", "原材料", "active", false, "version", 1), 403);
+        }
+        for (var username : List.of("admin", "duty", "repair1")) {
+            String operator = login(username);
+            request(HttpMethod.GET, "/hosts", operator, null, 200);
+            request(HttpMethod.GET, filter, operator, null, 403);
+            request(HttpMethod.POST, "/purchase/suppliers", operator, input, 403);
+        }
+        request(HttpMethod.GET, filter, null, null, 401);
+        request(HttpMethod.GET, "/hosts", buyer, null, 403);
+        request(HttpMethod.GET, "/work-orders", buyer, null, 403);
+        assertThat(request(HttpMethod.GET, filter, buyer, null, 200).path("items").get(0)).isEqualTo(created);
+    }
+
     @Autowired TestRestTemplate client;
     @Autowired Environment environment;
 

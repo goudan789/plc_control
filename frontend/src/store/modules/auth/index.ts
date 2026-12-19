@@ -1,5 +1,5 @@
 import { computed, reactive, ref } from 'vue';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { defineStore } from 'pinia';
 import { localStg, sessionStg } from '@/utils/storage';
 import { fetchLogin } from '@/service/api';
@@ -11,6 +11,7 @@ import { clearAuthStorage, getAuthSession } from './shared';
 
 export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
   const route = useRoute();
+  const router = useRouter();
   const routeStore = useRouteStore();
   const tabStore = useTabStore();
   const { toLogin, redirectFromLogin } = useRouterPush(false);
@@ -19,8 +20,6 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
   const loginError = ref('');
   const userInfo = reactive<Api.Auth.UserInfo>({ userId: '', userName: '', roles: [], buttons: [] });
   const isLogin = computed(() => Boolean(token.value));
-  const isStaticSuper = computed(() => import.meta.env.VITE_AUTH_ROUTE_MODE === 'static'
-    && userInfo.roles.includes(import.meta.env.VITE_STATIC_SUPER_ROLE));
 
   async function resetStore() {
     if (userInfo.userId) localStg.set('lastLoginUserId', userInfo.userId);
@@ -57,12 +56,14 @@ export const useAuthStore = defineStore(SetupStoreId.Auth, () => {
         localStg.remove('globalTabs');
         tabStore.clearTabs();
       }
-      await redirectFromLogin(true);
+      await routeStore.initAuthRoute();
+      const redirect = route.query.redirect;
+      await redirectFromLogin(typeof redirect === 'string' && router.resolve(redirect).name !== 'not-found');
       return true;
     } finally {
       loginLoading.value = false;
     }
   }
 
-  return { token, userInfo, isStaticSuper, isLogin, loginLoading, loginError, resetStore, login, initUserInfo };
+  return { token, userInfo, isLogin, loginLoading, loginError, resetStore, login, initUserInfo };
 });

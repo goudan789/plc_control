@@ -225,7 +225,8 @@
     "login": "Login",
     "iframe-page": "Iframe",
     "home": "Host Overview",
-    "work-orders": "Work orders"
+    "work-orders": "Work orders",
+    "suppliers": "Suppliers"
   },
   "page": {
     "login": {

@@ -1,6 +1,7 @@
 import type { RouteMeta } from 'vue-router';
 import type { RouteKey } from '@elegant-router/types';
 import ElegantVueRouter from '@elegant-router/vue/vite';
+import { purchaseRoles, workshopRoles } from '../../src/constants/access';
 
 export function setupElegantRouter() {
   return ElegantVueRouter({
@@ -35,10 +36,21 @@ export function setupElegantRouter() {
         meta.constant = true;
       }
 
+      if (routeName === 'home') {
+        meta.roles = [...workshopRoles];
+        meta.icon = 'mdi:monitor-dashboard';
+        meta.order = 1;
+      }
       if (routeName === 'work-orders') {
+        meta.roles = [...workshopRoles];
         meta.icon = 'mdi:clipboard-list-outline';
         meta.tabPathOnly = true;
         meta.order = 2;
+      }
+      if (routeName === 'suppliers') {
+        meta.roles = [...purchaseRoles];
+        meta.icon = 'mdi:domain';
+        meta.order = 3;
       }
       return meta;
     }

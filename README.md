@@ -40,6 +40,8 @@ java -jar target/workshop-0.1.0.jar
 
 首次启动在空库创建演示账号 `admin`、`duty`、`repair1` 和 `repair2`，共用你输入的初始密码。后续启动使用已存密码。上述隐藏输入命令适用于 PowerShell 7。
 
+供应商管理使用采购演示账号 `buyer`、`reviewer` 和 `receiver`。采购员 `buyer` 可新增、编辑、启用或停用供应商；审核员和收货员可查询。首次启用采购账号前可在启动平台的 PowerShell 中设置 `$env:WORKSHOP_PURCHASE_INITIAL_PASSWORD = Read-Host '设置采购账号初始密码' -MaskInput`。也可沿用本次启动设置的 `WORKSHOP_INITIAL_PASSWORD`。如果已有账号，重启保留原密码，只会补齐缺失的采购账号。
+
 打开 [工控机总览](http://127.0.0.1:8080/)，用 `admin` 登录。点击「登记工控机」，输入编码、名称和所属产线。确认登记后复制仅本次显示的上报凭据，保留详情窗口。
 
 ### 3. 启动主机监控

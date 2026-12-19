@@ -58,7 +58,7 @@ class Alerts {
     @GetMapping("/{alertId}")
     Map<String,Object> detail(@RequestHeader(value="Authorization",required=false) String header,
                               @PathVariable UUID alertId) {
-        access.role(header);
+        access.requireWorkshopViewer(header);
         return find(alertId.toString());
     }
 
@@ -82,7 +82,7 @@ class Alerts {
                             @RequestParam(required=false) String status, @RequestParam(required=false) Instant from,
                             @RequestParam(required=false) Instant to, @RequestParam(defaultValue="1") int page,
                             @RequestParam(defaultValue="20") int size) {
-        access.role(header);
+        access.requireWorkshopViewer(header);
         if (page < 1) throw ApiError.field("page","页码至少为 1");
         if (size < 1 || size > 100) throw ApiError.field("size","每页数量应在 1 到 100 之间");
         if (type != null && !Set.of(HostAlert.TYPE,"COLLECTOR_HEARTBEAT_LOST","DATA_STALE").contains(type))

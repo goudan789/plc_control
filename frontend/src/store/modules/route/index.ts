@@ -138,6 +138,7 @@ export const useRouteStore = defineStore(SetupStoreId.Route, () => {
     routeStore.$reset();
 
     resetVueRoutes();
+    handleUpdateRootRouteRedirect(routeHome.value);
 
     // after reset store, need to re-init constant route
     await initConstantRoute();
@@ -194,17 +195,12 @@ export const useRouteStore = defineStore(SetupStoreId.Route, () => {
   /** Init static auth route */
   function initStaticAuthRoute() {
     const { authRoutes: staticAuthRoutes } = createStaticRoutes();
-
-    if (authStore.isStaticSuper) {
-      addAuthRoutes(staticAuthRoutes);
-    } else {
-      const filteredAuthRoutes = filterAuthRoutesByRoles(staticAuthRoutes, authStore.userInfo.roles);
-
-      addAuthRoutes(filteredAuthRoutes);
-    }
-
+    const filteredAuthRoutes = filterAuthRoutesByRoles(staticAuthRoutes, authStore.userInfo.roles);
+    addAuthRoutes(filteredAuthRoutes);
     handleConstantAndAuthRoutes();
-
+    const home = filteredAuthRoutes.some(route => route.name === 'suppliers') ? 'suppliers' : import.meta.env.VITE_ROUTE_HOME;
+    setRouteHome(home);
+    handleUpdateRootRouteRedirect(home);
     setIsInitAuthRoute(true);
   }
 
@@ -269,7 +265,7 @@ export const useRouteStore = defineStore(SetupStoreId.Route, () => {
   }
 
   /**
-   * Update root route redirect when auth route mode is dynamic
+   * Update the root redirect for the authorized home route
    *
    * @param redirectKey Redirect route key
    */
