@@ -28,6 +28,20 @@ record PlanDraft(String department, String purpose, LocalDate neededOn, List<Lin
         }
     }
 
+    record ReviewInput(long version, UUID requestId, PurchasePlans.Decision decision, String reason) {
+        static ReviewInput read(JsonNode body) {
+            requireObject(body, Set.of("version", "requestId", "decision", "reason"), "");
+            String choice = text(body, "decision", "", 12, true);
+            var decision = switch (choice) {
+                case "APPROVE" -> PurchasePlans.Decision.APPROVE;
+                case "REJECT" -> PurchasePlans.Decision.REJECT;
+                default -> throw ApiError.field("decision", "请选择通过或驳回");
+            };
+            return new ReviewInput(readVersion(body, true), readId(body, "requestId", "", true), decision,
+                    text(body, "reason", "", 200, decision == PurchasePlans.Decision.REJECT));
+        }
+    }
+
     static PlanDraft read(JsonNode body, boolean editing) {
         requireObject(body, DRAFT_FIELDS, "");
         if (!editing && body.hasNonNull("version")) throw ApiError.field("version", "新计划由系统生成版本");

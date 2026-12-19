@@ -2,18 +2,19 @@
 import { computed, h, onMounted, onUnmounted, ref } from 'vue';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
-import { purchaseBuyer } from '@/constants/access';
+import { purchaseBuyer, purchaseReviewer } from '@/constants/access';
 import {
-  createPurchasePlan, fetchPurchasePlan, fetchPurchasePlans, submitPurchasePlan, updatePurchasePlan
+  createPurchasePlan, fetchPurchasePlan, fetchPurchasePlans, reviewPurchasePlan, submitPurchasePlan, updatePurchasePlan
 } from '@/service/api/purchase';
 import type {
-  PurchasePlanDetail, PurchasePlanDraft, PurchasePlanFilters, PurchasePlanHeader, PurchasePlanLine, PurchasePlanLineInput,
-  PurchasePlanStatus
+  PurchasePlanDecision, PurchasePlanDetail, PurchasePlanDraft, PurchasePlanFilters, PurchasePlanHeader, PurchasePlanLine,
+  PurchasePlanLineInput, PurchasePlanStatus
 } from '@/service/api/purchase';
 import { useAuthStore } from '@/store/modules/auth';
 
 const auth = useAuthStore();
 const isBuyer = computed(() => auth.userInfo.roles.includes(purchaseBuyer));
+const isReviewer = computed(() => auth.userInfo.roles.includes(purchaseReviewer));
 const pageSize = 20;
 const page = ref(1);
 const total = ref(0);
@@ -22,15 +23,17 @@ const loading = ref(false);
 const listError = ref('');
 const keyword = ref('');
 const departmentFilter = ref('');
-const statusLabels: Record<PurchasePlanStatus, string> = { DRAFT: '草稿', PENDING_REVIEW: '待审核' };
+const statusLabels: Record<PurchasePlanStatus, string> = { DRAFT: '草稿', PENDING_REVIEW: '待审核', APPROVED: '已通过', REJECTED: '已驳回' };
+const statusTypes = { DRAFT: 'default', PENDING_REVIEW: 'warning', APPROVED: 'success', REJECTED: 'error' } as const;
 const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({ value, label }));
 const status = ref<PurchasePlanStatus | null>(
-  !isBuyer.value && auth.userInfo.roles.includes('PURCHASE_REVIEWER') ? 'PENDING_REVIEW' : null
+  !isBuyer.value && isReviewer.value ? 'PENDING_REVIEW' : null
 );
 let filters: PurchasePlanFilters = { status: status.value ?? undefined };
 let listRequest: AbortController | undefined;
 let detailRequest: AbortController | undefined;
 let submitAttempt: { id: string; version: number; requestId: string } | undefined;
+let reviewAttempt: { id: string; version: number; requestId: string; decision: PurchasePlanDecision; reason?: string } | undefined;
 
 type EditorLine = PurchasePlanLineInput & { key: string };
 const emptyLine = (): EditorLine => ({ key: crypto.randomUUID(), materialCode: '', materialName: '', unit: 'T', quantity: '' });
@@ -40,12 +43,27 @@ const drawer = ref(false);
 const newDraft = ref(false);
 const createUnconfirmed = ref(false);
 const detailLoading = ref(false);
-const action = ref<'save' | 'submit'>();
+const action = ref<'save' | 'submit' | PurchasePlanDecision>();
 const issue = ref('');
+const notice = ref('');
+const reviewReason = ref('');
 const fieldErrors = ref<Record<string, string>>({});
 const savedDraft = ref('');
-const editing = computed(() => isBuyer.value && (newDraft.value || detail.value?.status === 'DRAFT'));
+const editing = computed(() => isBuyer.value &&
+  (newDraft.value || detail.value?.status === 'DRAFT' || detail.value?.status === 'REJECTED'));
 const lastSubmission = computed(() => detail.value?.submissions.at(-1));
+const viewingOwnSubmission = computed(() => isReviewer.value && detail.value?.status === 'PENDING_REVIEW'
+  && lastSubmission.value?.submittedBy === auth.userInfo.userId);
+const canReview = computed(() => isReviewer.value && detail.value?.status === 'PENDING_REVIEW'
+  && !!lastSubmission.value && !viewingOwnSubmission.value);
+const lastReview = computed(() => detail.value?.reviews.at(-1));
+const rounds = computed(() => {
+  const reviews = new Map(detail.value?.reviews.map(review => [review.submittedVersion, review]));
+  return detail.value?.submissions.map((submission, index) => ({
+    submission, round: index + 1, review: reviews.get(submission.snapshot.plan.version)
+  })) ?? [];
+});
+const displayedHeader = computed(() => lastSubmission.value?.snapshot.plan ?? detail.value);
 const detailLines = computed(() => lastSubmission.value?.snapshot.lines ?? detail.value?.lines ?? []);
 const openTitle = computed(() => detail.value ? `采购计划 ${detail.value.number}` : newDraft.value ? '新增采购计划' : '采购计划详情');
 const changed = computed(() => JSON.stringify(payload()) !== savedDraft.value);
@@ -61,7 +79,7 @@ const columns: DataTableColumns<PurchasePlanHeader> = [
   { title: '需求日期', key: 'neededOn', width: 125 },
   {
     title: '状态', key: 'status', width: 90,
-    render: plan => h(NTag, { size: 'small', bordered: false, type: plan.status === 'PENDING_REVIEW' ? 'warning' : 'default' },
+    render: plan => h(NTag, { size: 'small', bordered: false, type: statusTypes[plan.status] },
       () => statusLabels[plan.status])
   }
 ];
@@ -169,6 +187,7 @@ function setDetail(plan: PurchasePlanDetail) {
 function clearMessages() {
   fieldErrors.value = {};
   issue.value = '';
+  notice.value = '';
 }
 
 function showNew() {
@@ -179,6 +198,7 @@ function showNew() {
   newDraft.value = true;
   createUnconfirmed.value = false;
   form.value = { department: '', purpose: '', neededOn: '', lines: [emptyLine()] };
+  reviewReason.value = '';
   clearMessages();
   drawer.value = true;
 }
@@ -188,6 +208,7 @@ async function showPlan(id: string) {
   const controller = new AbortController();
   detailRequest = controller;
   clearMessages();
+  reviewReason.value = '';
   detail.value = undefined;
   newDraft.value = false;
   detailLoading.value = true;
@@ -255,6 +276,46 @@ async function submit() {
   }
 }
 
+async function review(decision: PurchasePlanDecision) {
+  const current = detail.value;
+  if (action.value || !current || !canReview.value) return;
+  clearMessages();
+  const reason = reviewReason.value.trim() || undefined;
+  if (decision === 'REJECT' && !reason) {
+    fieldErrors.value = { reason: '驳回时请填写审核意见' };
+    return;
+  }
+  if (reviewAttempt?.id !== current.planId || reviewAttempt.version !== current.version ||
+      reviewAttempt.decision !== decision || reviewAttempt.reason !== reason) {
+    reviewAttempt = { id: current.planId, version: current.version, requestId: crypto.randomUUID(), decision, reason };
+  }
+  action.value = decision;
+  try {
+    const result = await reviewPurchasePlan(current.planId, {
+      version: current.version, requestId: reviewAttempt.requestId, decision, reason
+    });
+    if (result.error) {
+      const problem = result.error.response?.data;
+      if (problem?.code === 'PURCHASE_PLAN_STATE_CONFLICT') {
+        await showPlan(current.planId);
+        if (detail.value?.planId === current.planId) notice.value = '计划状态或版本已变化，已刷新详情。';
+        void loadList();
+      } else {
+        fieldErrors.value = problem?.fields ?? {};
+        issue.value = problem?.message || '审核结果未确认，可用同一请求重试。';
+      }
+      return;
+    }
+    reviewReason.value = '';
+    reviewAttempt = undefined;
+    setDetail(result.data);
+    notice.value = decision === 'APPROVE' ? '采购计划已通过' : '采购计划已驳回';
+    void loadList();
+  } finally {
+    action.value = undefined;
+  }
+}
+
 onMounted(loadList);
 onUnmounted(() => {
   listRequest?.abort();
@@ -302,6 +363,10 @@ onUnmounted(() => {
       <NDrawerContent :title="openTitle" :closable="!action">
         <NSpin v-if="detailLoading" />
         <NAlert v-if="issue" type="error" role="alert" class="mb-12px">{{ issue }}</NAlert>
+        <NAlert v-if="notice" type="info" role="status" class="mb-12px">{{ notice }}</NAlert>
+        <NAlert v-if="detail?.status === 'REJECTED' && lastReview?.reason" type="warning" title="驳回原因" class="mb-12px">
+          {{ lastReview.reason }}
+        </NAlert>
         <NForm v-if="editing && !detailLoading" id="plan-draft" :disabled="Boolean(action)"
           @submit.prevent="save">
           <div class="grid gap-x-14px sm:grid-cols-2">
@@ -352,12 +417,15 @@ onUnmounted(() => {
             </details>
           </NCard>
         </NForm>
-        <template v-else-if="detail && !detailLoading">
+        <template v-else-if="detail && displayedHeader && !detailLoading">
           <NDescriptions :column="1" label-placement="left" bordered class="mb-16px">
             <NDescriptionsItem label="状态">{{ statusLabels[detail.status] }}</NDescriptionsItem>
-            <NDescriptionsItem label="需求车间">{{ detail.department }}</NDescriptionsItem>
-            <NDescriptionsItem label="用途">{{ detail.purpose }}</NDescriptionsItem>
-            <NDescriptionsItem label="需求日期">{{ detail.neededOn }}</NDescriptionsItem>
+            <NDescriptionsItem label="需求车间">{{ displayedHeader.department }}</NDescriptionsItem>
+            <NDescriptionsItem label="用途">{{ displayedHeader.purpose }}</NDescriptionsItem>
+            <NDescriptionsItem label="需求日期">{{ displayedHeader.neededOn }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="lastSubmission" label="提交人">
+              {{ lastSubmission.submittedByName ?? lastSubmission.submittedBy }}
+            </NDescriptionsItem>
             <NDescriptionsItem v-if="lastSubmission" label="提交时间（北京时间）">
               {{ time.format(new Date(lastSubmission.submittedAt)) }}
             </NDescriptionsItem>
@@ -365,14 +433,45 @@ onUnmounted(() => {
           <h3 class="mb-10px font-600">{{ lastSubmission ? '本次提交明细' : '物料明细' }}</h3>
           <NDataTable :columns="lineColumns" :data="detailLines" :row-key="row => row.planLineId" :scroll-x="650" />
         </template>
+        <NAlert v-if="viewingOwnSubmission" type="info" class="mt-16px">本轮由你提交，请由另一位审核员处理。</NAlert>
+        <section v-if="rounds.length && !detailLoading" class="mt-20px" aria-labelledby="purchase-review-history">
+          <h3 id="purchase-review-history" class="mb-8px font-600">提交与审核历史</h3>
+          <NCollapse>
+            <NCollapseItem v-for="{ submission, round, review: entry } in rounds" :key="submission.snapshot.plan.version"
+              :name="round" :title="`第 ${round} 轮 · ${entry ? (entry.decision === 'APPROVE' ? '已通过' : '已驳回') : '待审核'}`">
+              <NDescriptions :column="1" label-placement="left" size="small" class="mb-12px">
+                <NDescriptionsItem label="提交人">{{ submission.submittedByName ?? submission.submittedBy }}</NDescriptionsItem>
+                <NDescriptionsItem label="提交时间（北京时间）">{{ time.format(new Date(submission.submittedAt)) }}</NDescriptionsItem>
+                <NDescriptionsItem label="需求车间">{{ submission.snapshot.plan.department }}</NDescriptionsItem>
+                <NDescriptionsItem label="用途">{{ submission.snapshot.plan.purpose }}</NDescriptionsItem>
+                <NDescriptionsItem label="需求日期">{{ submission.snapshot.plan.neededOn }}</NDescriptionsItem>
+                <NDescriptionsItem v-if="entry" label="审核人">{{ entry.reviewedByName ?? entry.reviewedBy }}</NDescriptionsItem>
+                <NDescriptionsItem v-if="entry" label="审核时间（北京时间）">{{ time.format(new Date(entry.reviewedAt)) }}</NDescriptionsItem>
+                <NDescriptionsItem v-if="entry?.reason" label="审核意见">{{ entry.reason }}</NDescriptionsItem>
+              </NDescriptions>
+              <NDataTable :columns="lineColumns" :data="submission.snapshot.lines" :row-key="row => row.planLineId" :scroll-x="650" />
+            </NCollapseItem>
+          </NCollapse>
+        </section>
         <template #footer>
-          <NSpace>
-            <NButton :disabled="Boolean(action)" @click="drawer = false">关闭</NButton>
-            <NButton v-if="editing && !detailLoading" attr-type="submit" form="plan-draft" :loading="action === 'save'"
-              :disabled="createUnconfirmed || (Boolean(action) && action !== 'save')">保存草稿</NButton>
-            <NButton v-if="editing && detail" type="primary" :loading="action === 'submit'"
-              :disabled="changed || (Boolean(action) && action !== 'submit')" @click="submit">提交审核</NButton>
-          </NSpace>
+          <div class="w-full">
+            <NFormItem v-if="canReview" label="审核意见（驳回必填）" label-for="plan-review-reason"
+              :feedback="fieldErrors.reason" :validation-status="fieldErrors.reason ? 'error' : undefined">
+              <NInput v-model:value="reviewReason" :input-props="{ id: 'plan-review-reason' }" :maxlength="200"
+                :disabled="Boolean(action)" placeholder="填写审核意见" />
+            </NFormItem>
+            <NSpace justify="end">
+              <NButton :disabled="Boolean(action)" @click="drawer = false">关闭</NButton>
+              <NButton v-if="editing && !detailLoading" attr-type="submit" form="plan-draft" :loading="action === 'save'"
+                :disabled="createUnconfirmed || (Boolean(action) && action !== 'save')">保存草稿</NButton>
+              <NButton v-if="editing && detail" type="primary" :loading="action === 'submit'"
+                :disabled="changed || (Boolean(action) && action !== 'submit')" @click="submit">提交审核</NButton>
+              <NButton v-if="canReview" type="error" secondary :loading="action === 'REJECT'"
+                :disabled="Boolean(action) && action !== 'REJECT'" @click="review('REJECT')">驳回计划</NButton>
+              <NButton v-if="canReview" type="primary" :loading="action === 'APPROVE'"
+                :disabled="Boolean(action) && action !== 'APPROVE'" @click="review('APPROVE')">通过审核</NButton>
+            </NSpace>
+          </div>
         </template>
       </NDrawerContent>
     </NDrawer>

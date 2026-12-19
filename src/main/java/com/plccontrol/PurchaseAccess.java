@@ -7,6 +7,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
@@ -37,8 +38,12 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
         if (read && principal.roles().stream().noneMatch(VIEWERS::contains)) {
             throw new ApiError(403, "FORBIDDEN", "仅采购角色可查看采购记录");
         }
-        if (!read && !principal.hasRole(Access.PURCHASE_BUYER)) {
-            throw new ApiError(403, "FORBIDDEN", "仅采购员可维护采购记录");
+        if (!read) {
+            boolean review = "/api/v1/purchase/plans/{planId}/review".equals(
+                    request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE));
+            if (!principal.hasRole(review ? Access.PURCHASE_REVIEWER : Access.PURCHASE_BUYER)) {
+                throw new ApiError(403, "FORBIDDEN", review ? "需要审核权限才能审核计划" : "仅采购员可维护采购记录");
+            }
         }
         request.setAttribute(ACTOR, principal.userId());
         return true;

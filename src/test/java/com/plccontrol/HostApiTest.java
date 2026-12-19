@@ -1291,6 +1291,97 @@ class HostApiTest {
         assertThat(sent.at("/submissions/0/submittedBy").asText()).isEqualTo(actorId);
     }
 
+    @Test
+    void reviewerRejectsAndApprovesAResubmissionWithBothSnapshotsIntact() {
+        String buyer = login("buyer");
+        String reviewer = login("reviewer");
+        String path = submittedPurchasePlan(buyer, "25.125");
+        var reject = Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "REJECT", "reason", " 请复核需求量 ");
+        var rejected = request(HttpMethod.POST, path + "/review", reviewer, reject, 200);
+        assertThat(rejected.path("status").asText()).isEqualTo("REJECTED");
+        assertThat(rejected.path("version").asInt()).isEqualTo(3);
+        assertThat(rejected.at("/reviews/0/reason").asText()).isEqualTo("请复核需求量");
+        assertThat(rejected.at("/reviews/0/reviewedByName").asText()).isEqualTo("reviewer");
+        assertThat(rejected.at("/reviews/0/reviewedAt").isTextual()).isTrue();
+
+        var draft = purchasePlan("复核后的车间", "35.750");
+        draft.put("version", 3);
+        var edited = request(HttpMethod.PUT, path, buyer, draft, 200);
+        assertThat(edited.path("status").asText()).isEqualTo("REJECTED");
+        assertThat(edited.at("/lines/0/quantity").asText()).isEqualTo("35.750");
+        request(HttpMethod.POST, path + "/submit", buyer, Map.of("version", 4, "requestId", UUID.randomUUID()), 200);
+        var approve = Map.of("version", 5, "requestId", UUID.randomUUID(), "decision", "APPROVE");
+        var approved = request(HttpMethod.POST, path + "/review", reviewer, approve, 200);
+        assertThat(approved.path("status").asText()).isEqualTo("APPROVED");
+        assertThat(approved.path("version").asInt()).isEqualTo(6);
+        assertThat(approved.at("/submissions/0/snapshot/lines/0/quantity").asText()).isEqualTo("25.125");
+        assertThat(approved.at("/submissions/1/snapshot/lines/0/quantity").asText()).isEqualTo("35.750");
+        assertThat(approved.at("/approvedSnapshot/lines/0/quantity").asText()).isEqualTo("35.750");
+        assertThat(approved.path("reviews")).hasSize(2);
+        assertThat(approved.at("/reviews/1/decision").asText()).isEqualTo("APPROVE");
+        assertThat(request(HttpMethod.POST, path + "/review", reviewer, reject, 200)).isEqualTo(rejected);
+        assertThat(request(HttpMethod.POST, path + "/review", reviewer, approve, 200)).isEqualTo(approved);
+        assertThat(request(HttpMethod.POST, path + "/review", reviewer,
+                Map.of("version", 2, "requestId", reject.get("requestId"), "decision", "REJECT", "reason", "不同的原因"), 409)
+                .path("code").asText()).isEqualTo("IDEMPOTENCY_KEY_REUSED");
+        draft.put("version", 6);
+        request(HttpMethod.PUT, path, buyer, draft, 409);
+        assertThat(request(HttpMethod.GET, path, buyer, null, 200)).isEqualTo(approved);
+    }
+
+    @Test
+    void reviewRequiresAnotherAuthorizedAccountAndAReasonForRejection() {
+        String admin = login("admin");
+        String reviewer = login("reviewer");
+        String path = submittedPurchasePlan(admin, "7");
+        var approve = Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "APPROVE");
+        assertThat(request(HttpMethod.POST, path + "/review", admin, approve, 403).path("code").asText())
+                .isEqualTo("PURCHASE_PLAN_SELF_REVIEW");
+        request(HttpMethod.POST, path + "/review", login("buyer"), approve, 403);
+        request(HttpMethod.POST, path + "/review", login("receiver"), Map.of(), 403);
+        var invalid = request(HttpMethod.POST, path + "/review", reviewer,
+                Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "REJECT", "reason", "\u00a0"), 400);
+        assertThat(invalid.path("fields").has("reason")).isTrue();
+        var current = request(HttpMethod.GET, path, reviewer, null, 200);
+        assertThat(current.path("status").asText()).isEqualTo("PENDING_REVIEW");
+        assertThat(current.path("reviews")).isEmpty();
+        assertThat(request(HttpMethod.POST, path + "/review", reviewer, approve, 200).path("status").asText())
+                .isEqualTo("APPROVED");
+    }
+
+    @Test
+    void competingPurchaseReviewsSaveOnlyOneDecisionForTheSubmittedVersion() throws Exception {
+        String path = submittedPurchasePlan(login("buyer"), "11");
+        String reviewer = login("reviewer");
+        String admin = login("admin");
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var barrier = new CyclicBarrier(2);
+            String url = client.getRootUri() + "/api/v1" + path + "/review";
+            var approved = executor.submit(() -> postTogether(url, reviewer,
+                    Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "APPROVE"), barrier));
+            var rejected = executor.submit(() -> postTogether(url, admin,
+                    Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "REJECT", "reason", "需补规格"), barrier));
+            var results = List.of(approved.get(10, TimeUnit.SECONDS), rejected.get(10, TimeUnit.SECONDS));
+            assertThat(results.stream().map(result -> result.getStatusCode().value()).toList()).containsExactlyInAnyOrder(200, 409);
+            var conflict = results.stream().filter(result -> result.getStatusCode().value() == 409).findFirst().orElseThrow();
+            var current = request(HttpMethod.GET, path, reviewer, null, 200);
+            assertThat(conflict.getBody().path("currentVersion").asInt()).isEqualTo(3);
+            assertThat(conflict.getBody().path("currentStatus").asText()).isEqualTo(current.path("status").asText());
+            assertThat(current.path("reviews")).hasSize(1);
+            assertThat(current.path("submissions")).hasSize(1);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private String submittedPurchasePlan(String buyer, String quantity) {
+        var draft = request(HttpMethod.POST, "/purchase/plans", buyer, purchasePlan("采购审核验收车间", quantity), 201);
+        String path = "/purchase/plans/" + draft.path("planId").asText();
+        request(HttpMethod.POST, path + "/submit", buyer, Map.of("version", 1, "requestId", UUID.randomUUID()), 200);
+        return path;
+    }
+
     private Map<String, Object> purchasePlan(String department, String quantity) {
         var body = new java.util.HashMap<String, Object>();
         body.put("department", department);

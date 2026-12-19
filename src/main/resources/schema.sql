@@ -86,6 +86,19 @@ CREATE TABLE IF NOT EXISTS purchase_plan_submission (
     FOREIGN KEY (plan_id) REFERENCES purchase_plan(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS purchase_plan_review (
+    plan_id CHAR(36) NOT NULL,
+    submitted_version BIGINT NOT NULL,
+    reviewed_by CHAR(36) NOT NULL,
+    request_id CHAR(36) NOT NULL,
+    decision VARCHAR(12) NOT NULL,
+    reason VARCHAR(200),
+    reviewed_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (plan_id, submitted_version),
+    UNIQUE (plan_id, reviewed_by, request_id),
+    FOREIGN KEY (plan_id, submitted_version) REFERENCES purchase_plan_submission(plan_id, submitted_version)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS ingest_session (
     host_id CHAR(36) PRIMARY KEY,
     session_id CHAR(36) NOT NULL UNIQUE,

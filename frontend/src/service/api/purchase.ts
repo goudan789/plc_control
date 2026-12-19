@@ -49,7 +49,8 @@ export function updateSupplier(id: string, data: SupplierInput & { active: boole
   return request<Supplier>({ url: `${suppliersUrl}/${encodeURIComponent(id)}`, method: 'put', data });
 }
 
-export type PurchasePlanStatus = 'DRAFT' | 'PENDING_REVIEW';
+export type PurchasePlanStatus = 'DRAFT' | 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED';
+export type PurchasePlanDecision = 'APPROVE' | 'REJECT';
 
 export interface PurchasePlanLineInput {
   planLineId?: string;
@@ -83,16 +84,34 @@ export interface PurchasePlanHeader extends Omit<PurchasePlanDraft, 'lines'> {
   version: number;
 }
 
+interface PurchasePlanSnapshot {
+  plan: PurchasePlanHeader;
+  lines: PurchasePlanLine[];
+}
+
 export interface PlanSubmission {
   requestId: string;
   submittedBy: string;
+  submittedByName: string | null;
   submittedAt: string;
-  snapshot: { plan: PurchasePlanHeader; lines: PurchasePlanLine[] };
+  snapshot: PurchasePlanSnapshot;
+}
+
+export interface PlanReview {
+  submittedVersion: number;
+  requestId: string;
+  reviewedBy: string;
+  reviewedByName: string | null;
+  reviewedAt: string;
+  decision: PurchasePlanDecision;
+  reason: string | null;
 }
 
 export interface PurchasePlanDetail extends PurchasePlanHeader {
   lines: PurchasePlanLine[];
   submissions: PlanSubmission[];
+  reviews: PlanReview[];
+  approvedSnapshot: PurchasePlanSnapshot | null;
 }
 
 export interface PurchasePlanFilters {
@@ -122,4 +141,10 @@ export function updatePurchasePlan(id: string, data: PurchasePlanDraft & { versi
 
 export function submitPurchasePlan(id: string, data: { version: number; requestId: string }) {
   return request<PurchasePlanDetail>({ url: `${planUrl(id)}/submit`, method: 'post', data });
+}
+
+export function reviewPurchasePlan(id: string, data: {
+  version: number; requestId: string; decision: PurchasePlanDecision; reason?: string;
+}) {
+  return request<PurchasePlanDetail>({ url: `${planUrl(id)}/review`, method: 'post', data });
 }
