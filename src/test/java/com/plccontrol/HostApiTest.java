@@ -1300,6 +1300,8 @@ class HostApiTest {
         var rejected = request(HttpMethod.POST, path + "/review", reviewer, reject, 200);
         assertThat(rejected.path("status").asText()).isEqualTo("REJECTED");
         assertThat(rejected.path("version").asInt()).isEqualTo(3);
+        assertThat(rejected.at("/reviews/0/submittedVersion").asInt()).isEqualTo(2);
+        assertThat(rejected.at("/reviews/0/resultVersion").asInt()).isEqualTo(3);
         assertThat(rejected.at("/reviews/0/reason").asText()).isEqualTo("请复核需求量");
         assertThat(rejected.at("/reviews/0/reviewedByName").asText()).isEqualTo("reviewer");
         assertThat(rejected.at("/reviews/0/reviewedAt").isTextual()).isTrue();

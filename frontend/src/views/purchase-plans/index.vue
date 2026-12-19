@@ -12,6 +12,7 @@ import type {
 } from '@/service/api/purchase';
 import { useAuthStore } from '@/store/modules/auth';
 
+const props = defineProps<{ reviewEntry?: boolean }>();
 const auth = useAuthStore();
 const isBuyer = computed(() => auth.userInfo.roles.includes(purchaseBuyer));
 const isReviewer = computed(() => auth.userInfo.roles.includes(purchaseReviewer));
@@ -26,9 +27,8 @@ const departmentFilter = ref('');
 const statusLabels: Record<PurchasePlanStatus, string> = { DRAFT: '草稿', PENDING_REVIEW: '待审核', APPROVED: '已通过', REJECTED: '已驳回' };
 const statusTypes = { DRAFT: 'default', PENDING_REVIEW: 'warning', APPROVED: 'success', REJECTED: 'error' } as const;
 const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({ value, label }));
-const status = ref<PurchasePlanStatus | null>(
-  !isBuyer.value && isReviewer.value ? 'PENDING_REVIEW' : null
-);
+const defaultStatus = props.reviewEntry || (!isBuyer.value && isReviewer.value) ? 'PENDING_REVIEW' : null;
+const status = ref<PurchasePlanStatus | null>(defaultStatus);
 let filters: PurchasePlanFilters = { status: status.value ?? undefined };
 let listRequest: AbortController | undefined;
 let detailRequest: AbortController | undefined;
@@ -49,7 +49,7 @@ const notice = ref('');
 const reviewReason = ref('');
 const fieldErrors = ref<Record<string, string>>({});
 const savedDraft = ref('');
-const editing = computed(() => isBuyer.value &&
+const editing = computed(() => !props.reviewEntry && isBuyer.value &&
   (newDraft.value || detail.value?.status === 'DRAFT' || detail.value?.status === 'REJECTED'));
 const lastSubmission = computed(() => detail.value?.submissions.at(-1));
 const viewingOwnSubmission = computed(() => isReviewer.value && detail.value?.status === 'PENDING_REVIEW'
@@ -63,8 +63,12 @@ const rounds = computed(() => {
     submission, round: index + 1, review: reviews.get(submission.snapshot.plan.version)
   })) ?? [];
 });
-const displayedHeader = computed(() => lastSubmission.value?.snapshot.plan ?? detail.value);
-const detailLines = computed(() => lastSubmission.value?.snapshot.lines ?? detail.value?.lines ?? []);
+const detailLines = computed(() => detail.value?.lines ?? []);
+const lineHeading = computed(() => {
+  if (detail.value?.status === 'PENDING_REVIEW') return '本次提交明细';
+  if (detail.value?.status === 'APPROVED') return '通过的物料明细';
+  return '物料明细';
+});
 const openTitle = computed(() => detail.value ? `采购计划 ${detail.value.number}` : newDraft.value ? '新增采购计划' : '采购计划详情');
 const changed = computed(() => JSON.stringify(payload()) !== savedDraft.value);
 const time = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
@@ -167,7 +171,7 @@ function search() {
 function resetFilters() {
   keyword.value = '';
   departmentFilter.value = '';
-  status.value = null;
+  status.value = defaultStatus;
   search();
 }
 
@@ -259,17 +263,22 @@ async function submit() {
   if (action.value || !current || !editing.value || changed.value) return;
   clearMessages();
   action.value = 'submit';
-  if (submitAttempt?.id !== current.planId || submitAttempt.version !== current.version) {
-    submitAttempt = { id: current.planId, version: current.version, requestId: crypto.randomUUID() };
-  }
+  const previous = submitAttempt?.id === current.planId && submitAttempt.version === current.version ? submitAttempt : undefined;
+  const attempt = previous ?? { id: current.planId, version: current.version, requestId: crypto.randomUUID() };
+  submitAttempt = attempt;
   try {
-    const result = await submitPurchasePlan(current.planId, { version: current.version, requestId: submitAttempt.requestId });
+    const result = await submitPurchasePlan(current.planId, { version: current.version, requestId: attempt.requestId });
     if (result.error) {
       issue.value = result.error.response?.data?.message || '提交未确认，可用同一请求重试。';
       return;
     }
     submitAttempt = undefined;
-    setDetail(result.data);
+    if (previous) {
+      await showPlan(current.planId);
+      if (detail.value?.planId === current.planId) notice.value = '原提交请求已确认，已刷新当前状态。';
+    } else {
+      setDetail(result.data);
+    }
     void loadList();
   } finally {
     action.value = undefined;
@@ -285,14 +294,14 @@ async function review(decision: PurchasePlanDecision) {
     fieldErrors.value = { reason: '驳回时请填写审核意见' };
     return;
   }
-  if (reviewAttempt?.id !== current.planId || reviewAttempt.version !== current.version ||
-      reviewAttempt.decision !== decision || reviewAttempt.reason !== reason) {
-    reviewAttempt = { id: current.planId, version: current.version, requestId: crypto.randomUUID(), decision, reason };
-  }
+  const previous = reviewAttempt?.id === current.planId && reviewAttempt.version === current.version &&
+    reviewAttempt.decision === decision && reviewAttempt.reason === reason ? reviewAttempt : undefined;
+  const attempt = previous ?? { id: current.planId, version: current.version, requestId: crypto.randomUUID(), decision, reason };
+  reviewAttempt = attempt;
   action.value = decision;
   try {
     const result = await reviewPurchasePlan(current.planId, {
-      version: current.version, requestId: reviewAttempt.requestId, decision, reason
+      version: current.version, requestId: attempt.requestId, decision, reason
     });
     if (result.error) {
       const problem = result.error.response?.data;
@@ -308,8 +317,13 @@ async function review(decision: PurchasePlanDecision) {
     }
     reviewReason.value = '';
     reviewAttempt = undefined;
-    setDetail(result.data);
-    notice.value = decision === 'APPROVE' ? '采购计划已通过' : '采购计划已驳回';
+    if (previous) {
+      await showPlan(current.planId);
+      if (detail.value?.planId === current.planId) notice.value = '原审核请求已确认，已刷新当前状态。';
+    } else {
+      setDetail(result.data);
+      notice.value = decision === 'APPROVE' ? '采购计划已通过' : '采购计划已驳回';
+    }
     void loadList();
   } finally {
     action.value = undefined;
@@ -327,9 +341,9 @@ onUnmounted(() => {
 
 <template>
   <section class="min-w-0">
-    <NCard title="采购计划" class="min-w-0">
+    <NCard :title="props.reviewEntry ? '采购审核' : '采购计划'" class="min-w-0">
       <template #header-extra>
-        <NButton v-if="isBuyer" type="primary" @click="showNew">新增采购计划</NButton>
+        <NButton v-if="isBuyer && !props.reviewEntry" type="primary" @click="showNew">新增采购计划</NButton>
       </template>
       <NForm class="mb-16px grid gap-12px sm:grid-cols-2 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_150px_auto] lg:items-end"
         :show-feedback="false" @submit.prevent="search">
@@ -417,20 +431,20 @@ onUnmounted(() => {
             </details>
           </NCard>
         </NForm>
-        <template v-else-if="detail && displayedHeader && !detailLoading">
+        <template v-else-if="detail && !detailLoading">
           <NDescriptions :column="1" label-placement="left" bordered class="mb-16px">
             <NDescriptionsItem label="状态">{{ statusLabels[detail.status] }}</NDescriptionsItem>
-            <NDescriptionsItem label="需求车间">{{ displayedHeader.department }}</NDescriptionsItem>
-            <NDescriptionsItem label="用途">{{ displayedHeader.purpose }}</NDescriptionsItem>
-            <NDescriptionsItem label="需求日期">{{ displayedHeader.neededOn }}</NDescriptionsItem>
-            <NDescriptionsItem v-if="lastSubmission" label="提交人">
+            <NDescriptionsItem label="需求车间">{{ detail.department }}</NDescriptionsItem>
+            <NDescriptionsItem label="用途">{{ detail.purpose }}</NDescriptionsItem>
+            <NDescriptionsItem label="需求日期">{{ detail.neededOn }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="lastSubmission" label="最近提交人">
               {{ lastSubmission.submittedByName ?? lastSubmission.submittedBy }}
             </NDescriptionsItem>
-            <NDescriptionsItem v-if="lastSubmission" label="提交时间（北京时间）">
+            <NDescriptionsItem v-if="lastSubmission" label="最近提交时间（北京时间）">
               {{ time.format(new Date(lastSubmission.submittedAt)) }}
             </NDescriptionsItem>
           </NDescriptions>
-          <h3 class="mb-10px font-600">{{ lastSubmission ? '本次提交明细' : '物料明细' }}</h3>
+          <h3 class="mb-10px font-600">{{ lineHeading }}</h3>
           <NDataTable :columns="lineColumns" :data="detailLines" :row-key="row => row.planLineId" :scroll-x="650" />
         </template>
         <NAlert v-if="viewingOwnSubmission" type="info" class="mt-16px">本轮由你提交，请由另一位审核员处理。</NAlert>

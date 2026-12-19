@@ -22,6 +22,7 @@ export const views: Record<LastLevelRouteKey, RouteComponent | (() => Promise<Ro
   login: () => import("@/views/_builtin/login/index.vue"),
   home: () => import("@/views/home/index.vue"),
   "purchase-plans": () => import("@/views/purchase-plans/index.vue"),
+  "purchase-reviews": () => import("@/views/purchase-reviews/index.vue"),
   suppliers: () => import("@/views/suppliers/index.vue"),
   "work-orders": () => import("@/views/work-orders/index.vue"),
 };

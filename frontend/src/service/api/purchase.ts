@@ -99,6 +99,7 @@ export interface PlanSubmission {
 
 export interface PlanReview {
   submittedVersion: number;
+  resultVersion: number;
   requestId: string;
   reviewedBy: string;
   reviewedByName: string | null;

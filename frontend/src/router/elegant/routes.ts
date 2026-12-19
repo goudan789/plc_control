@@ -89,6 +89,18 @@ export const generatedRoutes: GeneratedRoute[] = [
     }
   },
   {
+    name: 'purchase-reviews',
+    path: '/purchase-reviews',
+    component: 'layout.base$view.purchase-reviews',
+    meta: {
+      title: 'purchase-reviews',
+      i18nKey: 'route.purchase-reviews',
+      roles: ['PURCHASE_REVIEWER'],
+      icon: 'mdi:clipboard-check-outline',
+      order: 5
+    }
+  },
+  {
     name: 'suppliers',
     path: '/suppliers',
     component: 'layout.base$view.suppliers',

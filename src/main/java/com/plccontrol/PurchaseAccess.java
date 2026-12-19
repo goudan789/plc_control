@@ -25,7 +25,7 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(this).addPathPatterns("/api/v1/purchase/suppliers/**", "/api/v1/purchase/plans/**");
+        registry.addInterceptor(this).addPathPatterns("/api/v1/purchase/suppliers/**", PurchasePlans.API_PATH + "/**");
     }
 
     @Override
@@ -39,7 +39,7 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
             throw new ApiError(403, "FORBIDDEN", "仅采购角色可查看采购记录");
         }
         if (!read) {
-            boolean review = "/api/v1/purchase/plans/{planId}/review".equals(
+            boolean review = (PurchasePlans.API_PATH + PurchasePlans.REVIEW_PATH).equals(
                     request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE));
             if (!principal.hasRole(review ? Access.PURCHASE_REVIEWER : Access.PURCHASE_BUYER)) {
                 throw new ApiError(403, "FORBIDDEN", review ? "需要审核权限才能审核计划" : "仅采购员可维护采购记录");

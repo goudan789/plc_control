@@ -23,8 +23,10 @@ import java.util.Optional;
 import java.util.UUID;
 
 @RestController
-@RequestMapping("/api/v1/purchase/plans")
+@RequestMapping(PurchasePlans.API_PATH)
 class PurchasePlans {
+    static final String API_PATH = "/api/v1/purchase/plans";
+    static final String REVIEW_PATH = "/{planId}/review";
     private static final String PLAN = "SELECT id AS plan_id, number, department, purpose, needed_on, status, version FROM purchase_plan ";
     private static final String FILTER = """
             WHERE (:keyword IS NULL OR LOCATE(:keyword, number) > 0 OR LOCATE(:keyword, purpose) > 0)
@@ -68,7 +70,7 @@ class PurchasePlans {
     record Snapshot(Header plan, List<Line> lines) {}
     record Submission(String requestId, String submittedBy, String submittedByName, Instant submittedAt,
                       long requestedVersion, Snapshot snapshot) {}
-    record Review(long submittedVersion, String requestId, String reviewedBy, String reviewedByName,
+    record Review(long submittedVersion, long resultVersion, String requestId, String reviewedBy, String reviewedByName,
                   Instant reviewedAt, Decision decision, String reason) {}
     record Detail(String planId, String number, String department, String purpose, LocalDate neededOn, Status status,
                   long version, List<Line> lines, List<Submission> submissions, List<Review> reviews,
@@ -176,7 +178,7 @@ class PurchasePlans {
         return detail(snapshot);
     }
 
-    @PostMapping("/{planId}/review")
+    @PostMapping(REVIEW_PATH)
     @Transactional(isolation = Isolation.READ_COMMITTED)
     Detail review(@PathVariable UUID planId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
         var input = PlanDraft.ReviewInput.read(body);
@@ -194,7 +196,7 @@ class PurchasePlans {
             var data = submittedVersion(id, saved.submittedVersion()).snapshot();
             var plan = data.plan();
             var outcome = new Header(plan.planId(), plan.number(), plan.department(), plan.purpose(), plan.neededOn(),
-                    saved.decision().result, plan.version() + 1);
+                    saved.decision().result, saved.resultVersion());
             return detail(new Snapshot(outcome, data.lines()));
         }
         if (current.status() != Status.PENDING_REVIEW || current.version() != input.version()) throw conflict(current);
@@ -244,7 +246,8 @@ class PurchasePlans {
     }
 
     private Review mapReview(ResultSet row, int index) throws SQLException {
-        return new Review(row.getLong("submitted_version"), row.getString("request_id"), row.getString("reviewed_by"),
+        long submittedVersion = row.getLong("submitted_version");
+        return new Review(submittedVersion, submittedVersion + 1, row.getString("request_id"), row.getString("reviewed_by"),
                 row.getString("reviewed_by_name"), row.getObject("reviewed_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
                 Decision.valueOf(row.getString("decision")), row.getString("reason"));
     }

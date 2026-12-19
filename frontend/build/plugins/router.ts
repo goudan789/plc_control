@@ -1,7 +1,7 @@
 import type { RouteMeta } from 'vue-router';
 import type { RouteKey } from '@elegant-router/types';
 import ElegantVueRouter from '@elegant-router/vue/vite';
-import { purchaseRoles, workshopRoles } from '../../src/constants/access';
+import { purchaseReviewer, purchaseRoles, workshopRoles } from '../../src/constants/access';
 
 export function setupElegantRouter() {
   return ElegantVueRouter({
@@ -56,6 +56,11 @@ export function setupElegantRouter() {
         meta.roles = [...purchaseRoles];
         meta.icon = 'mdi:clipboard-text-outline';
         meta.order = 4;
+      }
+      if (routeName === 'purchase-reviews') {
+        meta.roles = [purchaseReviewer];
+        meta.icon = 'mdi:clipboard-check-outline';
+        meta.order = 5;
       }
       return meta;
     }
