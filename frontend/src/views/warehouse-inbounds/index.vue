@@ -47,7 +47,7 @@ const locationOptions = computed(() => locations.value.map(row => ({
   label: row.code + ' · ' + row.name, value: row.locationId, disabled: row.frozen
 })));
 const lineOptions = computed(() => sourceLines.value.map(row => ({
-  label: row.materialName + ' · ' + row.specification.materialCode + ' · ' + specificationLabel(row.specification),
+  label: row.specification.materialName + ' · ' + row.specification.materialCode + ' · ' + specificationLabel(row.specification),
   value: row.contractLineId
 })));
 
@@ -101,6 +101,8 @@ watch([tab, page, filters, refresh], async ([currentTab, currentPage, currentFil
     total.value = result.data?.total ?? 0;
     if (result.error) listError.value = '读取入库单失败。';
   }
+  const lastPage = Math.max(1, Math.ceil(total.value / size));
+  if (!listError.value && currentPage > lastPage) page.value = lastPage;
   busy.value = false;
 }, { immediate: true });
 
@@ -260,7 +262,7 @@ onMounted(loadLocations);
                 <thead><tr><th>物料</th><th>规格</th><th>正式接收</th><th>已入库</th><th>待入库</th></tr></thead>
                 <tbody>
                   <tr v-for="line in sourceLines" :key="line.contractLineId">
-                    <td>{{ line.materialName }} · {{ line.specification.materialCode }}</td>
+                    <td>{{ line.specification.materialName }} · {{ line.specification.materialCode }}</td>
                     <td>{{ specificationLabel(line.specification) }}</td>
                     <td>{{ line.acceptedQuantity }} {{ line.specification.unit }}</td>
                     <td>{{ line.inboundQuantity }}</td>
@@ -277,10 +279,12 @@ onMounted(loadLocations);
               <NForm :disabled="saving || confirming" :show-feedback="false">
                 <div v-for="(line, index) in allocations" :key="line.key" class="mb-12px grid gap-8px md:grid-cols-[2fr_1fr_112px_auto]">
                   <NFormItem :label="'到货明细 ' + (index + 1)">
-                    <NSelect v-model:value="line.contractLineId" filterable :options="lineOptions" placeholder="请选择明细" />
+                    <NSelect :value="line.contractLineId || null" filterable :options="lineOptions" placeholder="请选择明细"
+                      @update:value="value => line.contractLineId = typeof value === 'string' ? value : ''" />
                   </NFormItem>
-                  <NFormItem label="库位">
-                    <NSelect v-model:value="line.locationId" filterable :options="locationOptions" placeholder="请选择库位" />
+                  <NFormItem :id="'inbound-location-' + index" label="库位">
+                    <NSelect :value="line.locationId || null" filterable :options="locationOptions" placeholder="请选择库位"
+                      @update:value="value => line.locationId = typeof value === 'string' ? value : ''" />
                   </NFormItem>
                   <NFormItem label="数量">
                     <NInput v-model:value="line.quantity" inputmode="decimal" :input-props="{ 'aria-label': '入库数量 ' + (index + 1) }" />
@@ -311,6 +315,7 @@ onMounted(loadLocations);
             <NButton :loading="saving" :disabled="confirming" @click="saveDraft">保存草稿</NButton>
             <NPopconfirm
               v-if="detail?.inbound.status === 'DRAFT'" :disabled="saving || confirming || draftState() !== initialDraft"
+              positive-text="确认"
               @positive-click="confirmSavedDraft"
             >
               <template #trigger>

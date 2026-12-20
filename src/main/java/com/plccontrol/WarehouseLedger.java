@@ -54,14 +54,26 @@ class WarehouseLedger {
     record Location(String locationId, String code, String name, long version, boolean frozen) {}
     record Filters(String materialCode, String unit, String locationId, String batchId, String deliveryNo, String specificationKey) {}
     record Page<T>(List<T> items, int page, int size, long total) {}
-    record StockSummary(String materialName, ContractAllocations.Specification specification, String specificationKey,
+    record MaterialSpecification(String materialName, String materialCode, String material, String grade, String unit,
+                                 String widthMm, String thicknessMm, String widthToleranceMm, String thicknessToleranceMm) {
+        MaterialSpecification(String name, ContractAllocations.Specification identity) {
+            this(name, identity.materialCode(), identity.material(), identity.grade(), identity.unit(), identity.widthMm(),
+                    identity.thicknessMm(), identity.widthToleranceMm(), identity.thicknessToleranceMm());
+        }
+
+        ContractAllocations.Specification identity() {
+            return new ContractAllocations.Specification(materialCode, material, grade, unit, widthMm, thicknessMm,
+                    widthToleranceMm, thicknessToleranceMm);
+        }
+    }
+    record StockSummary(MaterialSpecification specification, String specificationKey,
                         String onHandQuantity, String availableQuantity) {}
     record StockDetail(String batchId, String receiptId, String contractLineId, long sourceVersion, String deliveryNo,
-                       String locationId, String locationCode, String locationName, String materialName,
-                       ContractAllocations.Specification specification, String onHandQuantity, String availableQuantity) {}
+                       String locationId, String locationCode, String locationName, MaterialSpecification specification,
+                       String onHandQuantity, String availableQuantity) {}
     record Movement(String movementId, String batchId, String receiptId, String contractLineId, long sourceVersion,
-                    String deliveryNo, String locationId, String locationCode, String locationName, String materialName,
-                    ContractAllocations.Specification specification, String sourceType, String sourceId, String quantity,
+                    String deliveryNo, String locationId, String locationCode, String locationName,
+                    MaterialSpecification specification, String sourceType, String sourceId, String quantity,
                     String balanceAfter, String actorId, String actorName, String occurredAt) {}
     private record Replay(String requestSnapshot, String responseSnapshot) {}
 
@@ -84,7 +96,7 @@ class WarehouseLedger {
     }
 
     void requireUnstocked(String receiptId, long sourceVersion) {
-        // Purchase reversal already owns the receipt lock. Warehouse confirmations take only the warehouse lock.
+        // Purchase reversal and warehouse confirmations both take the receipt lock before the warehouse lock.
         lock();
         boolean hasStock = db.sql("""
                 SELECT EXISTS(SELECT 1 FROM warehouse_inbound
@@ -99,8 +111,7 @@ class WarehouseLedger {
                 .orElseThrow(() -> new ApiError(404, "LOCATION_NOT_FOUND", "找不到库位"));
     }
 
-    String findOrCreateBatch(String receiptId, String contractLineId, long sourceVersion, String materialName,
-                             ContractAllocations.Specification specification) {
+    String findOrCreateBatch(String receiptId, String contractLineId, long sourceVersion, MaterialSpecification specification) {
         var existing = db.sql("""
                 SELECT id FROM warehouse_batch WHERE receipt_id = ? AND contract_line_id = ? AND source_version = ?
                 """).params(receiptId, contractLineId, sourceVersion).query(String.class).optional();
@@ -109,7 +120,7 @@ class WarehouseLedger {
         db.sql("""
                 INSERT INTO warehouse_batch(id, receipt_id, contract_line_id, source_version, material_name, specification)
                 VALUES (?, ?, ?, ?, ?, ?)
-                """).params(id, receiptId, contractLineId, sourceVersion, materialName, write(specification)).update();
+                """).params(id, receiptId, contractLineId, sourceVersion, specification.materialName(), write(specification.identity())).update();
         return id;
     }
 
@@ -128,8 +139,7 @@ class WarehouseLedger {
         var total = stockQuery(BALANCES + "SELECT COUNT(*) FROM (" + SUMMARY_ROWS + ") summary_rows", filters)
                 .query(Long.class).single();
         var items = paginate(stockQuery(BALANCES + SUMMARY_ROWS + " ORDER BY spec_key", filters), page, size)
-                .query((row, index) -> new StockSummary(row.getString("material_name"),
-                        read(row.getString("spec_key"), ContractAllocations.Specification.class), row.getString("spec_key"),
+                .query((row, index) -> new StockSummary(specification(row, "spec_key"), row.getString("spec_key"),
                         quantity(row.getBigDecimal("on_hand")), quantity(row.getBigDecimal("available")))).list();
         return new Page<>(items, page, size, total);
     }
@@ -143,7 +153,7 @@ class WarehouseLedger {
                 .query((row, index) -> new StockDetail(row.getString("id"), row.getString("receipt_id"),
                         row.getString("contract_line_id"), row.getLong("source_version"), row.getString("delivery_no"),
                         row.getString("location_id"), row.getString("location_code"), row.getString("location_name"),
-                        row.getString("material_name"), read(row.getString("specification"), ContractAllocations.Specification.class),
+                        specification(row, "specification"),
                         quantity(row.getBigDecimal("balance")), quantity(row.getBoolean("frozen") ? BigDecimal.ZERO : row.getBigDecimal("balance"))))
                 .list();
         return new Page<>(items, page, size, total);
@@ -176,8 +186,7 @@ class WarehouseLedger {
     private Movement mapMovement(ResultSet row, int index) throws SQLException {
         return new Movement(row.getString("id"), row.getString("batch_id"), row.getString("receipt_id"),
                 row.getString("contract_line_id"), row.getLong("source_version"), row.getString("delivery_no"),
-                row.getString("location_id"), row.getString("location_code"), row.getString("location_name"),
-                row.getString("material_name"), read(row.getString("specification"), ContractAllocations.Specification.class),
+                row.getString("location_id"), row.getString("location_code"), row.getString("location_name"), specification(row, "specification"),
                 row.getString("source_type"), row.getString("source_id"), quantity(row.getBigDecimal("quantity")),
                 quantity(row.getBigDecimal("balance_after")), row.getString("actor_id"), row.getString("username"),
                 utc(row, "occurred_at"));
@@ -187,6 +196,10 @@ class WarehouseLedger {
                                                    LocalDateTime from, LocalDateTime to) {
         return stockQuery(sql, filter).param("sourceType", sourceType).param("sourceId", sourceId)
                 .param("fromTime", from).param("toTime", to);
+    }
+
+    MaterialSpecification specification(ResultSet row, String column) throws SQLException {
+        return new MaterialSpecification(row.getString("material_name"), read(row.getString(column), ContractAllocations.Specification.class));
     }
 
     private JdbcClient.StatementSpec stockQuery(String sql, Filters filter) {

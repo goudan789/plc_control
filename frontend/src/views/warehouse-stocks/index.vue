@@ -2,10 +2,10 @@
 import { computed, h, onMounted, ref, watch } from 'vue';
 import { NButton } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
-import { fetchStockDetails, fetchStockMovements, fetchStockSummary, fetchWarehouseLocations } from '@/service/api/warehouse';
-import type { StockDetail, StockMovement, StockSummary, WarehouseLocation } from '@/service/api/warehouse';
+import { fetchStockDetails, fetchStockMovements, fetchStockSummary, fetchWarehouseLocations, fetchWarehouseReceipt } from '@/service/api/warehouse';
+import type { StockDetail, StockMovement, StockSummary, WarehouseLocation, WarehouseReceiptSource } from '@/service/api/warehouse';
 import WarehouseMovements from '@/components/business/warehouse-movements.vue';
-import { specificationLabel } from '../warehouse-shared';
+import { specificationLabel, warehouseTime } from '../warehouse-shared';
 
 const locations = ref<WarehouseLocation[]>([]);
 const search = ref({ materialCode: '', deliveryNo: '', locationId: null as string | null });
@@ -26,6 +26,10 @@ const movementPage = ref(1);
 const movementTotal = ref(0);
 const movementLoading = ref(false);
 const movementError = ref('');
+const sourceId = ref<string>();
+const sourceReceipt = ref<WarehouseReceiptSource>();
+const sourceLoading = ref(false);
+const sourceError = ref('');
 const options = computed(() => locations.value.map(row => ({ label: row.code + ' · ' + row.name, value: row.locationId })));
 
 function drill(row: StockSummary) {
@@ -48,7 +52,7 @@ function openMovement(row: StockDetail) {
 
 const summaryColumns: DataTableColumns<StockSummary> = [
   { title: '物料', key: 'materialName', minWidth: 180,
-    render: row => row.materialName + ' · ' + row.specification.materialCode },
+    render: row => row.specification.materialName + ' · ' + row.specification.materialCode },
   { title: '规格', key: 'specification', minWidth: 175, render: row => specificationLabel(row.specification) },
   { title: '单位', key: 'unit', width: 78, render: row => row.specification.unit },
   { title: '账面量', key: 'onHandQuantity', minWidth: 110 },
@@ -59,10 +63,11 @@ const summaryColumns: DataTableColumns<StockSummary> = [
 
 const detailColumns: DataTableColumns<StockDetail> = [
   { title: '物料', key: 'materialName', minWidth: 180,
-    render: row => row.materialName + ' · ' + row.specification.materialCode },
+    render: row => row.specification.materialName + ' · ' + row.specification.materialCode },
   { title: '规格', key: 'specification', minWidth: 165, render: row => specificationLabel(row.specification) },
   { title: '批次', key: 'batchId', minWidth: 125, render: row => row.batchId.slice(0, 8).toUpperCase() },
-  { title: '来源磅单', key: 'deliveryNo', minWidth: 160 },
+  { title: '来源磅单', key: 'deliveryNo', minWidth: 160, render: row =>
+    h(NButton, { text: true, type: 'primary', onClick: () => sourceId.value = row.receiptId }, () => row.deliveryNo) },
   { title: '库位', key: 'locationCode', minWidth: 145,
     render: row => row.locationCode + ' · ' + row.locationName },
   { title: '账面量', key: 'onHandQuantity', minWidth: 115,
@@ -121,6 +126,20 @@ watch([selected, movementPage], async ([locationStock, currentPage], _prev, onCl
   if (result.error) movementError.value = '读取库存流水失败。';
 });
 
+watch(sourceId, async (id, _prev, onCleanup) => {
+  if (!id) return;
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  sourceReceipt.value = undefined;
+  sourceError.value = '';
+  sourceLoading.value = true;
+  const result = await fetchWarehouseReceipt(id, controller.signal);
+  if (controller.signal.aborted) return;
+  sourceReceipt.value = result.data ?? undefined;
+  sourceLoading.value = false;
+  if (result.error) sourceError.value = result.error.response?.data?.message || '读取原磅单失败。';
+});
+
 onMounted(async () => {
   const result = await fetchWarehouseLocations();
   if (result.data) locations.value = result.data;
@@ -144,7 +163,7 @@ onMounted(async () => {
     </NForm>
     <NAlert v-if="error || locationError" :type="error ? 'error' : 'warning'" class="mt-12px">{{ error || locationError }}</NAlert>
     <NTag v-if="tab === 'details' && specification" class="mt-12px" closable @close="switchTab('details')">
-      {{ specification.materialName }} · {{ specification.specification.materialCode }} · {{ specificationLabel(specification.specification) }}
+      {{ specification.specification.materialName }} · {{ specification.specification.materialCode }} · {{ specificationLabel(specification.specification) }}
     </NTag>
     <NDataTable v-if="tab === 'summary'" class="mt-16px" :columns="summaryColumns" :data="summaries" :loading="busy" :scroll-x="790" />
     <NDataTable v-else class="mt-16px" :columns="detailColumns" :data="details" :loading="busy" :scroll-x="1120" />
@@ -158,10 +177,38 @@ onMounted(async () => {
       <p v-if="selected">{{ selected.deliveryNo }} · 批次 {{ selected.batchId }} · {{ selected.locationCode }}</p>
       <NAlert v-if="movementError" type="error">{{ movementError }}</NAlert>
       <NSpin :show="movementLoading">
-        <WarehouseMovements v-if="movements.length" :items="movements" />
+        <WarehouseMovements v-if="movements.length" :items="movements" inspect-receipt @receipt="id => sourceId = id" />
         <NEmpty v-else-if="!movementLoading && !movementError" description="暂无流水" />
       </NSpin>
       <NPagination v-if="movementTotal > size" v-model:page="movementPage" class="mt-16px" :item-count="movementTotal" :page-size="size" />
     </NDrawerContent>
   </NDrawer>
+  <NModal :show="Boolean(sourceId)" preset="card" title="原磅单" class="max-w-[min(800px,calc(100vw-32px))]"
+    @update:show="show => { if (!show) sourceId = undefined; }">
+    <NAlert v-if="sourceError" type="error">{{ sourceError }}</NAlert>
+    <NSpin :show="sourceLoading">
+      <template v-if="sourceReceipt">
+        <NDescriptions bordered size="small" :column="2" class="mb-16px">
+          <NDescriptionsItem label="磅单号">{{ sourceReceipt.receipt.deliveryNo }}</NDescriptionsItem>
+          <NDescriptionsItem label="合同号">{{ sourceReceipt.receipt.contractNumber }}</NDescriptionsItem>
+          <NDescriptionsItem label="供应商">{{ sourceReceipt.receipt.supplierName }}</NDescriptionsItem>
+          <NDescriptionsItem label="到货时间">{{ warehouseTime(sourceReceipt.receipt.arrivedAt) }}</NDescriptionsItem>
+        </NDescriptions>
+        <div class="overflow-x-auto">
+          <NTable size="small">
+            <thead><tr><th>物料</th><th>规格</th><th>过磅量</th><th>正式接收</th><th>退回量</th></tr></thead>
+            <tbody>
+              <tr v-for="line in sourceReceipt.lines" :key="line.contractLineId">
+                <td>{{ line.specification.materialName }} · {{ line.specification.materialCode }}</td>
+                <td>{{ specificationLabel(line.specification) }}</td>
+                <td>{{ line.weighedQuantity }} {{ line.specification.unit }}</td>
+                <td>{{ line.acceptedQuantity }} {{ line.specification.unit }}</td>
+                <td>{{ line.returnedQuantity }} {{ line.specification.unit }}</td>
+              </tr>
+            </tbody>
+          </NTable>
+        </div>
+      </template>
+    </NSpin>
+  </NModal>
 </template>

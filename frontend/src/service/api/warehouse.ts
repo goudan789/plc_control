@@ -16,6 +16,7 @@ export interface WarehouseLocation {
 }
 
 export interface MaterialSpecification {
+  materialName: string;
   materialCode: string;
   material: string | null;
   grade: string | null;
@@ -39,7 +40,6 @@ export interface PendingReceiptHeader {
 
 export interface PendingReceiptLine {
   contractLineId: string;
-  materialName: string;
   specification: MaterialSpecification;
   acceptedQuantity: string;
   inboundQuantity: string;
@@ -51,6 +51,17 @@ export interface PendingReceipt {
   lines: PendingReceiptLine[];
   correctionPreparation: boolean;
   blockedReason: string | null;
+}
+
+export interface WarehouseReceiptSource {
+  receipt: PendingReceiptHeader;
+  lines: Array<{
+    contractLineId: string;
+    specification: MaterialSpecification;
+    weighedQuantity: string;
+    acceptedQuantity: string;
+    returnedQuantity: string;
+  }>;
 }
 
 export interface InboundHeader {
@@ -92,12 +103,10 @@ interface StockSource {
   locationId: string;
   locationCode: string;
   locationName: string;
-  materialName: string;
   specification: MaterialSpecification;
 }
 
 export interface StockSummary {
-  materialName: string;
   specification: MaterialSpecification;
   specificationKey: string;
   onHandQuantity: string;
@@ -136,6 +145,7 @@ interface StockParams extends PageParams {
   materialCode?: string;
   locationId?: string;
   deliveryNo?: string;
+  specificationKey?: string;
 }
 
 const prefix = '/warehouse';
@@ -178,10 +188,13 @@ export function confirmInbound(id: string, data: { version: number; requestId: s
 export function fetchReceiptInbounds(id: string, params: PageParams, signal: AbortSignal) {
   return request<WarehousePage<InboundDetail>>({ url: prefix + '/receipts/' + id + '/inbounds', params, signal });
 }
+export function fetchWarehouseReceipt(id: string, signal: AbortSignal) {
+  return request<WarehouseReceiptSource>({ url: prefix + '/receipts/' + id, signal });
+}
 export function fetchStockSummary(params: StockParams, signal: AbortSignal) {
   return request<WarehousePage<StockSummary>>({ url: prefix + '/stocks/summary', params, signal });
 }
-export function fetchStockDetails(params: StockParams & { specificationKey?: string }, signal: AbortSignal) {
+export function fetchStockDetails(params: StockParams, signal: AbortSignal) {
   return request<WarehousePage<StockDetail>>({ url: prefix + '/stocks/details', params, signal });
 }
 export function fetchStockMovements(params: PageParams & { batchId: string; locationId: string }, signal: AbortSignal) {

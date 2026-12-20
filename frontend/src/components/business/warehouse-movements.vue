@@ -2,7 +2,8 @@
 import type { StockMovement } from '@/service/api/warehouse';
 import { warehouseTime } from '@/views/warehouse-shared';
 
-defineProps<{ items: StockMovement[] }>();
+defineProps<{ items: StockMovement[]; inspectReceipt?: boolean }>();
+const emit = defineEmits<{ receipt: [receiptId: string] }>();
 </script>
 
 <template>
@@ -22,8 +23,11 @@ defineProps<{ items: StockMovement[] }>();
       <tbody>
         <tr v-for="movement in items" :key="movement.movementId">
           <td class="whitespace-nowrap">{{ warehouseTime(movement.occurredAt) }}</td>
-          <td>{{ movement.materialName }}</td>
-          <td>{{ movement.deliveryNo }}</td>
+          <td>{{ movement.specification.materialName }}</td>
+          <td>
+            <NButton v-if="inspectReceipt" text type="primary" @click="emit('receipt', movement.receiptId)">{{ movement.deliveryNo }}</NButton>
+            <template v-else>{{ movement.deliveryNo }}</template>
+          </td>
           <td class="whitespace-nowrap">{{ movement.locationCode }} · {{ movement.locationName }}</td>
           <td class="whitespace-nowrap">{{ movement.quantity }} {{ movement.specification.unit }}</td>
           <td class="whitespace-nowrap">{{ movement.balanceAfter }} {{ movement.specification.unit }}</td>

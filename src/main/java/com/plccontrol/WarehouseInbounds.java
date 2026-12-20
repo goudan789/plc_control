@@ -55,16 +55,19 @@ class WarehouseInbounds {
 
     record Receipt(String receiptId, long sourceVersion, String status, String deliveryNo, String contractNumber,
                    String contractStatus, String supplierName, String arrivedAt) {}
-    record ReceiptLine(String contractLineId, String materialName, ContractAllocations.Specification specification,
+    record ReceiptLine(String contractLineId, MaterialSpecification specification,
                        String acceptedQuantity, String inboundQuantity, String remainingQuantity) {}
     record PendingReceipt(Receipt receipt, List<ReceiptLine> lines, boolean correctionPreparation, String blockedReason) {}
+    record SourceLine(String contractLineId, MaterialSpecification specification, String weighedQuantity,
+                      String acceptedQuantity, String returnedQuantity) {}
+    record ReceiptSource(Receipt receipt, List<SourceLine> lines) {}
     record Inbound(String inboundId, String receiptId, long sourceVersion, String status, long version, String deliveryNo,
                    String contractNumber, String note, String createdBy, String createdAt, String confirmedBy,
                    String confirmerName, String confirmedAt) {}
     record InboundLine(String contractLineId, String locationId, String locationCode, String materialName, String quantity) {}
     record InboundDetail(Inbound inbound, List<InboundLine> lines, List<Movement> movements, List<ReceiptLine> receiptLines) {}
 
-    private record Line(String contractLineId, String locationId, String quantity) {}
+    private record Line(String contractLineId, String locationId, BigDecimal quantity) {}
     private record DraftInput(String receiptId, long sourceVersion, String requestId, Long version, String note, List<Line> lines) {
         static DraftInput read(JsonNode body, boolean editing) {
             PlanDraft.requireObject(body, editing ? Set.of("receiptId", "sourceVersion", "requestId", "version", "note", "lines")
@@ -86,7 +89,7 @@ class WarehouseInbounds {
                 if (!lineLocations.add(Map.entry(contractLineId, locationId))) {
                     throw ApiError.field(prefix + "locationId", "同一到货明细在一个库位只需填写一行");
                 }
-                lines.add(new Line(contractLineId, locationId, quantity(PlanDraft.decimal(row, "quantity", prefix, true, true))));
+                lines.add(new Line(contractLineId, locationId, PlanDraft.decimal(row, "quantity", prefix, true, true).setScale(3)));
             }
             return new DraftInput(PlanDraft.readId(body, "receiptId", "", true).toString(), sourceVersion.longValue(),
                     PlanDraft.readId(body, "requestId", "", true).toString(), PlanDraft.readVersion(body, editing),
@@ -134,6 +137,23 @@ class WarehouseInbounds {
         String reason = !"POSTED".equals(receipt.status()) ? "该磅单尚无有效的正式到货版本"
                 : lines.stream().noneMatch(line -> new BigDecimal(line.remainingQuantity()).signum() > 0) ? "该磅单已完成入库" : null;
         return new PendingReceipt(receipt, lines, false, reason);
+    }
+
+    @GetMapping(API_PATH + "/receipts/{receiptId}")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    ReceiptSource source(@PathVariable UUID receiptId) {
+        var receipt = receipt(receiptId.toString());
+        if (!"POSTED".equals(receipt.status())) throw new ApiError(404, "RECEIPT_NOT_FOUND", "找不到正式到货的磅单");
+        var lines = db.sql("""
+                SELECT p.contract_line_id, cl.specification->>'$.materialName' AS material_name, cl.specification->'$.specification' AS specification,
+                    p.weighed_quantity, p.accepted_quantity, p.returned_quantity
+                FROM purchase_receipt_line p JOIN purchase_contract_line cl ON cl.id = p.contract_line_id
+                WHERE p.receipt_id = ? ORDER BY p.position
+                """).param(receipt.receiptId()).query((row, index) -> new SourceLine(row.getString("contract_line_id"),
+                ledger.specification(row, "specification"),
+                quantity(row.getBigDecimal("weighed_quantity")), quantity(row.getBigDecimal("accepted_quantity")),
+                quantity(row.getBigDecimal("returned_quantity")))).list();
+        return new ReceiptSource(receipt, lines);
     }
 
     @GetMapping(API_PATH + "/inbounds")
@@ -229,14 +249,14 @@ class WarehouseInbounds {
             var current = inbound(id);
             requireDraft(current, input.version());
             var source = sourceLines(current.receiptId(), current.sourceVersion());
-            var lines = lines(id).stream().map(line -> new Line(line.contractLineId(), line.locationId(), line.quantity())).toList();
+            var lines = lines(id).stream().map(line -> new Line(line.contractLineId(), line.locationId(), new BigDecimal(line.quantity()))).toList();
             validateLines(lines, source);
             validateRemaining(lines, source);
             for (var line : lines) {
                 var stock = source.get(line.contractLineId());
                 String batch = ledger.findOrCreateBatch(current.receiptId(), line.contractLineId(), current.sourceVersion(),
-                        stock.materialName(), stock.specification());
-                ledger.postInbound(id, batch, line.locationId(), new BigDecimal(line.quantity()), actor);
+                        stock.specification());
+                ledger.postInbound(id, batch, line.locationId(), line.quantity(), actor);
             }
             db.sql("""
                     UPDATE warehouse_inbound SET status = 'CONFIRMED', version = version + 1,
@@ -269,8 +289,7 @@ class WarehouseInbounds {
                 """).param(receiptId).query((row, index) -> {
             var accepted = row.getBigDecimal("accepted_quantity");
             var stocked = row.getBigDecimal("inbound_quantity");
-            return new ReceiptLine(row.getString("contract_line_id"), row.getString("material_name"),
-                    ledger.read(row.getString("specification"), ContractAllocations.Specification.class),
+            return new ReceiptLine(row.getString("contract_line_id"), ledger.specification(row, "specification"),
                     quantity(accepted), quantity(stocked), quantity(accepted.subtract(stocked)));
         }).list();
     }
@@ -297,7 +316,7 @@ class WarehouseInbounds {
 
     private void validateRemaining(List<Line> lines, Map<String, ReceiptLine> source) {
         var totals = new LinkedHashMap<String, BigDecimal>();
-        for (var line : lines) totals.merge(line.contractLineId(), new BigDecimal(line.quantity()), BigDecimal::add);
+        for (var line : lines) totals.merge(line.contractLineId(), line.quantity(), BigDecimal::add);
         for (var total : totals.entrySet()) {
             var line = source.get(total.getKey());
             if (total.getValue().compareTo(new BigDecimal(line.remainingQuantity())) > 0) {
@@ -342,7 +361,7 @@ class WarehouseInbounds {
             db.sql("""
                     INSERT INTO warehouse_inbound_line(inbound_id, position, contract_line_id, location_id, quantity)
                     VALUES (?, ?, ?, ?, ?)
-                    """).params(id, position, line.contractLineId(), line.locationId(), new BigDecimal(line.quantity())).update();
+                    """).params(id, position, line.contractLineId(), line.locationId(), line.quantity()).update();
         }
     }
 

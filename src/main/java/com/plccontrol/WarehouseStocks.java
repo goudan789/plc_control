@@ -85,9 +85,10 @@ class WarehouseStocks {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Page<StockSummary> summaries(@RequestParam(required = false) String materialCode, @RequestParam(required = false) String unit,
                                  @RequestParam(required = false) UUID locationId, @RequestParam(required = false) String deliveryNo,
+                                 @RequestParam(required = false) String specificationKey,
                                  @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
         validatePage(page, size);
-        return ledger.summaries(filters(materialCode, unit, locationId, null, deliveryNo, null), page, size);
+        return ledger.summaries(filters(materialCode, unit, locationId, null, deliveryNo, specificationKey), page, size);
     }
 
     @GetMapping("/stocks/details")

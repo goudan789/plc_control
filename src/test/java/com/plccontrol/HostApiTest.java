@@ -2196,6 +2196,10 @@ class HostApiTest {
         var details = request(HttpMethod.GET, "/warehouse/stocks/details?deliveryNo=" + deliveryNo, keeper, null, 200);
         assertThat(details.path("items").size()).isEqualTo(2);
         assertThat(details.at("/items/0/batchId")).isEqualTo(details.at("/items/1/batchId"));
+        var source = request(HttpMethod.GET, "/warehouse/receipts/" + receiptId, keeper, null, 200);
+        assertThat(source.at("/receipt/deliveryNo").asText()).isEqualTo(deliveryNo);
+        assertThat(source.at("/lines/0/specification/materialName").asText()).isEqualTo("冷轧卷");
+        assertThat(source.at("/lines/0/weighedQuantity").asText()).isEqualTo("35.000");
         var trace = request(HttpMethod.GET, "/warehouse/receipts/" + receiptId + "/inbounds", buyer, null, 200);
         assertThat(trace.path("items").size()).isEqualTo(2);
         assertThat(trace.at("/items/0/movements/0/deliveryNo").asText()).isEqualTo(deliveryNo);
@@ -2372,15 +2376,17 @@ class HostApiTest {
         var summary = request(HttpMethod.GET, "/warehouse/stocks/summary?materialCode=" + materialCode, keeper, null, 200);
         assertThat(summary.path("total").asInt()).isEqualTo(2);
         for (var item : summary.path("items")) {
-            var url = org.springframework.web.util.UriComponentsBuilder.fromUriString(client.getRootUri() + "/api/v1/warehouse/stocks/details")
-                    .queryParam("specificationKey", "{key}").encode().buildAndExpand(item.path("specificationKey").asText()).toUri();
-            var headers = new HttpHeaders();
-            headers.setBearerAuth(keeper);
-            var response = client.exchange(url, HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class);
-            assertThat(response.getStatusCode().value()).isEqualTo(200);
-            var details = response.getBody();
-            assertThat(details.path("total").asInt()).isEqualTo(1);
-            assertThat(details.at("/items/0/onHandQuantity")).isEqualTo(item.path("onHandQuantity"));
+            for (var view : List.of("summary", "details")) {
+                var url = org.springframework.web.util.UriComponentsBuilder.fromUriString(client.getRootUri() + "/api/v1/warehouse/stocks/" + view)
+                        .queryParam("specificationKey", "{key}").encode().buildAndExpand(item.path("specificationKey").asText()).toUri();
+                var headers = new HttpHeaders();
+                headers.setBearerAuth(keeper);
+                var response = client.exchange(url, HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class);
+                assertThat(response.getStatusCode().value()).isEqualTo(200);
+                var filtered = response.getBody();
+                assertThat(filtered.path("total").asInt()).isEqualTo(1);
+                assertThat(filtered.at("/items/0/onHandQuantity")).isEqualTo(item.path("onHandQuantity"));
+            }
         }
     }
 
