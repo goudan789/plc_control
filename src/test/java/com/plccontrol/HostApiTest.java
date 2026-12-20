@@ -1784,6 +1784,150 @@ class HostApiTest {
         assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("482.000");
     }
 
+    @Test
+    void shortClosureKeepsOriginalContractAndLetsOnlyTheUnreceivedAmountBeRepurchased() {
+        var buyer = login("buyer");
+        var reviewer = login("reviewer");
+        var receiver = login("receiver");
+        var plan = approvedContractPlan(buyer, reviewer, "500");
+        String line = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "500", List.of(allocation(line, "500"))), 200);
+        String id = contract.path("contractId").asText();
+        String path = "/purchase/contracts/" + id;
+        var arrived = request(HttpMethod.POST, path + "/receipts", receiver,
+                receiptInput(contract, "ARRIVED", "492", "492", "0", List.of(allocation(line, "492"))), 201);
+        String arrivedPath = "/purchase/receipts/" + arrived.path("receiptId").asText() + "/submit";
+        var receiptAction = receiptAction(1);
+        var posted = request(HttpMethod.POST, arrivedPath, receiver, receiptAction, 200);
+        var lateDraftInput = receiptInput(contract, "OLD-DRAFT", "8", "8", "0", List.of(allocation(line, "8")));
+        var late = request(HttpMethod.POST, path + "/receipts", receiver, lateDraftInput, 201);
+        var active = request(HttpMethod.GET, path, reviewer, null, 200);
+        long version = active.path("version").asLong();
+        assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/availableQuantity").asText()).isEqualTo("0.000");
+        request(HttpMethod.POST, path + "/close", receiver, closeAction(version, "供应商不再交付"), 403);
+        assertThat(request(HttpMethod.POST, path + "/close", buyer, closeAction(version, null), 400).path("fields").has("reason")).isTrue();
+
+        var action = closeAction(version, "供应商确认剩余 8 吨不再发货");
+        var closed = request(HttpMethod.POST, path + "/close", buyer, action, 200);
+        assertThat(closed.path("status").asText()).isEqualTo("CLOSED");
+        assertThat(closed.at("/closure/type").asText()).isEqualTo("SHORT");
+        assertThat(closed.at("/closure/reason").asText()).isEqualTo(action.get("reason"));
+        assertThat(closed.at("/closure/closedByName").asText()).isEqualTo("buyer");
+        assertThat(Instant.parse(closed.at("/closure/closedAt").asText())).isNotNull();
+        assertThat(closed.at("/closure/requestedVersion").asLong()).isEqualTo(version);
+        assertThat(closed.at("/closure/resultVersion").asLong()).isEqualTo(version + 1);
+        assertThat(closed.at("/receiptProgress/0/signedQuantity").asText()).isEqualTo("500.000");
+        assertThat(closed.at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("492.000");
+        assertThat(closed.at("/receiptProgress/0/outstandingQuantity").asText()).isEqualTo("8.000");
+        assertThat(request(HttpMethod.GET, "/purchase/contracts?status=CLOSED&planId=" + plan.path("planId").asText(),
+                reviewer, null, 200).at("/items/0/contractId").asText()).isEqualTo(id);
+        assertThat(request(HttpMethod.GET, path, reviewer, null, 200)).isEqualTo(closed);
+        var changed = new java.util.HashMap<>(action);
+        changed.put("reason", "另一个原因");
+        assertThat(request(HttpMethod.POST, path + "/close", buyer, changed, 409).path("code").asText()).isEqualTo("IDEMPOTENCY_KEY_REUSED");
+
+        request(HttpMethod.POST, path + "/receipts", receiver, lateDraftInput, 409);
+        request(HttpMethod.POST, "/purchase/receipts/" + late.path("receiptId").asText() + "/submit", receiver, receiptAction(1), 409);
+        assertThat(request(HttpMethod.POST, arrivedPath, receiver, receiptAction, 200)).isEqualTo(posted);
+        var commitment = readContractPlan(buyer, plan).at("/lineCommitments/0");
+        assertThat(commitment.path("availableQuantity").asText()).isEqualTo("8.000");
+        assertThat(commitment.path("signedOutstandingQuantity").asText()).isEqualTo("0.000");
+        assertThat(commitment.path("acceptedQuantity").asText()).isEqualTo("492.000");
+        String supplier = contractSupplier(buyer);
+        activateContract(buyer, contractDraft(buyer, supplier, "9", List.of(allocation(line, "9"))), 409);
+        activateContract(buyer, contractDraft(buyer, supplier, "8", List.of(allocation(line, "8"))), 200);
+        assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/availableQuantity").asText()).isEqualTo("0.000");
+        assertThat(request(HttpMethod.POST, path + "/close", buyer, action, 200)).isEqualTo(closed);
+    }
+
+    @Test
+    void unresolvedReceiptsBlockClosureUntilTheContractCanBeClosedAsFulfilled() {
+        var buyer = login("buyer");
+        var receiver = login("receiver");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "10");
+        String line = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "10", List.of(allocation(line, "10"))), 200);
+        String path = "/purchase/contracts/" + contract.path("contractId").asText();
+        submitReceiptDraft(path, receiver, receiptInput(contract, "FIRST", "9", "9", "0", List.of(allocation(line, "9"))));
+        var pending = submitReceiptDraft(path, receiver, receiptInput(contract, "PENDING", "2", "2", "0", List.of(allocation(line, "2"))));
+        String receiptPath = "/purchase/receipts/" + pending.path("receiptId").asText();
+        long current = pending.at("/pendingReview/contractVersion").asLong();
+        var attempt = closeAction(current, "供应商不再送货");
+        var blocked = request(HttpMethod.POST, path + "/close", buyer, attempt, 409);
+        assertThat(blocked.path("code").asText()).isEqualTo("PURCHASE_CONTRACT_UNRESOLVED_RECEIPT");
+        assertThat(blocked.path("receiptId").asText()).isEqualTo(pending.path("receiptId").asText());
+        assertThat(blocked.path("receiptStatus").asText()).isEqualTo("PENDING_REVIEW");
+        var rejected = request(HttpMethod.POST, receiptPath + "/review", buyer, receiptReview(pending, "REJECT", "退回多出的 1 吨"), 200);
+        assertThat(request(HttpMethod.POST, path + "/close", buyer, attempt, 409).path("receiptStatus").asText()).isEqualTo("NEEDS_ACTION");
+        var handled = request(HttpMethod.PUT, receiptPath, receiver, receiptReturnInput(contract, "PENDING", "2", "1", "1",
+                "多出的 1 吨已退回", List.of(allocation(line, "1")), rejected.path("version").asLong()), 200);
+        request(HttpMethod.POST, receiptPath + "/submit", receiver, receiptAction(handled.path("version").asLong()), 200);
+        var finished = request(HttpMethod.POST, path + "/close", buyer, closeAction(current + 1, null), 200);
+        assertThat(finished.at("/closure/type").asText()).isEqualTo("FULFILLED");
+        assertThat(finished.at("/closure/reason").isNull()).isTrue();
+        assertThat(finished.at("/receiptProgress/0/outstandingQuantity").asText()).isEqualTo("0.000");
+        assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/availableQuantity").asText()).isEqualTo("0.000");
+    }
+
+    @Test
+    void concurrentContractClosureAndReceiptCommitUseOneLockedVersion() throws Exception {
+        var buyer = login("buyer");
+        var receiver = login("receiver");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "20");
+        String line = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "20", List.of(allocation(line, "20"))), 200);
+        String path = "/purchase/contracts/" + contract.path("contractId").asText();
+        submitReceiptDraft(path, receiver, receiptInput(contract, "FIRST", "15", "15", "0", List.of(allocation(line, "15"))));
+        var draft = request(HttpMethod.POST, path + "/receipts", receiver,
+                receiptInput(contract, "LAST", "5", "5", "0", List.of(allocation(line, "5"))), 201);
+        String receiptPath = "/purchase/receipts/" + draft.path("receiptId").asText();
+        long version = request(HttpMethod.GET, path, buyer, null, 200).path("version").asLong();
+        var pool = Executors.newFixedThreadPool(2);
+        try (var other = secondServer()) {
+            var gate = new CyclicBarrier(2);
+            var close = pool.submit(() -> {
+                var headers = new HttpHeaders();
+                headers.setBearerAuth(buyer);
+                gate.await(10, TimeUnit.SECONDS);
+                return client.exchange(client.getRootUri() + "/api/v1" + path + "/close", HttpMethod.POST,
+                        new HttpEntity<>(closeAction(version, "供应商通知停止交货"), headers), JsonNode.class);
+            });
+            var submit = pool.submit(() -> {
+                var headers = new HttpHeaders();
+                headers.setBearerAuth(receiver);
+                gate.await(10, TimeUnit.SECONDS);
+                return client.exchange("http://127.0.0.1:" + other.getWebServer().getPort() + "/api/v1" + receiptPath + "/submit",
+                        HttpMethod.POST, new HttpEntity<>(receiptAction(1), headers), JsonNode.class);
+            });
+            var outcome = close.get(30, TimeUnit.SECONDS);
+            var receipt = submit.get(30, TimeUnit.SECONDS);
+            assertThat(List.of(outcome.getStatusCode().value(), receipt.getStatusCode().value())).containsExactlyInAnyOrder(200, 409);
+            var current = request(HttpMethod.GET, path, buyer, null, 200);
+            var planLine = readContractPlan(buyer, plan).at("/lineCommitments/0");
+            if (outcome.getStatusCode().value() == 200) {
+                assertThat(current.at("/closure/type").asText()).isEqualTo("SHORT");
+                assertThat(current.at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("15.000");
+                assertThat(planLine.path("availableQuantity").asText()).isEqualTo("5.000");
+                assertThat(request(HttpMethod.GET, receiptPath, receiver, null, 200).path("status").asText()).isEqualTo("DRAFT");
+            } else {
+                assertThat(outcome.getBody().path("code").asText()).isEqualTo("PURCHASE_CONTRACT_STATE_CONFLICT");
+                assertThat(current.path("status").asText()).isEqualTo("ACTIVE");
+                assertThat(current.at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("20.000");
+                assertThat(planLine.path("availableQuantity").asText()).isEqualTo("0.000");
+                var finished = request(HttpMethod.POST, path + "/close", buyer, closeAction(current.path("version").asLong(), null), 200);
+                assertThat(finished.at("/closure/type").asText()).isEqualTo("FULFILLED");
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private Map<String, Object> closeAction(long version, String reason) {
+        var action = new java.util.HashMap<>(receiptAction(version));
+        if (reason != null) action.put("reason", reason);
+        return action;
+    }
+
     private JsonNode submitReceiptDraft(String contractPath, String receiver, Map<String, Object> input) {
         var draft = request(HttpMethod.POST, contractPath + "/receipts", receiver, input, 201);
         return request(HttpMethod.POST, "/purchase/receipts/" + draft.path("receiptId").asText() + "/submit", receiver,

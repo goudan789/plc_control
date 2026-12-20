@@ -4,6 +4,7 @@ import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { useRoute, useRouter } from 'vue-router';
 import { purchaseBuyer, purchaseReviewer } from '@/constants/access';
+import { contractStatusLabels } from '@/constants/purchase';
 import {
   createPurchasePlan, fetchPurchasePlan, fetchPurchasePlans, reviewPurchasePlan, submitPurchasePlan, updatePurchasePlan
 } from '@/service/api/purchase';
@@ -508,16 +509,21 @@ onUnmounted(() => {
             </RouterLink>
           </div>
           <NCard v-for="{ line, commitment } in signingLines" :key="line.planLineId" size="small" class="mb-8px" :title="line.materialName">
-            <p>需求 {{ commitment.demandQuantity }} · 已签 {{ commitment.signedQuantity }} · 可签 {{ commitment.availableQuantity }} {{ line.unit }}</p>
+            <p>需求 {{ commitment.demandQuantity }} · 执行中签约 {{ commitment.signedQuantity }} · 可签 {{ commitment.availableQuantity }} {{ line.unit }}</p>
             <p class="mt-4px">正式到货 {{ commitment.acceptedQuantity }} · 已签未到 {{ commitment.signedOutstandingQuantity }} {{ line.unit }}</p>
             <ul v-if="commitment.contracts.length" class="mt-8px grid gap-6px">
               <li v-for="link in commitment.contracts" :key="link.contractLineId" class="flex flex-wrap gap-8px">
                 <RouterLink class="text-primary" :to="{ path: '/purchase-contracts', query: { id: link.contractId } }">
                   {{ link.contractNumber }}
                 </RouterLink>
-                <span>{{ link.supplierName }} · {{ link.status === 'ACTIVE' ? '执行中' : '草稿' }} · 分配 {{ link.quantity }} {{ line.unit }}</span>
+                <span>{{ link.supplierName }} · {{ contractStatusLabels[link.status] }} · 分配 {{ link.quantity }} {{ line.unit }}</span>
               </li>
             </ul>
+            <RouterLink v-if="isBuyer && commitment.availableQuantity !== '0.000' && commitment.contracts.some(link => link.status === 'CLOSED')"
+              class="mt-8px inline-block text-primary"
+              :to="{ path: '/purchase-contracts', query: { planId: detail.planId, planLineId: line.planLineId } }">
+              按余量补签合同
+            </RouterLink>
           </NCard>
         </section>
         <section v-if="rounds.length && !detailLoading" class="mt-20px" aria-labelledby="purchase-review-history">

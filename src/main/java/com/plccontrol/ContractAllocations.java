@@ -57,14 +57,15 @@ class ContractAllocations {
         var totals = new HashMap<String, BigDecimal>();
         var received = receiptTotals.shares(ids);
         db.sql("""
-                SELECT a.plan_line_id, a.contract_line_id, a.quantity
+                SELECT a.plan_line_id, a.contract_line_id, a.quantity, c.status
                 FROM purchase_contract_allocation a
                 JOIN purchase_contract_line l ON l.id = a.contract_line_id
                 JOIN purchase_contract c ON c.id = l.contract_id
-                WHERE c.status = 'ACTIVE' AND a.plan_line_id IN (:ids)
+                WHERE c.status IN ('ACTIVE', 'CLOSED') AND a.plan_line_id IN (:ids)
                 """).param("ids", ids).query((row, index) -> {
                     var share = new ReceiptTotals.Share(row.getString("contract_line_id"), row.getString("plan_line_id"));
-                    return Map.entry(share.planLineId(), row.getBigDecimal("quantity").max(received.getOrDefault(share, BigDecimal.ZERO)));
+                    return Map.entry(share.planLineId(), occupiedQuantity(row.getString("status"), row.getBigDecimal("quantity"),
+                            received.getOrDefault(share, BigDecimal.ZERO)));
                 }).list().forEach(entry -> totals.merge(entry.getKey(), entry.getValue(), BigDecimal::add));
         return totals;
     }
@@ -97,17 +98,25 @@ class ContractAllocations {
             for (var link : linked) {
                 var share = new ReceiptTotals.Share(link.contractLineId(), link.planLineId());
                 var actual = received.getOrDefault(share, BigDecimal.ZERO);
+                var assigned = new BigDecimal(link.quantity());
                 accepted = accepted.add(actual);
+                occupied = occupied.add(occupiedQuantity(link.status(), assigned, actual));
                 if ("ACTIVE".equals(link.status())) {
-                    var assigned = new BigDecimal(link.quantity());
                     outstanding = outstanding.add(assigned.subtract(actual).max(BigDecimal.ZERO));
-                    occupied = occupied.add(assigned.max(actual));
                 }
             }
             BigDecimal demand = new BigDecimal(line.quantity());
             return new Commitment(line.planLineId(), quantity(demand), quantity(signed),
                     quantity(demand.subtract(occupied).max(BigDecimal.ZERO)), quantity(accepted), quantity(outstanding), linked);
         }).toList();
+    }
+
+    private static BigDecimal occupiedQuantity(String status, BigDecimal signed, BigDecimal received) {
+        return switch (status) {
+            case "ACTIVE" -> signed.max(received);
+            case "CLOSED" -> received;
+            default -> BigDecimal.ZERO;
+        };
     }
 
     static String quantity(BigDecimal number) {

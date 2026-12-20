@@ -7,6 +7,7 @@ interface WorkshopError {
   code?: string;
   message?: string;
   fields?: Record<string, string>;
+  receiptId?: string;
 }
 
 const isDevProxy = import.meta.env.DEV && import.meta.env.VITE_HTTP_PROXY === 'Y';

@@ -10,11 +10,13 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 @Component
 class ReceiptTotals {
     record Share(String contractLineId, String planLineId) {}
     record Batch(String receiptId, String deliveryNo, String arrivedAt, String status) {}
+    record UnresolvedBatch(String receiptId, String deliveryNo, String status) {}
     record Line(BigDecimal quantity, Long coilCount, boolean coilCountComplete) {
         static final Line EMPTY = new Line(BigDecimal.ZERO, null, true);
     }
@@ -31,6 +33,14 @@ class ReceiptTotals {
                 WHERE contract_id = ? ORDER BY arrived_at DESC, id DESC LIMIT 10
                 """).param(contractId).query((row, index) -> new Batch(row.getString("id"), row.getString("delivery_no"),
                 row.getObject("arrived_at", LocalDateTime.class).toInstant(ZoneOffset.UTC).toString(), row.getString("status"))).list();
+    }
+
+    Optional<UnresolvedBatch> unresolvedBatch(String contractId) {
+        return db.sql("""
+                SELECT id AS receipt_id, delivery_no, status FROM purchase_receipt
+                WHERE contract_id = ? AND status NOT IN ('DRAFT', 'POSTED', 'RETURNED')
+                ORDER BY arrived_at, id LIMIT 1
+                """).param(contractId).query(UnresolvedBatch.class).optional();
     }
 
     Map<String, Line> lines(String contractId) {

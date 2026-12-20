@@ -1,4 +1,10 @@
-import type { ReceiptStatus } from '@/service/api/purchase';
+import type { PurchaseContractStatus, ReceiptStatus } from '@/service/api/purchase';
+
+export const contractStatusLabels: Record<PurchaseContractStatus, string> = {
+  DRAFT: '草稿',
+  ACTIVE: '执行中',
+  CLOSED: '已结束'
+};
 
 export const receiptStatusLabels: Record<ReceiptStatus, string> = {
   DRAFT: '草稿',

@@ -169,7 +169,7 @@ export function reviewPurchasePlan(id: string, data: {
   return request<PurchasePlanDetail>({ url: `${planUrl(id)}/review`, method: 'post', data });
 }
 
-export type PurchaseContractStatus = 'DRAFT' | 'ACTIVE';
+export type PurchaseContractStatus = 'DRAFT' | 'ACTIVE' | 'CLOSED';
 
 export interface ContractAllocationInput {
   planLineId: string;
@@ -228,6 +228,15 @@ export interface ContractDetail extends ContractHeader {
   lines: ContractLine[];
   receiptProgress: { unit: string; signedQuantity: string; acceptedQuantity: string; outstandingQuantity: string; excessQuantity: string }[];
   recentReceipts: { receiptId: string; deliveryNo: string; arrivedAt: string; status: ReceiptStatus }[];
+  closure: {
+    type: 'SHORT' | 'FULFILLED';
+    reason: string | null;
+    closedBy: string;
+    closedByName: string | null;
+    closedAt: string;
+    requestedVersion: number;
+    resultVersion: number;
+  } | null;
 }
 
 export interface ContractFilters {
@@ -258,6 +267,10 @@ export function updatePurchaseContract(id: string, data: ContractDraftInput & { 
 
 export function activatePurchaseContract(id: string, data: { version: number; requestId: string }) {
   return request<ContractDetail>({ url: `${contractUrl(id)}/activate`, method: 'post', data });
+}
+
+export function closePurchaseContract(id: string, data: { version: number; requestId: string; reason?: string }) {
+  return request<ContractDetail>({ url: `${contractUrl(id)}/close`, method: 'post', data });
 }
 
 export type ReceiptStatus = 'DRAFT' | 'PENDING_REVIEW' | 'NEEDS_ACTION' | 'POSTED' | 'RETURNED';

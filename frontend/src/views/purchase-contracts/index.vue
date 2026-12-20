@@ -4,13 +4,13 @@ import { useRoute, useRouter } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { purchaseBuyer, purchaseReceiver } from '@/constants/access';
-import { receiptStatusLabels } from '@/constants/purchase';
+import { contractStatusLabels as labels, receiptStatusLabels } from '@/constants/purchase';
 import {
-  activatePurchaseContract, createPurchaseContract, fetchPurchaseContract, fetchPurchaseContracts, fetchPurchasePlan,
+  activatePurchaseContract, closePurchaseContract, createPurchaseContract, fetchPurchaseContract, fetchPurchaseContracts, fetchPurchasePlan,
   fetchPurchasePlans, fetchSuppliers, updatePurchaseContract
 } from '@/service/api/purchase';
 import type {
-  ContractDetail, ContractDraftInput, ContractFilters, ContractHeader, PurchaseContractStatus, PurchasePlanLineInput
+  ContractDetail, ContractDraftInput, ContractFilters, ContractHeader, PurchaseContractStatus, PurchasePlanDetail, PurchasePlanLineInput
 } from '@/service/api/purchase';
 import { useAuthStore } from '@/store/modules/auth';
 
@@ -24,7 +24,6 @@ const route = useRoute();
 const router = useRouter();
 const canEdit = computed(() => auth.userInfo.roles.includes(purchaseBuyer));
 const canReceive = computed(() => auth.userInfo.roles.includes(purchaseReceiver));
-const labels: Record<PurchaseContractStatus, string> = { DRAFT: '草稿', ACTIVE: '执行中' };
 const statuses = Object.entries(labels).map(([value, label]) => ({ value, label }));
 const page = ref(1);
 const total = ref(0);
@@ -42,12 +41,16 @@ const drawer = ref(false);
 const detail = ref<ContractDetail>();
 const newDraft = ref(false);
 const opening = ref(false);
-const action = ref<'save' | 'activate'>();
+const action = ref<'save' | 'activate' | 'close'>();
 const issue = ref('');
 const notice = ref('');
 const fields = ref<Record<string, string>>({});
+const closeForm = ref(false);
+const closeReason = ref('');
+const blockingReceipt = ref<string>();
 let detailRequest: AbortController | undefined;
 let activationAttempt: { id: string; version: number; requestId: string } | undefined;
+let closeAttempt: { id: string; version: number; reason?: string; requestId: string } | undefined;
 let drawerVersion = 0;
 let mounted = true;
 const emptyAllocation = (): EditorAllocation => ({ key: crypto.randomUUID(), planLineId: null, quantity: '', coilCount: null });
@@ -55,6 +58,8 @@ const emptyLine = (): EditorLine => ({ key: crypto.randomUUID(), quantity: '', a
 const form = ref({ number: '', supplierId: null as string | null, signedOn: '', lines: [emptyLine()] });
 const saved = ref('');
 const editing = computed(() => canEdit.value && (newDraft.value || detail.value?.status === 'DRAFT'));
+const canClose = computed(() => canEdit.value && detail.value?.status === 'ACTIVE');
+const shortDelivery = computed(() => detail.value?.receiptProgress.some(unit => unit.outstandingQuantity !== '0.000') ?? false);
 const changed = computed(() => JSON.stringify(payload()) !== saved.value);
 const title = computed(() => detail.value ? `采购合同 ${detail.value.number}` : newDraft.value ? '新增采购合同' : '采购合同详情');
 const time = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' });
@@ -96,6 +101,17 @@ function specificationText(specification: Pick<PurchasePlanLineInput, 'materialC
     specification.thicknessMm && `厚 ${specification.thicknessMm} mm`,
     specification.widthToleranceMm && `宽公差 ±${specification.widthToleranceMm} mm`,
     specification.thicknessToleranceMm && `厚公差 ±${specification.thicknessToleranceMm} mm`].filter(Boolean).join(' · ');
+}
+
+function planLineOptions(plan: PurchasePlanDetail): PlanOption[] {
+  const available = new Map(plan.lineCommitments.map(line => [line.planLineId, line.availableQuantity]));
+  return plan.lines.map((line, index) => {
+    const remaining = available.get(line.planLineId) ?? line.quantity;
+    return {
+      label: `${plan.number} 第 ${index + 1} 行 · ${line.materialName} · ${specificationText(line)} · 可签 ${remaining} ${line.unit}`,
+      value: line.planLineId, planId: plan.planId, unit: line.unit, available: remaining
+    };
+  });
 }
 
 function payload(): ContractDraftInput {
@@ -192,18 +208,7 @@ async function searchPlanLines(term: string) {
   const details = await Promise.all(result.data.items.map(row => fetchPurchasePlan(row.planId, controller.signal)));
   if (planRequest !== controller) return;
   planLoading.value = false;
-  planResults.value = details.flatMap(response => {
-    if (response.error) return [];
-    const plan = response.data;
-    const available = new Map(plan.lineCommitments.map(line => [line.planLineId, line.availableQuantity]));
-    return plan.lines.map((line, index) => {
-      const remaining = available.get(line.planLineId) ?? line.quantity;
-      return {
-        label: `${plan.number} 第 ${index + 1} 行 · ${line.materialName} · ${specificationText(line)} · 可签 ${remaining} ${line.unit}`,
-        value: line.planLineId, planId: plan.planId, unit: line.unit, available: remaining
-      };
-    });
-  });
+  planResults.value = details.flatMap(response => response.error ? [] : planLineOptions(response.data));
   if (details.some(response => response.error)) optionsError.value = '部分计划明细读取失败，可以重新搜索。';
 }
 
@@ -232,6 +237,7 @@ function resetMessages() {
   issue.value = '';
   notice.value = '';
   fields.value = {};
+  blockingReceipt.value = undefined;
 }
 
 function setDetail(contract: ContractDetail) {
@@ -267,9 +273,11 @@ function resetDrawerRequest() {
   action.value = undefined;
   detailRequest?.abort();
   detailRequest = undefined;
+  closeForm.value = false;
+  closeReason.value = '';
 }
 
-function openNew() {
+function startNew() {
   resetDrawerRequest();
   detail.value = undefined;
   newDraft.value = true;
@@ -279,8 +287,38 @@ function openNew() {
   form.value = { number: '', supplierId: null, signedOn: '', lines: [emptyLine()] };
   resetMessages();
   drawer.value = true;
+}
+
+function openNew() {
+  startNew();
   void searchSuppliers('');
   void searchPlanLines('');
+}
+
+async function openSupplement(planId: string, planLineId: string) {
+  startNew();
+  const controller = new AbortController();
+  detailRequest = controller;
+  opening.value = true;
+  planRequest?.abort();
+  planRequest = undefined;
+  planResults.value = [];
+  planLoading.value = false;
+  void searchSuppliers('');
+  const result = await fetchPurchasePlan(planId, controller.signal);
+  if (detailRequest !== controller || route.path !== '/purchase-contracts') return;
+  opening.value = false;
+  const option = result.data?.status === 'APPROVED'
+    ? planLineOptions(result.data).find(line => line.value === planLineId && line.available !== '0.000') : undefined;
+  if (!option) {
+    issue.value = result.error?.response?.data?.message || '这条计划目前没有可补签余量，请重新核对。';
+  } else {
+    selectedPlans.value = [option];
+    form.value.lines[0].quantity = option.available;
+    form.value.lines[0].allocations[0].planLineId = planLineId;
+    form.value.lines[0].allocations[0].quantity = option.available;
+  }
+  if (route.query.planLineId === planLineId) void router.replace({ query: { ...route.query, planLineId: undefined } });
 }
 
 async function openDetail(id: string) {
@@ -305,7 +343,7 @@ async function openDetail(id: string) {
 
 function openContract(id: string) {
   if (route.query.id === id) void openDetail(id);
-  else void router.push({ query: { ...route.query, id } });
+  else void router.push({ query: { ...route.query, id, planLineId: undefined } });
 }
 
 async function save() {
@@ -375,14 +413,53 @@ async function activate() {
   }
 }
 
+async function finishDelivery() {
+  const current = detail.value;
+  const reason = closeReason.value.trim() || undefined;
+  if (!current || !canClose.value || action.value || (shortDelivery.value && !reason)) return;
+  const previous = closeAttempt;
+  const requestId = previous?.id === current.contractId && previous.version === current.version && previous.reason === reason
+    ? previous.requestId : crypto.randomUUID();
+  closeAttempt = { id: current.contractId, version: current.version, reason, requestId };
+  const generation = drawerVersion;
+  resetMessages();
+  action.value = 'close';
+  try {
+    const result = await closePurchaseContract(current.contractId, { version: current.version, requestId, reason });
+    if (generation !== drawerVersion) {
+      if (mounted && !result.error) void loadList();
+      return;
+    }
+    if (result.error) {
+      const problem = result.error.response?.data;
+      if (problem?.code === 'PURCHASE_CONTRACT_STATE_CONFLICT') {
+        if (await openDetail(current.contractId)) issue.value = problem.message || '合同已变化，请重新核对。';
+      } else {
+        issue.value = problem?.message || '结束结果未确认，可以用相同内容重试。';
+        fields.value = problem?.fields ?? {};
+        blockingReceipt.value = problem?.receiptId;
+      }
+      return;
+    }
+    closeAttempt = undefined;
+    if (await openDetail(current.contractId)) notice.value = '到货跟踪已结束';
+    if (mounted) void loadList();
+  } finally {
+    if (generation === drawerVersion) action.value = undefined;
+  }
+}
+
 watch([() => route.path, () => route.query.planId], ([path, id]) => {
   if (path !== '/purchase-contracts') return;
   linkedPlan.value = typeof id === 'string' ? id : undefined;
   search();
 }, { immediate: true });
-watch([() => route.path, () => route.query.id], ([path, id], previous) => {
+watch([() => route.path, () => route.query.id, () => route.query.planId, () => route.query.planLineId], ([path, id, planId, planLineId], previous) => {
   if (path !== '/purchase-contracts') return;
-  if (typeof id === 'string') void openDetail(id);
+  if (typeof id === 'string') {
+    if (path !== previous?.[0] || id !== previous?.[1]) void openDetail(id);
+  }
+  else if (canEdit.value && typeof planId === 'string' && typeof planLineId === 'string') void openSupplement(planId, planLineId);
   else if (typeof previous?.[1] === 'string' && !newDraft.value) {
     resetDrawerRequest();
     drawer.value = false;
@@ -390,8 +467,8 @@ watch([() => route.path, () => route.query.id], ([path, id], previous) => {
 }, { immediate: true });
 watch(drawer, show => {
   if (!show) resetDrawerRequest();
-  if (!show && route.path === '/purchase-contracts' && typeof route.query.id === 'string') {
-    void router.replace({ query: { ...route.query, id: undefined } });
+  if (!show && route.path === '/purchase-contracts' && (route.query.id || route.query.planLineId)) {
+    void router.replace({ query: { ...route.query, id: undefined, planLineId: undefined } });
   }
 });
 onUnmounted(() => {
@@ -438,6 +515,10 @@ onUnmounted(() => {
       <NDrawerContent :title="title" :closable="!action">
         <NSpin v-if="opening" />
         <NAlert v-if="issue" type="error" role="alert" class="mb-12px">{{ issue }}</NAlert>
+        <RouterLink v-if="blockingReceipt && detail" class="mb-12px inline-block text-primary"
+          :to="{ path: '/purchase-receipts', query: { contractId: detail.contractId, id: blockingReceipt } }">
+          查看待处理磅单
+        </RouterLink>
         <NAlert v-if="notice" type="info" role="status" class="mb-12px">{{ notice }}</NAlert>
         <NForm v-if="editing && !opening" id="contract-draft" :disabled="Boolean(action)" @submit.prevent="save">
           <div class="grid gap-x-16px sm:grid-cols-2">
@@ -510,25 +591,33 @@ onUnmounted(() => {
             <NDescriptionsItem v-if="detail.activatedAt" label="确认时间（北京时间）">
               {{ time.format(new Date(detail.activatedAt)) }}
             </NDescriptionsItem>
+            <NDescriptionsItem v-if="detail.closure" label="结束类型">{{ detail.closure.type === 'SHORT' ? '短量结束' : '足量结束' }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="detail.closure" label="结束人">{{ detail.closure.closedByName ?? detail.closure.closedBy }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="detail.closure" label="结束时间（北京时间）">{{ time.format(new Date(detail.closure.closedAt)) }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="detail.closure?.reason" label="结束原因">{{ detail.closure.reason }}</NDescriptionsItem>
           </NDescriptions>
-          <div v-if="detail.status === 'ACTIVE'" class="mb-16px flex flex-wrap items-center justify-between gap-10px">
+          <div v-if="detail.status !== 'DRAFT'" class="mb-16px flex flex-wrap items-center justify-between gap-10px">
             <div class="grid gap-4px">
               <p v-for="progress in detail.receiptProgress" :key="progress.unit">
-                正式到货 {{ progress.acceptedQuantity }} / {{ progress.signedQuantity }} {{ progress.unit }} · 待到 {{ progress.outstandingQuantity }} {{ progress.unit }}
+                正式到货 {{ progress.acceptedQuantity }} / {{ progress.signedQuantity }} {{ progress.unit }}
+                · {{ detail.status === 'CLOSED' ? '差额' : '待到' }} {{ progress.outstandingQuantity }} {{ progress.unit }}
                 <span v-if="progress.excessQuantity !== '0.000'" class="font-600 text-warning"> · 超收 {{ progress.excessQuantity }} {{ progress.unit }}</span>
               </p>
             </div>
             <NSpace align="center">
               <RouterLink class="text-primary" :to="{ path: '/purchase-receipts', query: { contractId: detail.contractId } }">查看到货记录</RouterLink>
-              <NButton v-if="canReceive" type="primary" size="small"
+              <NButton v-if="canReceive && detail.status === 'ACTIVE'" type="primary" size="small"
                 @click="router.push({ path: '/purchase-receipts', query: { contractId: detail.contractId, new: '1' } })">登记到货</NButton>
             </NSpace>
           </div>
           <NCard v-for="line in detail.lines" :key="line.contractLineId" size="small" class="mb-12px"
             :title="`${line.product.materialName} · ${line.quantity} ${line.product.specification.unit}`">
             <p class="mb-8px">{{ specificationText(line.product.specification) }}</p>
-            <p v-if="detail.status === 'ACTIVE'" class="mb-8px">
+            <p v-if="detail.status !== 'DRAFT'" class="mb-8px">
               正式到货 {{ line.acceptedQuantity }} {{ line.product.specification.unit }}
+              <span v-if="detail.status === 'CLOSED' && line.outstandingQuantity !== '0.000'">
+                · 差额 {{ line.outstandingQuantity }} {{ line.product.specification.unit }}
+              </span>
               <span v-if="line.acceptedCoilCount !== null"> · 实收 {{ line.acceptedCoilCount }} 卷</span>
               <span v-if="!line.coilCountComplete"> · 卷数统计不全</span>
             </p>
@@ -536,7 +625,7 @@ onUnmounted(() => {
               <li v-for="part in line.allocations" :key="part.planLineId" class="flex flex-wrap items-center gap-10px">
                 <RouterLink class="text-primary" :to="{ path: '/purchase-plans', query: { id: part.planId } }">{{ part.planNumber }}</RouterLink>
                 <span>{{ part.department }} · 分配 {{ part.quantity }} {{ line.product.specification.unit }}</span>
-                <span v-if="detail.status === 'ACTIVE'">正式到货 {{ part.acceptedQuantity }} {{ line.product.specification.unit }}</span>
+                <span v-if="detail.status !== 'DRAFT'">正式到货 {{ part.acceptedQuantity }} {{ line.product.specification.unit }}</span>
                 <span>计划余量 {{ part.availableQuantity }} {{ line.product.specification.unit }}</span>
                 <span v-if="part.coilCount">{{ part.coilCount }} 卷</span>
               </li>
@@ -553,6 +642,12 @@ onUnmounted(() => {
               </li>
             </ul>
           </section>
+          <NFormItem v-if="canClose && closeForm" class="mt-16px"
+            :label="shortDelivery ? '供应商停止交付的原因' : '结束备注（选填）'" label-for="contract-close-reason" :required="shortDelivery"
+            :feedback="fields.reason" :validation-status="fields.reason ? 'error' : undefined">
+            <NInput v-model:value="closeReason" type="textarea" :rows="2" :maxlength="200" :disabled="Boolean(action)"
+              :input-props="{ id: 'contract-close-reason' }" />
+          </NFormItem>
         </template>
         <template #footer>
           <NSpace>
@@ -564,6 +659,15 @@ onUnmounted(() => {
                 <NButton type="primary" :loading="action === 'activate'" :disabled="changed || Boolean(action)">确认签约</NButton>
               </template>
               确认生效后占用计划余量，并锁定合同数量、规格与分配。
+            </NPopconfirm>
+            <NButton v-if="canClose && !closeForm" :disabled="Boolean(action)" @click="closeForm = true">结束到货跟踪</NButton>
+            <NPopconfirm v-if="canClose && closeForm" positive-text="确认结束" negative-text="取消" @positive-click="finishDelivery">
+              <template #trigger>
+                <NButton type="warning" :loading="action === 'close'" :disabled="Boolean(action) || (shortDelivery && !closeReason.trim())">
+                  {{ shortDelivery ? '短量结束' : '足量结束' }}
+                </NButton>
+              </template>
+              结束后停止登记收货，未交付的计划分配将释放为可签约量。
             </NPopconfirm>
           </NSpace>
         </template>

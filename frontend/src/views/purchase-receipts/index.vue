@@ -26,6 +26,8 @@ const auth = useAuthStore();
 const canReceive = computed(() => auth.userInfo.roles.includes(purchaseReceiver));
 const canReview = computed(() => auth.userInfo.roles.includes(purchaseBuyer) && detail.value?.status === 'PENDING_REVIEW');
 const scope = computed(() => typeof route.query.contractId === 'string' ? route.query.contractId : undefined);
+const activeScope = ref(false);
+let scopeRequest: AbortController | undefined;
 const selectedId = computed(() => typeof route.query.id === 'string' ? route.query.id : undefined);
 const newReceipt = computed(() => route.query.new === '1' && Boolean(scope.value) && canReceive.value);
 const drawer = computed(() => route.path === path && Boolean(selectedId.value || newReceipt.value));
@@ -252,6 +254,14 @@ function close() {
   void router.replace({ path, query: { contractId: scope.value } });
 }
 
+function reload() {
+  void loadDetail(selectedId.value, newReceipt.value ? scope.value : undefined);
+}
+
+function receiptStateChanged(code?: string) {
+  return code === 'PURCHASE_RECEIPT_STATE_CONFLICT' || code === 'PURCHASE_CONTRACT_STATE_CONFLICT';
+}
+
 async function save() {
   if (!editable.value || !contract.value || action.value) return;
   const generation = detailGeneration;
@@ -268,7 +278,7 @@ async function save() {
     const error = result.error.response?.data;
     problem.value = error?.message || '保存结果未确认，可按磅单号查询。';
     fields.value = error?.fields ?? {};
-    stale.value = error?.code === 'PURCHASE_RECEIPT_STATE_CONFLICT';
+    stale.value = receiptStateChanged(error?.code);
     return;
   }
   setDetail(result.data);
@@ -295,7 +305,7 @@ async function submit() {
     const error = result.error.response?.data;
     problem.value = error?.message || '提交结果未确认，可以重试。';
     fields.value = error?.fields ?? {};
-    stale.value = error?.code === 'PURCHASE_RECEIPT_STATE_CONFLICT';
+    stale.value = receiptStateChanged(error?.code);
     return;
   }
   setDetail(result.data);
@@ -326,7 +336,7 @@ async function review(decision: ReceiptDecision) {
     const error = result.error.response?.data;
     problem.value = error?.message || '审核结果未确认，可以重试。';
     fields.value = error?.fields ?? {};
-    stale.value = error?.code === 'PURCHASE_RECEIPT_STATE_CONFLICT' || error?.code === 'PURCHASE_RECEIPT_CONTRACT_CHANGED';
+    stale.value = receiptStateChanged(error?.code) || error?.code === 'PURCHASE_RECEIPT_CONTRACT_CHANGED';
     return;
   }
   setDetail(result.data);
@@ -342,20 +352,29 @@ watch(() => [route.path, scope.value] as const, ([current]) => {
   page.value = 1;
   void loadList();
 }, { immediate: true });
+watch([() => route.path, scope, canReceive], async ([current, contractId, allowed]) => {
+  scopeRequest?.abort();
+  activeScope.value = false;
+  if (current !== path || !contractId || !allowed) return;
+  const request = new AbortController();
+  scopeRequest = request;
+  const result = await fetchPurchaseContract(contractId, request.signal);
+  if (!request.signal.aborted) activeScope.value = result.data?.status === 'ACTIVE';
+}, { immediate: true });
 watch(() => [route.path, selectedId.value, newReceipt.value ? scope.value : undefined] as const, ([current, id, source]) => {
   if (current === path && id && id === detail.value?.receiptId && !opening.value) return;
   void loadDetail(current === path ? id : undefined, current === path ? source : undefined);
 }, { immediate: true });
-onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abort(); });
+onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abort(); scopeRequest?.abort(); });
 </script>
 
 <template>
   <section class="min-w-0">
     <NCard title="到货记录">
       <template #header-extra>
-        <NButton v-if="canReceive && scope" type="primary"
+        <NButton v-if="canReceive && activeScope" type="primary"
           @click="router.push({ path, query: { contractId: scope, new: '1' } })">登记到货</NButton>
-        <RouterLink v-else-if="canReceive" class="text-primary" to="/purchase-contracts">从采购合同登记</RouterLink>
+        <RouterLink v-else-if="canReceive && !scope" class="text-primary" to="/purchase-contracts">从采购合同登记</RouterLink>
       </template>
       <NForm class="mb-16px grid gap-12px sm:grid-cols-[minmax(0,1fr)_150px_auto] sm:items-end"
         :show-feedback="false" @submit.prevent="search">
@@ -523,7 +542,7 @@ onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abo
         <template #footer>
           <NSpace>
             <NButton :disabled="Boolean(action)" @click="close">关闭</NButton>
-            <NButton v-if="stale" @click="loadDetail(selectedId, undefined)">重新载入</NButton>
+            <NButton v-if="stale" @click="reload">重新载入</NButton>
             <NButton v-if="editable && !opening" attr-type="submit" form="receipt-form" :loading="action === 'save'" :disabled="Boolean(action) || stale">
               {{ reprocessing ? '保存处理结果' : '保存草稿' }}
             </NButton>

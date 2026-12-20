@@ -148,6 +148,18 @@ CREATE TABLE IF NOT EXISTS purchase_contract_activation (
     FOREIGN KEY (contract_id) REFERENCES purchase_contract(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS purchase_contract_closure (
+    contract_id CHAR(36) PRIMARY KEY,
+    actor_id CHAR(36) NOT NULL,
+    request_id CHAR(36) NOT NULL,
+    requested_version BIGINT NOT NULL,
+    close_type VARCHAR(12) NOT NULL,
+    reason VARCHAR(200),
+    closed_at DATETIME(6) NOT NULL,
+    response_snapshot JSON NOT NULL,
+    FOREIGN KEY (contract_id) REFERENCES purchase_contract(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS purchase_receipt (
     id CHAR(36) PRIMARY KEY,
     contract_id CHAR(36) NOT NULL,

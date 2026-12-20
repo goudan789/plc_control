@@ -137,7 +137,7 @@ class PurchaseReceipts {
     Detail create(@PathVariable UUID contractId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
         var input = ReceiptDraft.read(body, false);
         String contract = contractId.toString();
-        var current = contracts.lockForReceiving(contract, false);
+        var current = contracts.lockForReceiving(contract);
         requireLinked(input.lines(), contracts.detail(current));
         String id = UUID.randomUUID().toString();
         try {
@@ -158,7 +158,7 @@ class PurchaseReceipts {
     Detail edit(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
         String id = receiptId.toString();
         var input = ReceiptDraft.read(body, true);
-        var contract = contracts.lockForReceiving(header(id).contractId(), false);
+        var contract = contracts.lockForReceiving(header(id).contractId());
         var current = lockReceipt(id);
         requireEditable(current, input.version());
         if (current.status() == Status.NEEDS_ACTION) {
@@ -183,7 +183,7 @@ class PurchaseReceipts {
     Detail submit(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
         var input = PlanDraft.Submit.read(body);
         String id = receiptId.toString();
-        var contract = contracts.lockForReceiving(header(id).contractId(), true);
+        var contract = contracts.lockDelivery(header(id).contractId());
         var current = lockReceipt(id);
         var replay = previousAction(id, "SUBMIT", actor, input.requestId());
         if (replay.isPresent()) {
@@ -193,6 +193,7 @@ class PurchaseReceipts {
             }
             return detail(saved.snapshot());
         }
+        PurchaseContracts.requireReceiving(contract);
         requireEditable(current, input.version());
         var data = snapshot(current);
         boolean received = validateSubmission(data.lines());
@@ -209,7 +210,7 @@ class PurchaseReceipts {
     Detail review(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
         var input = ReviewInput.read(body);
         String id = receiptId.toString();
-        var contract = contracts.lockForReceiving(header(id).contractId(), true);
+        var contract = contracts.lockDelivery(header(id).contractId());
         var current = lockReceipt(id);
         var replay = previousAction(id, "REVIEW", actor, input.requestId());
         if (replay.isPresent()) {
@@ -220,6 +221,7 @@ class PurchaseReceipts {
             }
             return detail(saved.snapshot());
         }
+        PurchaseContracts.requireReceiving(contract);
         requireState(current, Status.PENDING_REVIEW, input.version());
         if (contract.version() != input.contractVersion()) {
             throw new ApiError(409, "PURCHASE_RECEIPT_CONTRACT_CHANGED", "合同到货累计已变化，请刷新后重新核对")

@@ -21,6 +21,8 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 import static com.plccontrol.ContractAllocations.quantity;
@@ -57,28 +59,32 @@ class PurchaseContracts {
         this.receiptTotals = receiptTotals;
     }
 
-    enum Status { DRAFT, ACTIVE }
+    enum Status { DRAFT, ACTIVE, CLOSED }
+    enum CloseType { FULFILLED, SHORT }
 
     record Header(String contractId, String number, String supplierId, String supplierCode, String supplierName,
                   LocalDate signedOn, Status status, long version, String activatedBy, String activatedByName, String activatedAt) {}
     record Detail(String contractId, String number, String supplierId, String supplierCode, String supplierName,
                   LocalDate signedOn, Status status, long version, String activatedBy, String activatedByName,
-                  String activatedAt, List<Line> lines, List<UnitProgress> receiptProgress, List<ReceiptTotals.Batch> recentReceipts) {
+                  String activatedAt, List<Line> lines, List<UnitProgress> receiptProgress, List<ReceiptTotals.Batch> recentReceipts,
+                  Closure closure) {
         Detail {
             if (receiptProgress == null) receiptProgress = progress(lines);
             if (recentReceipts == null) recentReceipts = List.of();
         }
 
         Detail(Header header, List<Line> lines, List<UnitProgress> receiptProgress) {
-            this(header, lines, receiptProgress, List.of());
+            this(header, lines, receiptProgress, List.of(), null);
         }
 
-        Detail(Header header, List<Line> lines, List<UnitProgress> receiptProgress, List<ReceiptTotals.Batch> recentReceipts) {
+        Detail(Header header, List<Line> lines, List<UnitProgress> receiptProgress, List<ReceiptTotals.Batch> recentReceipts, Closure closure) {
             this(header.contractId(), header.number(), header.supplierId(), header.supplierCode(), header.supplierName(),
                     header.signedOn(), header.status(), header.version(), header.activatedBy(), header.activatedByName(),
-                    header.activatedAt(), lines, receiptProgress, recentReceipts);
+                    header.activatedAt(), lines, receiptProgress, recentReceipts, closure);
         }
     }
+    record Closure(CloseType type, String reason, String closedBy, String closedByName, String closedAt,
+                   long requestedVersion, long resultVersion) {}
     record Page(List<Header> items, int page, int size, long total) {}
     record Product(String materialName, ContractAllocations.Specification specification) {}
     record Line(String contractLineId, String quantity, Product product, List<Allocation> allocations,
@@ -106,6 +112,14 @@ class PurchaseContracts {
     private record SavedLine(String id, BigDecimal quantity, String specification) {}
     private record SavedAllocation(String contractLineId, String planLineId, BigDecimal quantity, Integer coilCount) {}
     private record Activation(long requestedVersion, String responseSnapshot) {}
+    private record SavedClosure(String actorId, String requestId, long requestedVersion, String reason, String responseSnapshot) {}
+    private record CloseInput(long version, UUID requestId, String reason) {
+        static CloseInput read(JsonNode body) {
+            PlanDraft.requireObject(body, Set.of("version", "requestId", "reason"), "");
+            return new CloseInput(PlanDraft.readVersion(body, true), PlanDraft.readId(body, "requestId", "", true),
+                    PlanDraft.text(body, "reason", "", 200, false));
+        }
+    }
 
     @GetMapping
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -128,8 +142,8 @@ class PurchaseContracts {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Detail get(@PathVariable UUID contractId) {
         var header = header(contractId.toString());
-        var detail = detail(header);
-        return new Detail(header, detail.lines(), detail.receiptProgress(), receiptTotals.recentBatches(header.contractId()));
+        var closure = header.status() == Status.CLOSED ? closure(header) : null;
+        return detailedReceipts(header, closure);
     }
 
     Detail receiptProgress(String contractId) {
@@ -237,6 +251,71 @@ class PurchaseContracts {
                 VALUES (?, ?, ?, ?, ?)
                 """).params(id, actor, requestId, input.version(), encode(activated)).update();
         return activated;
+    }
+
+    @PostMapping("/{contractId}/close")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail close(@PathVariable UUID contractId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+        var input = CloseInput.read(body);
+        String id = contractId.toString();
+        var current = lockDelivery(id);
+        if (current.status() == Status.CLOSED) {
+            var saved = db.sql("""
+                    SELECT actor_id, request_id, requested_version, reason, response_snapshot
+                    FROM purchase_contract_closure WHERE contract_id = ?
+                    """).param(id).query(SavedClosure.class).single();
+            if (saved.actorId().equals(actor) && saved.requestId().equals(input.requestId().toString())) {
+                if (saved.requestedVersion() != input.version() || !Objects.equals(saved.reason(), input.reason())) {
+                    throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "此请求号已用于另一项合同结束操作");
+                }
+                return decode(saved.responseSnapshot(), Detail.class);
+            }
+            throw conflict(current);
+        }
+        if (current.version() != input.version()) throw conflict(current);
+        var blocker = receiptTotals.unresolvedBatch(id);
+        if (blocker.isPresent()) {
+            var batch = blocker.get();
+            throw new ApiError(409, "PURCHASE_CONTRACT_UNRESOLVED_RECEIPT", "请先处理磅单 " + batch.deliveryNo() + " 再结束到货")
+                    .with("receiptId", batch.receiptId()).with("receiptStatus", batch.status());
+        }
+        var progress = detail(current).receiptProgress();
+        boolean shortDelivery = progress.stream().anyMatch(unit -> new BigDecimal(unit.outstandingQuantity()).signum() > 0);
+        if (shortDelivery && input.reason() == null) {
+            throw ApiError.field("reason", "短量结束须填写供应商停止交付的原因");
+        }
+        var closedAt = db.sql("SELECT UTC_TIMESTAMP(6)").query((row, index) -> row.getObject(1, LocalDateTime.class)).single();
+        var actorName = db.sql("SELECT username FROM workshop_user WHERE id = ?").param(actor).query(String.class).single();
+        db.sql("""
+                UPDATE purchase_contract SET status = 'CLOSED', version = version + 1, updated_by = ?, updated_at = ?
+                WHERE id = ?
+                """).params(actor, closedAt, id).update();
+        var updated = header(id);
+        var closure = new Closure(shortDelivery ? CloseType.SHORT : CloseType.FULFILLED, input.reason(), actor, actorName,
+                closedAt.toInstant(ZoneOffset.UTC).toString(), input.version(), updated.version());
+        var result = detailedReceipts(updated, closure);
+        db.sql("""
+                INSERT INTO purchase_contract_closure(contract_id, actor_id, request_id, requested_version, close_type,
+                    reason, closed_at, response_snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """).params(id, actor, input.requestId().toString(), input.version(), closure.type().name(), closure.reason(),
+                closedAt, encode(result)).update();
+        return result;
+    }
+
+    private Detail detailedReceipts(Header header, Closure closure) {
+        var data = detail(header);
+        return new Detail(header, data.lines(), data.receiptProgress(), receiptTotals.recentBatches(header.contractId()), closure);
+    }
+
+    private Closure closure(Header header) {
+        return db.sql("""
+                SELECT h.close_type, h.reason, h.actor_id, u.username, h.closed_at, h.requested_version
+                FROM purchase_contract_closure h LEFT JOIN workshop_user u ON u.id = h.actor_id
+                WHERE h.contract_id = ?
+                """).param(header.contractId()).query((row, index) -> new Closure(CloseType.valueOf(row.getString("close_type")),
+                row.getString("reason"), row.getString("actor_id"), row.getString("username"),
+                row.getObject("closed_at", LocalDateTime.class).toInstant(ZoneOffset.UTC).toString(),
+                row.getLong("requested_version"), header.version())).single();
     }
 
     private void requireCapacity(List<String> ids, List<SavedAllocation> assigned) {
@@ -360,14 +439,23 @@ class PurchaseContracts {
         return header(id);
     }
 
-    Header lockForReceiving(String id, boolean lockPlans) {
+    Header lockDelivery(String id) {
         var observed = header(id);
-        // Only active contracts allow receipt writes. Their lines and allocations are immutable.
-        if (observed.status() != Status.ACTIVE) throw conflict(observed);
-        if (lockPlans) allocations.lockPlanLines(planLineIds(id));
+        // Active and closed contracts both have immutable plan allocations.
+        if (observed.status() == Status.DRAFT) throw conflict(observed);
+        allocations.lockPlanLines(planLineIds(id));
+        return lockContract(id);
+    }
+
+    Header lockForReceiving(String id) {
+        requireReceiving(header(id));
         var current = lockContract(id);
-        if (current.status() != Status.ACTIVE) throw conflict(current);
+        requireReceiving(current);
         return current;
+    }
+
+    static void requireReceiving(Header header) {
+        if (header.status() != Status.ACTIVE) throw conflict(header);
     }
 
     private boolean lockSupplier(String id) {
