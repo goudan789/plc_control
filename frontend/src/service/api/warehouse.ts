@@ -1,0 +1,189 @@
+import { request } from '../request';
+
+export interface WarehousePage<T> {
+  items: T[];
+  page: number;
+  size: number;
+  total: number;
+}
+
+export interface WarehouseLocation {
+  locationId: string;
+  code: string;
+  name: string;
+  version: number;
+  frozen: boolean;
+}
+
+export interface MaterialSpecification {
+  materialCode: string;
+  material: string | null;
+  grade: string | null;
+  unit: string;
+  widthMm: string | null;
+  thicknessMm: string | null;
+  widthToleranceMm: string | null;
+  thicknessToleranceMm: string | null;
+}
+
+export interface PendingReceiptHeader {
+  receiptId: string;
+  sourceVersion: number;
+  status: string;
+  deliveryNo: string;
+  contractNumber: string;
+  contractStatus: string;
+  supplierName: string;
+  arrivedAt: string;
+}
+
+export interface PendingReceiptLine {
+  contractLineId: string;
+  materialName: string;
+  specification: MaterialSpecification;
+  acceptedQuantity: string;
+  inboundQuantity: string;
+  remainingQuantity: string;
+}
+
+export interface PendingReceipt {
+  receipt: PendingReceiptHeader;
+  lines: PendingReceiptLine[];
+  correctionPreparation: boolean;
+  blockedReason: string | null;
+}
+
+export interface InboundHeader {
+  inboundId: string;
+  receiptId: string;
+  sourceVersion: number;
+  status: 'DRAFT' | 'CONFIRMED' | 'INVALIDATED';
+  version: number;
+  deliveryNo: string;
+  contractNumber: string;
+  note: string | null;
+  createdBy: string;
+  createdAt: string;
+  confirmedBy: string | null;
+  confirmerName: string | null;
+  confirmedAt: string | null;
+}
+
+export interface InboundLineInput {
+  contractLineId: string;
+  locationId: string;
+  quantity: string;
+}
+
+export interface InboundInput {
+  receiptId: string;
+  sourceVersion: number;
+  requestId: string;
+  note: string;
+  lines: InboundLineInput[];
+}
+
+interface StockSource {
+  batchId: string;
+  receiptId: string;
+  contractLineId: string;
+  sourceVersion: number;
+  deliveryNo: string;
+  locationId: string;
+  locationCode: string;
+  locationName: string;
+  materialName: string;
+  specification: MaterialSpecification;
+}
+
+export interface StockSummary {
+  materialName: string;
+  specification: MaterialSpecification;
+  specificationKey: string;
+  onHandQuantity: string;
+  availableQuantity: string;
+}
+
+export interface StockDetail extends StockSource {
+  onHandQuantity: string;
+  availableQuantity: string;
+}
+
+export interface StockMovement extends StockSource {
+  movementId: string;
+  sourceType: string;
+  sourceId: string;
+  quantity: string;
+  balanceAfter: string;
+  actorId: string;
+  actorName: string;
+  occurredAt: string;
+}
+
+export interface InboundDetail {
+  inbound: InboundHeader;
+  lines: Array<InboundLineInput & { locationCode: string; materialName: string }>;
+  movements: StockMovement[];
+  receiptLines: PendingReceiptLine[];
+}
+
+interface PageParams {
+  page: number;
+  size: number;
+}
+
+interface StockParams extends PageParams {
+  materialCode?: string;
+  locationId?: string;
+  deliveryNo?: string;
+}
+
+const prefix = '/warehouse';
+const inbounds = prefix + '/inbounds';
+const locations = prefix + '/locations';
+const pending = prefix + '/pending-receipts';
+
+export function fetchWarehouseLocations(signal?: AbortSignal) {
+  return request<WarehouseLocation[]>({ url: locations, signal });
+}
+export function createLocation(data: { code: string; name: string; requestId: string }) {
+  return request<WarehouseLocation>({ url: locations, method: 'post', data });
+}
+export function renameLocation(id: string, data: { name: string; version: number; requestId: string }) {
+  return request<WarehouseLocation>({ url: locations + '/' + id, method: 'put', data });
+}
+export function fetchPendingReceipts(params: PageParams & {
+  deliveryNo?: string; contractNumber?: string; materialCode?: string;
+}, signal: AbortSignal) {
+  return request<WarehousePage<PendingReceiptHeader>>({ url: pending, params, signal });
+}
+export function fetchPendingReceipt(id: string, signal?: AbortSignal) {
+  return request<PendingReceipt>({ url: pending + '/' + id, signal });
+}
+export function fetchInbounds(params: PageParams & { deliveryNo?: string }, signal: AbortSignal) {
+  return request<WarehousePage<InboundHeader>>({ url: inbounds, params, signal });
+}
+export function fetchInbound(id: string, signal?: AbortSignal) {
+  return request<InboundDetail>({ url: inbounds + '/' + id, signal });
+}
+export function createInbound(data: InboundInput) {
+  return request<InboundDetail>({ url: inbounds, method: 'post', data });
+}
+export function updateInbound(id: string, data: InboundInput & { version: number }) {
+  return request<InboundDetail>({ url: inbounds + '/' + id, method: 'put', data });
+}
+export function confirmInbound(id: string, data: { version: number; requestId: string }) {
+  return request<InboundDetail>({ url: inbounds + '/' + id + '/confirm', method: 'post', data });
+}
+export function fetchReceiptInbounds(id: string, params: PageParams, signal: AbortSignal) {
+  return request<WarehousePage<InboundDetail>>({ url: prefix + '/receipts/' + id + '/inbounds', params, signal });
+}
+export function fetchStockSummary(params: StockParams, signal: AbortSignal) {
+  return request<WarehousePage<StockSummary>>({ url: prefix + '/stocks/summary', params, signal });
+}
+export function fetchStockDetails(params: StockParams & { specificationKey?: string }, signal: AbortSignal) {
+  return request<WarehousePage<StockDetail>>({ url: prefix + '/stocks/details', params, signal });
+}
+export function fetchStockMovements(params: PageParams & { batchId: string; locationId: string }, signal: AbortSignal) {
+  return request<WarehousePage<StockMovement>>({ url: prefix + '/stock-movements', params, signal });
+}

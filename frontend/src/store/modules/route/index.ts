@@ -199,7 +199,8 @@ export const useRouteStore = defineStore(SetupStoreId.Route, () => {
     addAuthRoutes(filteredAuthRoutes);
     handleConstantAndAuthRoutes();
     const defaultHome = import.meta.env.VITE_ROUTE_HOME;
-    const home = filteredAuthRoutes.some(route => route.name === defaultHome) ? defaultHome : 'suppliers';
+    const home = filteredAuthRoutes.some(route => route.name === defaultHome) ? defaultHome
+      : filteredAuthRoutes.some(route => route.name === 'suppliers') ? 'suppliers' : 'warehouse-inbounds';
     setRouteHome(home);
     handleUpdateRootRouteRedirect(home);
     setIsInitAuthRoute(true);

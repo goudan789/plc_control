@@ -231,7 +231,11 @@
     "purchase-plans": "采购计划",
     "purchase-reviews": "采购审核",
     "purchase-contracts": "采购合同",
-    "purchase-receipts": "到货记录"
+    "purchase-receipts": "到货记录",
+    "warehouse": "仓库",
+    "warehouse-inbounds": "采购入库",
+    "warehouse-stocks": "库存查询",
+    "warehouse-locations": "库位管理"
   },
   "page": {
     "login": {

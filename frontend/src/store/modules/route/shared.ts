@@ -5,6 +5,7 @@ import { $t } from '@/locales';
 import { useSvgIcon } from '@/hooks/common/icon';
 
 const purchaseMenuRoutes = new Set<RouteKey>(['suppliers', 'purchase-plans', 'purchase-reviews', 'purchase-contracts', 'purchase-receipts']);
+const warehouseMenuRoutes = new Set<RouteKey>(['warehouse-inbounds', 'warehouse-stocks', 'warehouse-locations']);
 
 /**
  * Filter auth routes by roles
@@ -118,24 +119,28 @@ export function sortRoutesByOrder(routes: ElegantConstRoute[]) {
  * @param routes Auth routes
  */
 export function getGlobalMenusByAuthRoutes(routes: ElegantConstRoute[]) {
-  const menus = buildRouteMenus(routes);
-  const isPurchaseMenu = (menu: App.Global.Menu) => purchaseMenuRoutes.has(menu.routeKey);
-  const children = menus.filter(isPurchaseMenu);
-  const firstPurchaseMenu = children[0];
-  if (!firstPurchaseMenu) return menus;
+  const menus = groupMenus(buildRouteMenus(routes), purchaseMenuRoutes, 'purchase', 'mdi:cart-outline');
+  return groupMenus(menus, warehouseMenuRoutes, 'warehouse', 'mdi:warehouse');
+}
+
+function groupMenus(menus: App.Global.Menu[], members: Set<RouteKey>, key: 'purchase' | 'warehouse', icon: string) {
+  const isMember = (menu: App.Global.Menu) => members.has(menu.routeKey);
+  const children = menus.filter(isMember);
+  const first = children[0];
+  if (!first) return menus;
 
   const { SvgIconVNode } = useSvgIcon();
   const group: App.Global.Menu = {
-    key: 'purchase',
-    routeKey: firstPurchaseMenu.routeKey,
-    routePath: firstPurchaseMenu.routePath,
-    label: $t('route.purchase'),
-    i18nKey: 'route.purchase',
-    icon: SvgIconVNode({ icon: 'mdi:cart-outline', fontSize: 20 }),
+    key,
+    routeKey: first.routeKey,
+    routePath: first.routePath,
+    label: $t(`route.${key}`),
+    i18nKey: `route.${key}`,
+    icon: SvgIconVNode({ icon, fontSize: 20 }),
     children
   };
-  const grouped = menus.filter(menu => !isPurchaseMenu(menu));
-  grouped.splice(menus.indexOf(firstPurchaseMenu), 0, group);
+  const grouped = menus.filter(menu => !isMember(menu));
+  grouped.splice(menus.indexOf(first), 0, group);
   return grouped;
 }
 

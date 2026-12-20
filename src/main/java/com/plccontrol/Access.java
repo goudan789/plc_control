@@ -20,8 +20,9 @@ class Access {
     static final String PURCHASE_BUYER = "PURCHASE_BUYER";
     static final String PURCHASE_REVIEWER = "PURCHASE_REVIEWER";
     static final String PURCHASE_RECEIVER = "PURCHASE_RECEIVER";
+    static final String WAREHOUSE_KEEPER = "WAREHOUSE_KEEPER";
     private static final List<String> ADMIN_ROLES = List.of("ADMIN", "DUTY", "REPAIR", PURCHASE_BUYER,
-            PURCHASE_REVIEWER, PURCHASE_RECEIVER);
+            PURCHASE_REVIEWER, PURCHASE_RECEIVER, WAREHOUSE_KEEPER);
     private static final Set<String> WORKSHOP_ROLES = Set.of("ADMIN", "DUTY", "REPAIR");
     private static final SecureRandom RANDOM = new SecureRandom();
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
@@ -34,6 +35,7 @@ class Access {
     @Bean
     ApplicationRunner bootstrapUsers(@Value("${workshop.initial-password}") String password,
                                      @Value("${workshop.purchase-initial-password}") String purchasePassword,
+                                     @Value("${workshop.warehouse-initial-password}") String warehousePassword,
                                      TransactionTemplate tx) {
         return args -> tx.executeWithoutResult(status -> {
             Set<String> existing = db.sql("SELECT username FROM workshop_user").query(String.class).set();
@@ -44,6 +46,9 @@ class Access {
             if (!purchasePassword.isBlank()) {
                 seedUsers(Map.of("buyer", PURCHASE_BUYER, "reviewer", PURCHASE_REVIEWER, "receiver", PURCHASE_RECEIVER),
                         existing, purchasePassword, "WORKSHOP_PURCHASE_INITIAL_PASSWORD");
+            }
+            if (!warehousePassword.isBlank()) {
+                seedUsers(Map.of("keeper", WAREHOUSE_KEEPER), existing, warehousePassword, "WORKSHOP_WAREHOUSE_INITIAL_PASSWORD");
             }
         });
     }

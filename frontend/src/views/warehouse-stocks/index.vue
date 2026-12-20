@@ -1,0 +1,167 @@
+<script setup lang="ts">
+import { computed, h, onMounted, ref, watch } from 'vue';
+import { NButton } from 'naive-ui';
+import type { DataTableColumns } from 'naive-ui';
+import { fetchStockDetails, fetchStockMovements, fetchStockSummary, fetchWarehouseLocations } from '@/service/api/warehouse';
+import type { StockDetail, StockMovement, StockSummary, WarehouseLocation } from '@/service/api/warehouse';
+import WarehouseMovements from '@/components/business/warehouse-movements.vue';
+import { specificationLabel } from '../warehouse-shared';
+
+const locations = ref<WarehouseLocation[]>([]);
+const search = ref({ materialCode: '', deliveryNo: '', locationId: null as string | null });
+const filters = ref({ ...search.value });
+const tab = ref<'summary' | 'details'>('summary');
+const specification = ref<StockSummary>();
+const page = ref(1);
+const size = 20;
+const total = ref(0);
+const busy = ref(false);
+const error = ref('');
+const locationError = ref('');
+const summaries = ref<StockSummary[]>([]);
+const details = ref<StockDetail[]>([]);
+const selected = ref<StockDetail>();
+const movements = ref<StockMovement[]>([]);
+const movementPage = ref(1);
+const movementTotal = ref(0);
+const movementLoading = ref(false);
+const movementError = ref('');
+const options = computed(() => locations.value.map(row => ({ label: row.code + ' · ' + row.name, value: row.locationId })));
+
+function drill(row: StockSummary) {
+  specification.value = row;
+  tab.value = 'details';
+  page.value = 1;
+}
+
+function switchTab(value: 'summary' | 'details') {
+  tab.value = value;
+  specification.value = undefined;
+  total.value = 0;
+  page.value = 1;
+}
+
+function openMovement(row: StockDetail) {
+  movementPage.value = 1;
+  selected.value = row;
+}
+
+const summaryColumns: DataTableColumns<StockSummary> = [
+  { title: '物料', key: 'materialName', minWidth: 180,
+    render: row => row.materialName + ' · ' + row.specification.materialCode },
+  { title: '规格', key: 'specification', minWidth: 175, render: row => specificationLabel(row.specification) },
+  { title: '单位', key: 'unit', width: 78, render: row => row.specification.unit },
+  { title: '账面量', key: 'onHandQuantity', minWidth: 110 },
+  { title: '可发量', key: 'availableQuantity', minWidth: 110 },
+  { title: '操作', key: 'show', width: 110, render: row =>
+    h(NButton, { text: true, type: 'primary', onClick: () => drill(row) }, () => '查看明细') }
+];
+
+const detailColumns: DataTableColumns<StockDetail> = [
+  { title: '物料', key: 'materialName', minWidth: 180,
+    render: row => row.materialName + ' · ' + row.specification.materialCode },
+  { title: '规格', key: 'specification', minWidth: 165, render: row => specificationLabel(row.specification) },
+  { title: '批次', key: 'batchId', minWidth: 125, render: row => row.batchId.slice(0, 8).toUpperCase() },
+  { title: '来源磅单', key: 'deliveryNo', minWidth: 160 },
+  { title: '库位', key: 'locationCode', minWidth: 145,
+    render: row => row.locationCode + ' · ' + row.locationName },
+  { title: '账面量', key: 'onHandQuantity', minWidth: 115,
+    render: row => row.onHandQuantity + ' ' + row.specification.unit },
+  { title: '可发量', key: 'availableQuantity', minWidth: 115,
+    render: row => row.availableQuantity + ' ' + row.specification.unit },
+  { title: '操作', key: 'movements', width: 100, render: row =>
+    h(NButton, { text: true, type: 'primary', onClick: () => openMovement(row) }, () => '查看流水') }
+];
+
+function applyFilters() {
+  filters.value = { ...search.value };
+  specification.value = undefined;
+  page.value = 1;
+}
+
+watch([tab, page, filters, specification], async ([currentTab, currentPage, currentFilters, currentSpec], _prev, onCleanup) => {
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  busy.value = true;
+  error.value = '';
+  const params = {
+    page: currentPage, size, materialCode: currentFilters.materialCode || undefined,
+    deliveryNo: currentFilters.deliveryNo || undefined, locationId: currentFilters.locationId || undefined
+  };
+  if (currentTab === 'summary') {
+    const result = await fetchStockSummary(params, controller.signal);
+    if (controller.signal.aborted) return;
+    summaries.value = result.data?.items ?? [];
+    total.value = result.data?.total ?? 0;
+    if (result.error) error.value = '读取库存汇总失败。';
+  } else {
+    const result = await fetchStockDetails({ ...params, specificationKey: currentSpec?.specificationKey }, controller.signal);
+    if (controller.signal.aborted) return;
+    details.value = result.data?.items ?? [];
+    total.value = result.data?.total ?? 0;
+    if (result.error) error.value = '读取批次明细失败。';
+  }
+  busy.value = false;
+}, { immediate: true });
+
+watch([selected, movementPage], async ([locationStock, currentPage], _prev, onCleanup) => {
+  if (!locationStock) return;
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  movements.value = [];
+  movementError.value = '';
+  movementLoading.value = true;
+  const result = await fetchStockMovements({
+    batchId: locationStock.batchId, locationId: locationStock.locationId, page: currentPage, size
+  }, controller.signal);
+  if (controller.signal.aborted) return;
+  movements.value = result.data?.items ?? [];
+  movementTotal.value = result.data?.total ?? 0;
+  movementLoading.value = false;
+  if (result.error) movementError.value = '读取库存流水失败。';
+});
+
+onMounted(async () => {
+  const result = await fetchWarehouseLocations();
+  if (result.data) locations.value = result.data;
+  else locationError.value = '库位选项读取失败。';
+});
+</script>
+
+<template>
+  <NCard title="库存查询">
+    <NTabs type="line" :value="tab" @update:value="switchTab">
+      <NTab name="summary">规格汇总</NTab>
+      <NTab name="details">批次与库位</NTab>
+    </NTabs>
+    <NForm class="mt-16px" inline :show-feedback="false" @submit.prevent="applyFilters">
+      <NFormItem label="物料编码"><NInput v-model:value="search.materialCode" clearable /></NFormItem>
+      <NFormItem label="来源磅单">
+        <NInput v-model:value="search.deliveryNo" clearable :input-props="{ 'aria-label': '来源磅单' }" />
+      </NFormItem>
+      <NFormItem label="库位"><NSelect v-model:value="search.locationId" clearable filterable :options="options" class="min-w-180px" /></NFormItem>
+      <NFormItem><NButton type="primary" attr-type="submit">查询</NButton></NFormItem>
+    </NForm>
+    <NAlert v-if="error || locationError" :type="error ? 'error' : 'warning'" class="mt-12px">{{ error || locationError }}</NAlert>
+    <NTag v-if="tab === 'details' && specification" class="mt-12px" closable @close="switchTab('details')">
+      {{ specification.materialName }} · {{ specification.specification.materialCode }} · {{ specificationLabel(specification.specification) }}
+    </NTag>
+    <NDataTable v-if="tab === 'summary'" class="mt-16px" :columns="summaryColumns" :data="summaries" :loading="busy" :scroll-x="790" />
+    <NDataTable v-else class="mt-16px" :columns="detailColumns" :data="details" :loading="busy" :scroll-x="1120" />
+    <div class="mt-16px flex items-center justify-between gap-8px">
+      <span class="text-sm">共 {{ total }} 条</span>
+      <NPagination v-model:page="page" :item-count="total" :page-size="size" />
+    </div>
+  </NCard>
+  <NDrawer :show="Boolean(selected)" width="min(900px, 100vw)" @update:show="show => { if (!show) selected = undefined; }">
+    <NDrawerContent title="库存流水" closable>
+      <p v-if="selected">{{ selected.deliveryNo }} · 批次 {{ selected.batchId }} · {{ selected.locationCode }}</p>
+      <NAlert v-if="movementError" type="error">{{ movementError }}</NAlert>
+      <NSpin :show="movementLoading">
+        <WarehouseMovements v-if="movements.length" :items="movements" />
+        <NEmpty v-else-if="!movementLoading && !movementError" description="暂无流水" />
+      </NSpin>
+      <NPagination v-if="movementTotal > size" v-model:page="movementPage" class="mt-16px" :item-count="movementTotal" :page-size="size" />
+    </NDrawerContent>
+  </NDrawer>
+</template>

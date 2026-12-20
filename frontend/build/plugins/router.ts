@@ -1,7 +1,7 @@
 import type { RouteMeta } from 'vue-router';
 import type { RouteKey } from '@elegant-router/types';
 import ElegantVueRouter from '@elegant-router/vue/vite';
-import { purchaseReviewer, purchaseRoles, workshopRoles } from '../../src/constants/access';
+import { purchaseReviewer, purchaseRoles, warehouseKeeper, workshopRoles } from '../../src/constants/access';
 
 export function setupElegantRouter() {
   return ElegantVueRouter({
@@ -71,6 +71,21 @@ export function setupElegantRouter() {
         meta.roles = [...purchaseRoles];
         meta.icon = 'mdi:truck-delivery-outline';
         meta.order = 7;
+      }
+      if (routeName === 'warehouse-inbounds') {
+        meta.roles = [warehouseKeeper];
+        meta.icon = 'mdi:package-down';
+        meta.order = 8;
+      }
+      if (routeName === 'warehouse-stocks') {
+        meta.roles = [warehouseKeeper];
+        meta.icon = 'mdi:layers-triple-outline';
+        meta.order = 9;
+      }
+      if (routeName === 'warehouse-locations') {
+        meta.roles = [warehouseKeeper];
+        meta.icon = 'mdi:map-marker-outline';
+        meta.order = 10;
       }
       return meta;
     }

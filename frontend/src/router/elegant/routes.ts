@@ -137,6 +137,42 @@ export const generatedRoutes: GeneratedRoute[] = [
     }
   },
   {
+    name: 'warehouse-inbounds',
+    path: '/warehouse-inbounds',
+    component: 'layout.base$view.warehouse-inbounds',
+    meta: {
+      title: 'warehouse-inbounds',
+      i18nKey: 'route.warehouse-inbounds',
+      roles: ['WAREHOUSE_KEEPER'],
+      icon: 'mdi:package-down',
+      order: 8
+    }
+  },
+  {
+    name: 'warehouse-locations',
+    path: '/warehouse-locations',
+    component: 'layout.base$view.warehouse-locations',
+    meta: {
+      title: 'warehouse-locations',
+      i18nKey: 'route.warehouse-locations',
+      roles: ['WAREHOUSE_KEEPER'],
+      icon: 'mdi:map-marker-outline',
+      order: 10
+    }
+  },
+  {
+    name: 'warehouse-stocks',
+    path: '/warehouse-stocks',
+    component: 'layout.base$view.warehouse-stocks',
+    meta: {
+      title: 'warehouse-stocks',
+      i18nKey: 'route.warehouse-stocks',
+      roles: ['WAREHOUSE_KEEPER'],
+      icon: 'mdi:layers-triple-outline',
+      order: 9
+    }
+  },
+  {
     name: 'work-orders',
     path: '/work-orders',
     component: 'layout.base$view.work-orders',

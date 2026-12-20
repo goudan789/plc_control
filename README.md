@@ -12,6 +12,8 @@
 
 [原材料采购开发任务](docs/tickets/purchase/README.md)列出九份任务单、对应的 GitHub Issue 和依赖关系。
 
+[原材料仓库 V1 任务](docs/tickets/warehouse/README.md)从采购入库、库存查询和库位管理开始。
+
 ## 在 Windows 本机运行
 
 使用 Java 17、Maven 3.9 和 MySQL Server 8.0。前端采用 Naive UI，用 Node 24 和 pnpm 11.25.0 构建。[SoybeanAdmin v2.3.1](https://github.com/soybeanjs/soybean-admin/releases/tag/v2.3.1) · [模板许可证](frontend/LICENSE)。以下命令在项目根目录的 PowerShell 中执行，要求 `mysql.exe` 和 `mysqld.exe` 位于同一个 MySQL 安装目录，且能通过 PATH 找到 `mysql.exe`。
@@ -47,6 +49,8 @@ java -jar target/workshop-0.1.0.jar
 用 `buyer` 打开侧栏「采购计划」，新增计划并填写至少一条物料明细，先保存草稿，再点「提交审核」。用 `reviewer` 打开「采购审核」，可点「通过审核」或填写意见后点「驳回计划」。采购员可修改被驳回的计划并重新提交。计划详情中的「提交与审核历史」保留每轮的明细、审核人和意见。
 
 在「采购合同」中选择已启用供应商和已通过的采购计划明细。每条合同明细的分配合计须等于签约量。保存草稿后点「确认签约」并确认生效，生效合同才占用计划余量。可以在计划详情查看已签和可签数量，也可以从合同返回对应的采购计划。
+
+用 `admin` 打开「仓库」，先在「库位管理」登记库位，再在「采购入库」选择正式到货的磅单，填写数量、保存草稿并确认。「库存查询」可以从规格汇总查到批次、库位和流水。采购员从原到货详情查已确认的入库记录。分岗演练可用仓管账号 `keeper`，首次由 `WORKSHOP_WAREHOUSE_INITIAL_PASSWORD` 初始化，也可沿用启动时的 `WORKSHOP_INITIAL_PASSWORD`。已存在的账号保留原密码。
 
 打开 [工控机总览](http://127.0.0.1:8080/)，用 `admin` 登录。点击「登记工控机」，输入编码、名称和所属产线。确认登记后复制仅本次显示的上报凭据，保留详情窗口。
 

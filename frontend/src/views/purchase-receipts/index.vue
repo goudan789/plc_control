@@ -11,6 +11,7 @@ import { createReceipt, fetchPurchaseContract, fetchPurchaseContracts, fetchRece
 import type { ContractDetail, ContractHeader, ReceiptDecision, ReceiptDetail, ReceiptFilters, ReceiptInput, ReceiptListItem, ReceiptOverage, ReceiptReviewInput, ReceiptStatus } from '@/service/api/purchase';
 import { useAuthStore } from '@/store/modules/auth';
 import DeliveryProgress from './components/delivery-progress.vue';
+import WarehouseTrace from './components/warehouse-trace.vue';
 import { formatReceiptQuantity } from './format-quantity';
 
 type EditorLine = {
@@ -690,6 +691,7 @@ onUnmounted(() => {
             </ul>
           </NCard>
         </template>
+        <WarehouseTrace v-if="isBuyer && detail && !opening" :receipt-id="detail.receiptId" :receipt-version="detail.version" />
         <section v-if="detail?.history.length" class="mt-16px" aria-label="提交历史">
           <h3 class="mb-8px font-600">提交历史</h3>
           <ul class="grid gap-6px">

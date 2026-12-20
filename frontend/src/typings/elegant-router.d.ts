@@ -28,6 +28,9 @@ declare module "@elegant-router/types" {
     "purchase-receipts": "/purchase-receipts";
     "purchase-reviews": "/purchase-reviews";
     "suppliers": "/suppliers";
+    "warehouse-inbounds": "/warehouse-inbounds";
+    "warehouse-locations": "/warehouse-locations";
+    "warehouse-stocks": "/warehouse-stocks";
     "work-orders": "/work-orders";
   };
 
@@ -71,6 +74,9 @@ declare module "@elegant-router/types" {
     | "purchase-receipts"
     | "purchase-reviews"
     | "suppliers"
+    | "warehouse-inbounds"
+    | "warehouse-locations"
+    | "warehouse-stocks"
     | "work-orders"
   >;
 
@@ -99,6 +105,9 @@ declare module "@elegant-router/types" {
     | "purchase-receipts"
     | "purchase-reviews"
     | "suppliers"
+    | "warehouse-inbounds"
+    | "warehouse-locations"
+    | "warehouse-stocks"
     | "work-orders"
   >;
 

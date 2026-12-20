@@ -220,6 +220,90 @@ CREATE TABLE IF NOT EXISTS purchase_receipt_action (
     FOREIGN KEY (receipt_id) REFERENCES purchase_receipt(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS warehouse (
+    id INT PRIMARY KEY
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT IGNORE INTO warehouse(id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS warehouse_location (
+    id CHAR(36) PRIMARY KEY,
+    code VARCHAR(40) NOT NULL UNIQUE,
+    name VARCHAR(100) NOT NULL,
+    version BIGINT NOT NULL,
+    frozen BOOLEAN NOT NULL DEFAULT FALSE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_inbound (
+    id CHAR(36) PRIMARY KEY,
+    receipt_id CHAR(36) NOT NULL,
+    source_version BIGINT NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    version BIGINT NOT NULL,
+    note VARCHAR(200),
+    created_by CHAR(36) NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    confirmed_by CHAR(36),
+    confirmed_at DATETIME(6),
+    INDEX (receipt_id, source_version, status),
+    FOREIGN KEY (receipt_id) REFERENCES purchase_receipt(id),
+    FOREIGN KEY (created_by) REFERENCES workshop_user(id),
+    FOREIGN KEY (confirmed_by) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_inbound_line (
+    inbound_id CHAR(36) NOT NULL,
+    position INT NOT NULL,
+    contract_line_id CHAR(36) NOT NULL,
+    location_id CHAR(36) NOT NULL,
+    quantity DECIMAL(15,3) NOT NULL,
+    PRIMARY KEY (inbound_id, position),
+    UNIQUE (inbound_id, contract_line_id, location_id),
+    FOREIGN KEY (inbound_id) REFERENCES warehouse_inbound(id),
+    FOREIGN KEY (contract_line_id) REFERENCES purchase_contract_line(id),
+    FOREIGN KEY (location_id) REFERENCES warehouse_location(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_batch (
+    id CHAR(36) PRIMARY KEY,
+    receipt_id CHAR(36) NOT NULL,
+    contract_line_id CHAR(36) NOT NULL,
+    source_version BIGINT NOT NULL,
+    material_name VARCHAR(120) NOT NULL,
+    specification JSON NOT NULL,
+    UNIQUE (receipt_id, contract_line_id, source_version),
+    FOREIGN KEY (receipt_id) REFERENCES purchase_receipt(id),
+    FOREIGN KEY (contract_line_id) REFERENCES purchase_contract_line(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_stock_movement (
+    id CHAR(36) PRIMARY KEY,
+    batch_id CHAR(36) NOT NULL,
+    location_id CHAR(36) NOT NULL,
+    source_type VARCHAR(24) NOT NULL,
+    source_id CHAR(36) NOT NULL,
+    quantity DECIMAL(15,3) NOT NULL,
+    balance_after DECIMAL(15,3) NOT NULL,
+    actor_id CHAR(36) NOT NULL,
+    occurred_at DATETIME(6) NOT NULL,
+    INDEX (source_type, source_id),
+    INDEX (batch_id, location_id),
+    FOREIGN KEY (batch_id) REFERENCES warehouse_batch(id),
+    FOREIGN KEY (location_id) REFERENCES warehouse_location(id),
+    FOREIGN KEY (actor_id) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_action (
+    actor_id CHAR(36) NOT NULL,
+    action VARCHAR(32) NOT NULL,
+    target_id VARCHAR(36) NOT NULL,
+    request_id CHAR(36) NOT NULL,
+    request_snapshot JSON NOT NULL,
+    response_snapshot JSON NOT NULL,
+    PRIMARY KEY (actor_id, action, target_id, request_id),
+    FOREIGN KEY (actor_id) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS ingest_session (
     host_id CHAR(36) PRIMARY KEY,
     session_id CHAR(36) NOT NULL UNIQUE,

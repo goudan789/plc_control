@@ -231,7 +231,11 @@
     "purchase-plans": "Purchase plans",
     "purchase-reviews": "Purchase reviews",
     "purchase-contracts": "Purchase contracts",
-    "purchase-receipts": "Purchase receipts"
+    "purchase-receipts": "Purchase receipts",
+    "warehouse": "Warehouse",
+    "warehouse-inbounds": "Purchase inbound",
+    "warehouse-stocks": "Stock inquiry",
+    "warehouse-locations": "Storage locations"
   },
   "page": {
     "login": {

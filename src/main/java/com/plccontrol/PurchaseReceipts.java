@@ -119,12 +119,14 @@ class PurchaseReceipts {
     private final JdbcClient db;
     private final PurchaseContracts contracts;
     private final ReceiptTotals receiptTotals;
+    private final WarehouseLedger warehouse;
     private final ObjectMapper json;
 
-    PurchaseReceipts(JdbcClient db, PurchaseContracts contracts, ReceiptTotals receiptTotals, ObjectMapper json) {
+    PurchaseReceipts(JdbcClient db, PurchaseContracts contracts, ReceiptTotals receiptTotals, WarehouseLedger warehouse, ObjectMapper json) {
         this.db = db;
         this.contracts = contracts;
         this.receiptTotals = receiptTotals;
+        this.warehouse = warehouse;
         this.json = json;
     }
 
@@ -291,6 +293,7 @@ class PurchaseReceipts {
         }
         PurchaseContracts.requireReceiving(contract);
         requireState(current, Status.POSTED, input.version());
+        warehouse.requireUnstocked(id, current.version());
         var original = snapshot(current);
         var updated = changeStatus(current, Status.PENDING_CORRECTION, actor);
         var progress = contracts.receiptProgress(current.contractId());

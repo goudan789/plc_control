@@ -1269,7 +1269,7 @@ class HostApiTest {
         var signedIn = request(HttpMethod.POST, "/auth/login", null,
                 Map.of("username", "admin", "password", "integration-password"), 200);
         assertThat(signedIn.path("roles").valueStream().map(JsonNode::asText).toList())
-                .containsExactly("ADMIN", "DUTY", "REPAIR", "PURCHASE_BUYER", "PURCHASE_REVIEWER", "PURCHASE_RECEIVER");
+                .containsExactly("ADMIN", "DUTY", "REPAIR", "PURCHASE_BUYER", "PURCHASE_REVIEWER", "PURCHASE_RECEIVER", "WAREHOUSE_KEEPER");
         String admin = signedIn.path("accessToken").asText();
         String actorId = signedIn.path("userId").asText();
         var host = connectHost();
@@ -2161,6 +2161,238 @@ class HostApiTest {
         assertThat(quantities.at("/1/unit").asText()).isEqualTo("件");
         assertThat(quantities.at("/1/acceptedQuantity").asText()).isEqualTo("2.000");
         assertThat(quantities.at("/1/acceptedCoilCount").isNull()).isTrue();
+    }
+
+    @Test
+    void warehousePostsAcceptedReceiptInTwoBinsAndKeepsThePurchaseTotal() {
+        var buyer = login("buyer");
+        var keeper = login("admin");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "40");
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "40",
+                List.of(allocation(plan.at("/lines/0/planLineId").asText(), "40"))), 200);
+        String contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        String deliveryNo = "WH-" + UUID.randomUUID();
+        var receipt = submitReceiptDraft(contractPath, login("receiver"), receiptInput(contract, deliveryNo,
+                "35", "35", "0", List.of(allocation(plan.at("/lines/0/planLineId").asText(), "35"))));
+        var firstBin = warehouseLocation(keeper, "A01");
+        var secondBin = warehouseLocation(keeper, "A02");
+        var first = request(HttpMethod.POST, "/warehouse/inbounds", keeper, inboundDraft(receipt, firstBin, "20"), 201);
+        String receiptId = receipt.path("receiptId").asText();
+        assertThat(request(HttpMethod.GET, "/warehouse/pending-receipts/" + receiptId, keeper, null, 200)
+                .at("/lines/0/remainingQuantity").asText()).isEqualTo("35.000");
+        request(HttpMethod.POST, "/warehouse/inbounds/" + first.at("/inbound/inboundId").asText() + "/confirm", keeper,
+                receiptAction(1), 200);
+        var updatedContract = request(HttpMethod.GET, contractPath, buyer, null, 200);
+        request(HttpMethod.POST, contractPath + "/close", buyer,
+                closeAction(updatedContract.path("version").asLong(), "剩余 5 吨停止交付"), 200);
+        assertThat(request(HttpMethod.GET, "/warehouse/pending-receipts/" + receiptId, keeper, null, 200)
+                .at("/lines/0/remainingQuantity").asText()).isEqualTo("15.000");
+        var second = request(HttpMethod.POST, "/warehouse/inbounds", keeper, inboundDraft(receipt, secondBin, "15"), 201);
+        request(HttpMethod.POST, "/warehouse/inbounds/" + second.at("/inbound/inboundId").asText() + "/confirm", keeper,
+                receiptAction(1), 200);
+
+        var summary = request(HttpMethod.GET, "/warehouse/stocks/summary?deliveryNo=" + deliveryNo, keeper, null, 200);
+        assertThat(summary.at("/items/0/onHandQuantity").asText()).isEqualTo("35.000");
+        var details = request(HttpMethod.GET, "/warehouse/stocks/details?deliveryNo=" + deliveryNo, keeper, null, 200);
+        assertThat(details.path("items").size()).isEqualTo(2);
+        assertThat(details.at("/items/0/batchId")).isEqualTo(details.at("/items/1/batchId"));
+        var trace = request(HttpMethod.GET, "/warehouse/receipts/" + receiptId + "/inbounds", buyer, null, 200);
+        assertThat(trace.path("items").size()).isEqualTo(2);
+        assertThat(trace.at("/items/0/movements/0/deliveryNo").asText()).isEqualTo(deliveryNo);
+        assertThat(request(HttpMethod.GET, contractPath, buyer, null, 200).at("/receiptProgress/0/acceptedQuantity").asText())
+                .isEqualTo("35.000");
+    }
+
+    @Test
+    void warehouseLetsOnlyOneOfTwoDraftsOverlappingTheSameReceiptPost() throws Exception {
+        var buyer = login("buyer");
+        var keeper = login("keeper");
+        var admin = login("admin");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "40");
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "40",
+                List.of(allocation(plan.at("/lines/0/planLineId").asText(), "40"))), 200);
+        String contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        String deliveryNo = "WH-RACE-" + UUID.randomUUID();
+        var receipt = submitReceiptDraft(contractPath, login("receiver"), receiptInput(contract, deliveryNo,
+                "35", "35", "0", List.of(allocation(plan.at("/lines/0/planLineId").asText(), "35"))));
+        var bin = warehouseLocation(keeper, "RACE");
+        var draft1 = request(HttpMethod.POST, "/warehouse/inbounds", keeper, inboundDraft(receipt, bin, "20"), 201);
+        var draft2 = request(HttpMethod.POST, "/warehouse/inbounds", admin, inboundDraft(receipt, bin, "20"), 201);
+        var paths = List.of("/warehouse/inbounds/" + draft1.at("/inbound/inboundId").asText(),
+                "/warehouse/inbounds/" + draft2.at("/inbound/inboundId").asText());
+        var actors = List.of(keeper, admin);
+        var commands = List.of(receiptAction(1), receiptAction(1));
+        var start = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        List<ResponseEntity<JsonNode>> results;
+        try {
+            var requests = java.util.stream.IntStream.range(0, 2).mapToObj(index -> workers.submit(() ->
+                    postTogether("/api/v1" + paths.get(index) + "/confirm", actors.get(index), commands.get(index), start))).toList();
+            results = List.of(requests.get(0).get(15, TimeUnit.SECONDS), requests.get(1).get(15, TimeUnit.SECONDS));
+        } finally {
+            workers.shutdownNow();
+        }
+        assertThat(results.stream().map(result -> result.getStatusCode().value()).toList()).containsExactlyInAnyOrder(200, 409);
+        int winner = results.get(0).getStatusCode().value() == 200 ? 0 : 1;
+        int loser = 1 - winner;
+        assertThat(results.get(loser).getBody().path("remainingQuantity").asText()).isEqualTo("15.000");
+        var update = inboundDraft(receipt, bin, "15");
+        update.put("version", 1);
+        request(HttpMethod.PUT, paths.get(loser), actors.get(loser), update, 200);
+        request(HttpMethod.POST, paths.get(loser) + "/confirm", actors.get(loser), receiptAction(2), 200);
+        assertThat(request(HttpMethod.POST, paths.get(winner) + "/confirm", actors.get(winner), commands.get(winner), 200))
+                .isEqualTo(results.get(winner).getBody());
+        var summary = request(HttpMethod.GET, "/warehouse/stocks/summary?deliveryNo=" + deliveryNo, keeper, null, 200);
+        assertThat(summary.at("/items/0/onHandQuantity").asText()).isEqualTo("35.000");
+        var reversal = new java.util.HashMap<>(receiptAction(receipt.path("version").asLong()));
+        reversal.put("reason", "先处理仓库库存");
+        assertThat(request(HttpMethod.POST, "/purchase/receipts/" + receipt.path("receiptId").asText() + "/reverse", buyer, reversal, 409)
+                .path("code").asText()).isEqualTo("RECEIPT_HAS_WAREHOUSE_INBOUND");
+    }
+
+    @Test
+    void warehouseConfirmationAndPurchaseReversalCannotBothSucceed() throws Exception {
+        var buyer = login("buyer");
+        var keeper = login("keeper");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "10");
+        String planLine = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "10", List.of(allocation(planLine, "10"))), 200);
+        var contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        String deliveryNo = "WH-REVERSE-" + UUID.randomUUID();
+        var receipt = submitReceiptDraft(contractPath, login("receiver"), receiptInput(contract, deliveryNo, "10", "10", "0",
+                List.of(allocation(planLine, "10"))));
+        var draft = request(HttpMethod.POST, "/warehouse/inbounds", keeper, inboundDraft(receipt, warehouseLocation(keeper, "REV"), "10"), 201);
+        String inboundPath = "/warehouse/inbounds/" + draft.at("/inbound/inboundId").asText();
+        String receiptPath = "/purchase/receipts/" + receipt.path("receiptId").asText();
+        var start = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var confirmation = workers.submit(() -> postTogether("/api/v1" + inboundPath + "/confirm", keeper, receiptAction(1), start));
+            var reversal = workers.submit(() -> postTogether("/api/v1" + receiptPath + "/reverse", buyer,
+                    closeAction(receipt.path("version").asLong(), "更正原磅单"), start));
+            int confirmed = confirmation.get(15, TimeUnit.SECONDS).getStatusCode().value();
+            int reversed = reversal.get(15, TimeUnit.SECONDS).getStatusCode().value();
+            assertThat(List.of(confirmed, reversed)).containsExactlyInAnyOrder(200, 409);
+            var stock = request(HttpMethod.GET, "/warehouse/stocks/summary?deliveryNo=" + deliveryNo, keeper, null, 200);
+            assertThat(stock.path("total").asInt()).isEqualTo(confirmed == 200 ? 1 : 0);
+            assertThat(request(HttpMethod.GET, inboundPath, keeper, null, 200).at("/inbound/status").asText())
+                    .isEqualTo(confirmed == 200 ? "CONFIRMED" : "INVALIDATED");
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void warehouseRejectsUnpostedStaleAndZeroSourcesAndRestrictsReceiptTrace() {
+        var buyer = login("buyer");
+        var keeper = login("keeper");
+        var receiver = login("receiver");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "40");
+        String planLine = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "40",
+                List.of(allocation(planLine, "40"))), 200);
+        String contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        String prefix = "WH-STATE-" + UUID.randomUUID().toString().substring(0, 12);
+        var pending = submitReceiptDraft(contractPath, receiver, receiptInput(contract, prefix + "-PENDING", "41", "41", "0",
+                List.of(allocation(planLine, "41"))));
+        assertThat(pending.path("status").asText()).isEqualTo("PENDING_REVIEW");
+        var returnedInput = new java.util.HashMap<>(receiptReturnInput(contract, prefix + "-RETURNED", "3", "0", "3", "全退", List.of(), 1));
+        returnedInput.remove("version");
+        var returned = submitReceiptDraft(contractPath, receiver, returnedInput);
+        assertThat(returned.path("status").asText()).isEqualTo("RETURNED");
+        var posted = submitReceiptDraft(contractPath, receiver, receiptInput(contract, prefix + "-POSTED", "10", "10", "0",
+                List.of(allocation(planLine, "10"))));
+        var bin = warehouseLocation(keeper, "STATE");
+        var listPath = "/warehouse/pending-receipts?deliveryNo=" + prefix + "&materialCode=COIL-01";
+        assertThat(request(HttpMethod.GET, listPath, keeper, null, 200).path("total").asInt()).isEqualTo(1);
+        request(HttpMethod.GET, listPath, null, null, 401);
+        request(HttpMethod.GET, listPath, buyer, null, 403);
+        request(HttpMethod.GET, listPath, login("duty"), null, 403);
+        request(HttpMethod.GET, "/warehouse/stocks/summary", buyer, null, 403);
+        request(HttpMethod.POST, "/warehouse/inbounds", receiver, inboundDraft(posted, bin, "1"), 403);
+        request(HttpMethod.POST, "/warehouse/inbounds", keeper, inboundDraft(pending, bin, "1"), 409);
+        request(HttpMethod.POST, "/warehouse/inbounds", keeper, inboundDraft(returned, bin, "1"), 409);
+        request(HttpMethod.POST, "/warehouse/inbounds", keeper, inboundDraft(posted, bin, "0.0001"), 400);
+        var wrongVersion = inboundDraft(posted, bin, "1");
+        wrongVersion.put("sourceVersion", 1);
+        request(HttpMethod.POST, "/warehouse/inbounds", keeper, wrongVersion, 409);
+        var draft = request(HttpMethod.POST, "/warehouse/inbounds", keeper, inboundDraft(posted, bin, "1"), 201);
+        String receiptId = posted.path("receiptId").asText();
+        String trace = "/warehouse/receipts/" + receiptId + "/inbounds";
+        assertThat(request(HttpMethod.GET, trace, buyer, null, 200).path("total").asInt()).isZero();
+        request(HttpMethod.GET, trace, receiver, null, 403);
+        var reversal = new java.util.HashMap<>(receiptAction(posted.path("version").asLong()));
+        reversal.put("reason", "原磅单待更正");
+        request(HttpMethod.POST, "/purchase/receipts/" + receiptId + "/reverse", buyer, reversal, 200);
+        assertThat(request(HttpMethod.GET, listPath, keeper, null, 200).path("total").asInt()).isZero();
+        var path = "/warehouse/inbounds/" + draft.at("/inbound/inboundId").asText();
+        assertThat(request(HttpMethod.GET, path, keeper, null, 200).at("/inbound/status").asText()).isEqualTo("INVALIDATED");
+        request(HttpMethod.POST, path + "/confirm", keeper, receiptAction(1), 409);
+    }
+
+    @Test
+    void warehouseKeepsDifferentSpecificationsOnTheSameSlipApart() {
+        var buyer = login("buyer");
+        var keeper = login("keeper");
+        String materialCode = "WH-SPEC-" + UUID.randomUUID().toString().substring(0, 8);
+        var planInput = purchasePlan("规格验收", "10");
+        planInput.put("lines", List.of(
+                Map.of("materialCode", materialCode, "materialName", "钢卷", "unit", "T", "quantity", "10", "thicknessMm", "1"),
+                Map.of("materialCode", materialCode, "materialName", "钢卷", "unit", "T", "quantity", "10", "thicknessMm", "2"),
+                Map.of("materialCode", materialCode, "materialName", "钢卷", "unit", "T", "quantity", "10", "thicknessMm", "3")));
+        var plan = request(HttpMethod.POST, "/purchase/plans", buyer, planInput, 201);
+        var planPath = "/purchase/plans/" + plan.path("planId").asText();
+        request(HttpMethod.POST, planPath + "/submit", buyer, receiptAction(1), 200);
+        request(HttpMethod.POST, planPath + "/review", login("reviewer"),
+                Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "APPROVE"), 200);
+        var sources = List.of(plan.at("/lines/0/planLineId").asText(), plan.at("/lines/1/planLineId").asText(), plan.at("/lines/2/planLineId").asText());
+        var contractInput = contractInput(contractSupplier(buyer), "10", List.of(allocation(sources.get(0), "10")));
+        contractInput.put("lines", sources.stream().map(source -> Map.of("quantity", "10", "allocations", List.of(allocation(source, "10")))).toList());
+        var contract = activateContract(buyer, request(HttpMethod.POST, "/purchase/contracts", buyer, contractInput, 201), 200);
+        var contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        var delivery = "WH-SPEC-" + UUID.randomUUID();
+        var receiptLines = List.of(
+                Map.of("contractLineId", contract.at("/lines/0/contractLineId").asText(), "weighedQuantity", "4", "acceptedQuantity", "4", "returnedQuantity", "0", "allocations", List.of(allocation(sources.get(0), "4"))),
+                Map.of("contractLineId", contract.at("/lines/1/contractLineId").asText(), "weighedQuantity", "5", "acceptedQuantity", "5", "returnedQuantity", "0", "allocations", List.of(allocation(sources.get(1), "5"))),
+                Map.of("contractLineId", contract.at("/lines/2/contractLineId").asText(), "weighedQuantity", "3", "acceptedQuantity", "0", "returnedQuantity", "3", "returnReason", "该规格全退", "allocations", List.of()));
+        var receipt = submitReceiptDraft(contractPath, login("receiver"), Map.of("deliveryNo", delivery,
+                "arrivedAt", "2027-01-18T14:05:00+08:00", "lines", receiptLines));
+        var bin = warehouseLocation(keeper, "SPEC");
+        var inbound = inboundDraft(receipt, bin, "4");
+        var pending = request(HttpMethod.GET, "/warehouse/pending-receipts/" + receipt.path("receiptId").asText(), keeper, null, 200);
+        assertThat(pending.path("lines").size()).isEqualTo(2);
+        inbound.put("lines", List.of(Map.of("contractLineId", contract.at("/lines/2/contractLineId").asText(),
+                "locationId", bin.path("locationId").asText(), "quantity", "1")));
+        request(HttpMethod.POST, "/warehouse/inbounds", keeper, inbound, 400);
+        inbound.put("lines", java.util.stream.IntStream.range(0, 2).mapToObj(index -> Map.of(
+                "contractLineId", contract.at("/lines/" + index + "/contractLineId").asText(),
+                "locationId", bin.path("locationId").asText(), "quantity", index == 0 ? "4" : "5")).toList());
+        var draft = request(HttpMethod.POST, "/warehouse/inbounds", keeper, inbound, 201);
+        request(HttpMethod.POST, "/warehouse/inbounds/" + draft.at("/inbound/inboundId").asText() + "/confirm", keeper, receiptAction(1), 200);
+        var summary = request(HttpMethod.GET, "/warehouse/stocks/summary?materialCode=" + materialCode, keeper, null, 200);
+        assertThat(summary.path("total").asInt()).isEqualTo(2);
+        for (var item : summary.path("items")) {
+            var url = org.springframework.web.util.UriComponentsBuilder.fromUriString(client.getRootUri() + "/api/v1/warehouse/stocks/details")
+                    .queryParam("specificationKey", "{key}").encode().buildAndExpand(item.path("specificationKey").asText()).toUri();
+            var headers = new HttpHeaders();
+            headers.setBearerAuth(keeper);
+            var response = client.exchange(url, HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class);
+            assertThat(response.getStatusCode().value()).isEqualTo(200);
+            var details = response.getBody();
+            assertThat(details.path("total").asInt()).isEqualTo(1);
+            assertThat(details.at("/items/0/onHandQuantity")).isEqualTo(item.path("onHandQuantity"));
+        }
+    }
+
+    private JsonNode warehouseLocation(String keeper, String label) {
+        return request(HttpMethod.POST, "/warehouse/locations", keeper, Map.of("requestId", UUID.randomUUID(),
+                "code", label + "-" + UUID.randomUUID().toString().substring(0, 8), "name", label), 201);
+    }
+
+    private Map<String, Object> inboundDraft(JsonNode receipt, JsonNode location, String quantity) {
+        return new java.util.HashMap<>(Map.of("receiptId", receipt.path("receiptId").asText(), "sourceVersion", receipt.path("version").asLong(),
+                "requestId", UUID.randomUUID(), "lines", List.of(Map.of("contractLineId", receipt.at("/lines/0/contractLineId").asText(),
+                        "locationId", location.path("locationId").asText(), "quantity", quantity))));
     }
 
     private Map<String, Object> closeAction(long version, String reason) {

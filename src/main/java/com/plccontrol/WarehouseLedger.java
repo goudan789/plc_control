@@ -1,0 +1,257 @@
+package com.plccontrol;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Component;
+
+import java.math.BigDecimal;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+@Component
+class WarehouseLedger {
+    static final String INBOUND = "PURCHASE_INBOUND";
+    private static final String STOCK_JOINS = """
+            JOIN warehouse_batch b ON b.id = stock.batch_id JOIN purchase_receipt r ON r.id = b.receipt_id
+                JOIN warehouse_location l ON l.id = stock.location_id
+            """;
+    private static final String MOVEMENT_TABLES = "FROM warehouse_stock_movement stock " + STOCK_JOINS
+            + " JOIN workshop_user actor ON actor.id = stock.actor_id ";
+    private static final String SPEC_KEY = "CAST(b.specification AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin";
+    private static final String FILTER = """
+            WHERE (:deliveryNo IS NULL OR LOCATE(:deliveryNo, r.delivery_no) > 0)
+                AND (:locationId IS NULL OR l.id = :locationId)
+                AND (:batchId IS NULL OR b.id = :batchId)
+                AND (:materialCode IS NULL OR LOCATE(:materialCode, b.specification->>'$.materialCode') > 0)
+                AND (:unit IS NULL OR (b.specification->>'$.unit') COLLATE utf8mb4_bin = :unit)
+                AND (:specificationKey IS NULL OR :specificationKey =
+            """ + SPEC_KEY + ") ";
+    private static final String BALANCES = """
+            WITH stock AS (
+                SELECT batch_id, location_id, SUM(quantity) AS balance FROM warehouse_stock_movement
+                GROUP BY batch_id, location_id
+            )
+            """;
+    private static final String STOCK_ROWS = "FROM stock " + STOCK_JOINS;
+    private static final String SUMMARY_ROWS = "SELECT " + SPEC_KEY + """
+                 AS spec_key, MIN(b.material_name) AS material_name, SUM(stock.balance) AS on_hand,
+                SUM(CASE WHEN l.frozen THEN 0 ELSE stock.balance END) AS available
+            """ + STOCK_ROWS + FILTER + " GROUP BY spec_key";
+    private static final String MOVEMENT_ROWS = MOVEMENT_TABLES + FILTER + """
+                AND (:sourceType IS NULL OR stock.source_type = :sourceType)
+                AND (:sourceId IS NULL OR stock.source_id = :sourceId)
+                AND (:fromTime IS NULL OR stock.occurred_at >= :fromTime)
+                AND (:toTime IS NULL OR stock.occurred_at <= :toTime)
+            """;
+
+    record Location(String locationId, String code, String name, long version, boolean frozen) {}
+    record Filters(String materialCode, String unit, String locationId, String batchId, String deliveryNo, String specificationKey) {}
+    record Page<T>(List<T> items, int page, int size, long total) {}
+    record StockSummary(String materialName, ContractAllocations.Specification specification, String specificationKey,
+                        String onHandQuantity, String availableQuantity) {}
+    record StockDetail(String batchId, String receiptId, String contractLineId, long sourceVersion, String deliveryNo,
+                       String locationId, String locationCode, String locationName, String materialName,
+                       ContractAllocations.Specification specification, String onHandQuantity, String availableQuantity) {}
+    record Movement(String movementId, String batchId, String receiptId, String contractLineId, long sourceVersion,
+                    String deliveryNo, String locationId, String locationCode, String locationName, String materialName,
+                    ContractAllocations.Specification specification, String sourceType, String sourceId, String quantity,
+                    String balanceAfter, String actorId, String actorName, String occurredAt) {}
+    private record Replay(String requestSnapshot, String responseSnapshot) {}
+
+    private final JdbcClient db;
+    private final ObjectMapper json;
+
+    WarehouseLedger(JdbcClient db, ObjectMapper json) {
+        this.db = db;
+        this.json = json;
+    }
+
+    void lock() {
+        db.sql("SELECT id FROM warehouse WHERE id = 1 FOR UPDATE").query(Integer.class).single();
+    }
+
+    void lockReceipt(String receiptId) {
+        // Inbound records reference the receipt. Take that lock before the warehouse lock, as purchase reversal does.
+        db.sql("SELECT id FROM purchase_receipt WHERE id = ? FOR UPDATE").param(receiptId)
+                .query(String.class).optional().orElseThrow(() -> new ApiError(404, "RECEIPT_NOT_FOUND", "找不到磅单"));
+    }
+
+    void requireUnstocked(String receiptId, long sourceVersion) {
+        // Purchase reversal already owns the receipt lock. Warehouse confirmations take only the warehouse lock.
+        lock();
+        boolean hasStock = db.sql("""
+                SELECT EXISTS(SELECT 1 FROM warehouse_inbound
+                    WHERE receipt_id = ? AND source_version = ? AND status = 'CONFIRMED')
+                """).params(receiptId, sourceVersion).query(Boolean.class).single();
+        if (hasStock) throw new ApiError(409, "RECEIPT_HAS_WAREHOUSE_INBOUND", "此磅单已入库，须先处理对应的仓库入库记录");
+    }
+
+    Location location(String id) {
+        return db.sql("SELECT id AS location_id, code, name, version, frozen FROM warehouse_location WHERE id = ?")
+                .param(id).query(Location.class).optional()
+                .orElseThrow(() -> new ApiError(404, "LOCATION_NOT_FOUND", "找不到库位"));
+    }
+
+    String findOrCreateBatch(String receiptId, String contractLineId, long sourceVersion, String materialName,
+                             ContractAllocations.Specification specification) {
+        var existing = db.sql("""
+                SELECT id FROM warehouse_batch WHERE receipt_id = ? AND contract_line_id = ? AND source_version = ?
+                """).params(receiptId, contractLineId, sourceVersion).query(String.class).optional();
+        if (existing.isPresent()) return existing.get();
+        String id = UUID.randomUUID().toString();
+        db.sql("""
+                INSERT INTO warehouse_batch(id, receipt_id, contract_line_id, source_version, material_name, specification)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """).params(id, receiptId, contractLineId, sourceVersion, materialName, write(specification)).update();
+        return id;
+    }
+
+    void postInbound(String inboundId, String batchId, String locationId, BigDecimal quantity, String actor) {
+        var balance = db.sql("""
+                SELECT COALESCE(SUM(quantity), 0) FROM warehouse_stock_movement WHERE batch_id = ? AND location_id = ?
+                """).params(batchId, locationId).query(BigDecimal.class).single().add(quantity);
+        db.sql("""
+                INSERT INTO warehouse_stock_movement(id, batch_id, location_id, source_type, source_id, quantity,
+                    balance_after, actor_id, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6))
+                """).params(UUID.randomUUID().toString(), batchId, locationId, INBOUND, inboundId, quantity,
+                balance, actor).update();
+    }
+
+    Page<StockSummary> summaries(Filters filters, int page, int size) {
+        var total = stockQuery(BALANCES + "SELECT COUNT(*) FROM (" + SUMMARY_ROWS + ") summary_rows", filters)
+                .query(Long.class).single();
+        var items = paginate(stockQuery(BALANCES + SUMMARY_ROWS + " ORDER BY spec_key", filters), page, size)
+                .query((row, index) -> new StockSummary(row.getString("material_name"),
+                        read(row.getString("spec_key"), ContractAllocations.Specification.class), row.getString("spec_key"),
+                        quantity(row.getBigDecimal("on_hand")), quantity(row.getBigDecimal("available")))).list();
+        return new Page<>(items, page, size, total);
+    }
+
+    Page<StockDetail> details(Filters filters, int page, int size) {
+        var total = stockQuery(BALANCES + "SELECT COUNT(*) " + STOCK_ROWS + FILTER, filters).query(Long.class).single();
+        var items = paginate(stockQuery(BALANCES + """
+                SELECT b.*, r.delivery_no, l.id AS location_id, l.code AS location_code, l.name AS location_name,
+                    stock.balance, l.frozen
+                """ + STOCK_ROWS + FILTER + " ORDER BY r.arrived_at DESC, b.id, l.code", filters), page, size)
+                .query((row, index) -> new StockDetail(row.getString("id"), row.getString("receipt_id"),
+                        row.getString("contract_line_id"), row.getLong("source_version"), row.getString("delivery_no"),
+                        row.getString("location_id"), row.getString("location_code"), row.getString("location_name"),
+                        row.getString("material_name"), read(row.getString("specification"), ContractAllocations.Specification.class),
+                        quantity(row.getBigDecimal("balance")), quantity(row.getBoolean("frozen") ? BigDecimal.ZERO : row.getBigDecimal("balance"))))
+                .list();
+        return new Page<>(items, page, size, total);
+    }
+
+    Page<Movement> movements(Filters filters, String sourceType, String sourceId, LocalDateTime from, LocalDateTime to,
+                             int page, int size) {
+        var total = movementQuery("SELECT COUNT(*) " + MOVEMENT_ROWS, filters, sourceType, sourceId, from, to)
+                .query(Long.class).single();
+        var items = paginate(movementQuery(movementSelect() + MOVEMENT_ROWS + " ORDER BY stock.occurred_at DESC, stock.id",
+                filters, sourceType, sourceId, from, to), page, size).query(this::mapMovement).list();
+        return new Page<>(items, page, size, total);
+    }
+
+    List<Movement> inboundMovements(List<String> inboundIds) {
+        if (inboundIds.isEmpty()) return List.of();
+        return db.sql(movementSelect() + MOVEMENT_TABLES + """
+                WHERE stock.source_type = 'PURCHASE_INBOUND' AND stock.source_id IN (:ids)
+                ORDER BY stock.occurred_at, stock.id
+                """).param("ids", inboundIds).query(this::mapMovement).list();
+    }
+
+    private static String movementSelect() {
+        return """
+                SELECT stock.*, b.receipt_id, b.contract_line_id, b.source_version, b.material_name, b.specification,
+                    r.delivery_no, l.code AS location_code, l.name AS location_name, actor.username
+                """;
+    }
+
+    private Movement mapMovement(ResultSet row, int index) throws SQLException {
+        return new Movement(row.getString("id"), row.getString("batch_id"), row.getString("receipt_id"),
+                row.getString("contract_line_id"), row.getLong("source_version"), row.getString("delivery_no"),
+                row.getString("location_id"), row.getString("location_code"), row.getString("location_name"),
+                row.getString("material_name"), read(row.getString("specification"), ContractAllocations.Specification.class),
+                row.getString("source_type"), row.getString("source_id"), quantity(row.getBigDecimal("quantity")),
+                quantity(row.getBigDecimal("balance_after")), row.getString("actor_id"), row.getString("username"),
+                utc(row, "occurred_at"));
+    }
+
+    private JdbcClient.StatementSpec movementQuery(String sql, Filters filter, String sourceType, String sourceId,
+                                                   LocalDateTime from, LocalDateTime to) {
+        return stockQuery(sql, filter).param("sourceType", sourceType).param("sourceId", sourceId)
+                .param("fromTime", from).param("toTime", to);
+    }
+
+    private JdbcClient.StatementSpec stockQuery(String sql, Filters filter) {
+        return db.sql(sql).param("materialCode", filter.materialCode()).param("unit", filter.unit())
+                .param("locationId", filter.locationId()).param("batchId", filter.batchId()).param("deliveryNo", filter.deliveryNo())
+                .param("specificationKey", filter.specificationKey());
+    }
+
+    static JdbcClient.StatementSpec paginate(JdbcClient.StatementSpec query, int page, int size) {
+        return query.param("size", size).param("offset", (long) (page - 1) * size);
+    }
+
+    static void validatePage(int page, int size) {
+        if (page < 1) throw ApiError.field("page", "页码必须大于零");
+        if (size < 1 || size > 100) throw ApiError.field("size", "每页条数须为 1 到 100");
+    }
+
+    static String filterText(String field, String value, int limit) {
+        var text = Suppliers.clean(value);
+        if (text != null && text.length() > limit) throw ApiError.field(field, "最多 " + limit + " 字符");
+        return text;
+    }
+
+    static String quantity(BigDecimal value) {
+        return ContractAllocations.quantity(value);
+    }
+
+    static String utc(ResultSet row, String column) throws SQLException {
+        var value = row.getObject(column, LocalDateTime.class);
+        return value == null ? null : value.toInstant(ZoneOffset.UTC).toString();
+    }
+
+    <T> Optional<T> replay(String actor, String action, String target, String requestId, Object input, Class<T> type) {
+        return db.sql("""
+                SELECT request_snapshot, response_snapshot FROM warehouse_action
+                WHERE actor_id = ? AND action = ? AND target_id = ? AND request_id = ?
+                """).params(actor, action, target, requestId).query(Replay.class).optional().map(previous -> {
+            if (!read(previous.requestSnapshot(), JsonNode.class).equals(read(write(input), JsonNode.class))) {
+                throw new ApiError(409, "REQUEST_ID_CONFLICT", "同一请求号已有不同的操作内容");
+            }
+            return read(previous.responseSnapshot(), type);
+        });
+    }
+
+    <T> T remember(String actor, String action, String target, String requestId, Object input, T result) {
+        db.sql("""
+                INSERT INTO warehouse_action(actor_id, action, target_id, request_id, request_snapshot, response_snapshot)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """).params(actor, action, target, requestId, write(input), write(result)).update();
+        return result;
+    }
+
+    <T> T read(String value, Class<T> type) {
+        try {
+            return json.readValue(value, type);
+        } catch (JsonProcessingException error) {
+            throw new IllegalStateException("Invalid warehouse record", error);
+        }
+    }
+
+    private String write(Object value) {
+        try {
+            return json.writeValueAsString(value);
+        } catch (JsonProcessingException error) {
+            throw new IllegalStateException("Cannot serialize warehouse record", error);
+        }
+    }
+}

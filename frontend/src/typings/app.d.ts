@@ -479,7 +479,7 @@ declare namespace App {
           resetSuccessMsg: string;
         };
       };
-      route: Record<I18nRouteKey | 'purchase', string>;
+      route: Record<I18nRouteKey | 'purchase' | 'warehouse', string>;
       page: {
         login: {
           common: {
