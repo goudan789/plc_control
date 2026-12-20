@@ -1694,6 +1694,110 @@ class HostApiTest {
         assertThat(request(HttpMethod.GET, prefix, receiver, null, 200).at("/lines/0/acceptedQuantity").asText()).isEqualTo("35.000");
     }
 
+    @Test
+    void receiverResubmitsTheOriginalWeighSlipWithOnlyTheAcceptedWeightPosted() {
+        var buyer = login("buyer");
+        var receiver = login("receiver");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "500");
+        String line = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "500",
+                List.of(allocation(line, "500"))), 200);
+        String prefix = "/purchase/contracts/" + contract.path("contractId").asText();
+        submitReceiptDraft(prefix, receiver, receiptInput(contract, "FIRST", "480", "480", "0", List.of(allocation(line, "480"))));
+        var pending = submitReceiptDraft(prefix, receiver, receiptInput(contract, "REJECTED", "25", "25", "0", List.of(allocation(line, "25"))));
+        String path = "/purchase/receipts/" + pending.path("receiptId").asText();
+        var rejected = request(HttpMethod.POST, path + "/review", buyer, receiptReview(pending, "REJECT", "请退回多送的部分"), 200);
+        long version = rejected.path("version").asLong();
+        var valid = receiptReturnInput(contract, "REJECTED", "25", "20", "5", "供应商带回超送的 5 吨", List.of(allocation(line, "20")), version);
+        request(HttpMethod.PUT, path, buyer, valid, 403);
+        var changedNumber = new java.util.HashMap<>(valid);
+        changedNumber.put("deliveryNo", "OTHER");
+        assertThat(request(HttpMethod.PUT, path, receiver, changedNumber, 400).path("fields").has("deliveryNo")).isTrue();
+        var changedTime = new java.util.HashMap<>(valid);
+        changedTime.put("arrivedAt", "2027-01-18T14:06:00+08:00");
+        assertThat(request(HttpMethod.PUT, path, receiver, changedTime, 400).path("fields").has("arrivedAt")).isTrue();
+        var changedWeight = receiptReturnInput(contract, "REJECTED", "24", "20", "4", "核对", List.of(allocation(line, "20")), version);
+        assertThat(request(HttpMethod.PUT, path, receiver, changedWeight, 400).path("fields").has("lines[0].weighedQuantity")).isTrue();
+        assertThat(request(HttpMethod.GET, path, receiver, null, 200).path("version").asLong()).isEqualTo(version);
+
+        var invalid = List.of(
+                receiptReturnInput(contract, "REJECTED", "25", "20", "4", "核对", List.of(allocation(line, "20")), version),
+                receiptReturnInput(contract, "REJECTED", "25", "20", "5", null, List.of(allocation(line, "20")), version + 1),
+                receiptReturnInput(contract, "REJECTED", "25", "20", "5", "核对", List.of(allocation(line, "19")), version + 2));
+        var fields = List.of("lines[0].acceptedQuantity", "lines[0].returnReason", "lines[0].allocations");
+        for (int index = 0; index < invalid.size(); index++) {
+            var saved = request(HttpMethod.PUT, path, receiver, invalid.get(index), 200);
+            assertThat(saved.path("status").asText()).isEqualTo("NEEDS_ACTION");
+            var error = request(HttpMethod.POST, path + "/submit", receiver, receiptAction(saved.path("version").asLong()), 400);
+            assertThat(error.path("fields").has(fields.get(index))).isTrue();
+        }
+        assertThat(request(HttpMethod.GET, prefix, receiver, null, 200).at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("480.000");
+        var corrected = new java.util.HashMap<>(valid);
+        corrected.put("version", version + 3);
+        var saved = request(HttpMethod.PUT, path, receiver, corrected, 200);
+        var action = receiptAction(saved.path("version").asLong());
+        var posted = request(HttpMethod.POST, path + "/submit", receiver, action, 200);
+        assertThat(posted.path("receiptId").asText()).isEqualTo(rejected.path("receiptId").asText());
+        assertThat(posted.path("arrivedAt").asText()).isEqualTo(rejected.path("arrivedAt").asText());
+        assertThat(posted.path("deliveryNo").asText()).isEqualTo("REJECTED");
+        assertThat(posted.path("status").asText()).isEqualTo("POSTED");
+        assertThat(posted.path("history").size()).isEqualTo(3);
+        assertThat(posted.at("/history/0/snapshot/lines/0/acceptedQuantity").asText()).isEqualTo("25.000");
+        assertThat(posted.at("/history/1/snapshot/review/reason").asText()).isEqualTo("请退回多送的部分");
+        assertThat(posted.at("/history/2/snapshot/lines/0/returnedQuantity").asText()).isEqualTo("5.000");
+        assertThat(posted.at("/history/2/snapshot/lines/0/returnReason").asText()).isEqualTo("供应商带回超送的 5 吨");
+        assertThat(request(HttpMethod.POST, path + "/submit", receiver, action, 200)).isEqualTo(posted);
+        assertThat(request(HttpMethod.GET, prefix, buyer, null, 200).at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("500.000");
+        assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("500.000");
+    }
+
+    @Test
+    void rejectedReceiptUsesLatestCapacityOnResubmissionAndWholeReturnAddsNothing() {
+        var buyer = login("buyer");
+        var receiver = login("receiver");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "500");
+        String line = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "500", List.of(allocation(line, "500"))), 200);
+        String prefix = "/purchase/contracts/" + contract.path("contractId").asText();
+        submitReceiptDraft(prefix, receiver, receiptInput(contract, "FIRST", "480", "480", "0", List.of(allocation(line, "480"))));
+        var pending = submitReceiptDraft(prefix, receiver, receiptInput(contract, "RETURN", "25", "25", "0", List.of(allocation(line, "25"))));
+        String path = "/purchase/receipts/" + pending.path("receiptId").asText();
+        var rejected = request(HttpMethod.POST, path + "/review", buyer, receiptReview(pending, "REJECT", "重新核对实收"), 200);
+        var saved = request(HttpMethod.PUT, path, receiver, receiptReturnInput(contract, "RETURN", "25", "20", "5",
+                "试退 5 吨", List.of(allocation(line, "20")), rejected.path("version").asLong()), 200);
+        submitReceiptDraft(prefix, receiver, receiptInput(contract, "INTERIM", "2", "2", "0", List.of(allocation(line, "2"))));
+        var pendingAgain = request(HttpMethod.POST, path + "/submit", receiver, receiptAction(saved.path("version").asLong()), 200);
+        assertThat(pendingAgain.path("status").asText()).isEqualTo("PENDING_REVIEW");
+        assertThat(pendingAgain.at("/pendingReview/overages/0/projectedQuantity").asText()).isEqualTo("502.000");
+        assertThat(pendingAgain.at("/pendingReview/overages/0/excessQuantity").asText()).isEqualTo("2.000");
+        var rejectedAgain = request(HttpMethod.POST, path + "/review", buyer, receiptReview(pendingAgain, "REJECT", "供应商带回整批"), 200);
+        var full = request(HttpMethod.PUT, path, receiver, receiptReturnInput(contract, "RETURN", "25", "0", "25", "整批拉回",
+                List.of(), rejectedAgain.path("version").asLong()), 200);
+        var action = receiptAction(full.path("version").asLong());
+        var returned = request(HttpMethod.POST, path + "/submit", receiver, action, 200);
+        assertThat(returned.path("status").asText()).isEqualTo("RETURNED");
+        assertThat(returned.path("history").size()).isEqualTo(5);
+        assertThat(returned.at("/lines/0/allocations").isEmpty()).isTrue();
+        assertThat(returned.at("/history/4/snapshot/lines/0/returnedQuantity").asText()).isEqualTo("25.000");
+        assertThat(request(HttpMethod.POST, path + "/submit", receiver, action, 200)).isEqualTo(returned);
+        assertThat(request(HttpMethod.GET, prefix, buyer, null, 200).at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("482.000");
+        assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("482.000");
+    }
+
+    private JsonNode submitReceiptDraft(String contractPath, String receiver, Map<String, Object> input) {
+        var draft = request(HttpMethod.POST, contractPath + "/receipts", receiver, input, 201);
+        return request(HttpMethod.POST, "/purchase/receipts/" + draft.path("receiptId").asText() + "/submit", receiver,
+                receiptAction(draft.path("version").asLong()), 200);
+    }
+
+    private Map<String, Object> receiptReturnInput(JsonNode contract, String delivery, String weighed, String accepted, String returned,
+                                                  String reason, List<Map<String, String>> assigned, long version) {
+        var line = new java.util.HashMap<String, Object>(Map.of("contractLineId", contract.at("/lines/0/contractLineId").asText(),
+                "weighedQuantity", weighed, "acceptedQuantity", accepted, "returnedQuantity", returned, "allocations", assigned));
+        if (reason != null) line.put("returnReason", reason);
+        return Map.of("deliveryNo", delivery, "arrivedAt", "2027-01-18T14:05:00+08:00", "lines", List.of(line), "version", version);
+    }
+
     private Map<String, Object> receiptInput(JsonNode contract, String delivery, String weighed, String accepted, String returned,
                                              List<Map<String, String>> assigned) {
         return new java.util.HashMap<>(Map.of("deliveryNo", delivery, "arrivedAt", "2027-01-18T14:05:00+08:00",

@@ -337,6 +337,7 @@ export interface ReceiptDetail extends ReceiptHeader {
     resultVersion: number;
     snapshot: {
       receipt: ReceiptHeader;
+      lines: ReceiptLine[];
       reviewContext: ReceiptReviewContext | null;
       review: { decision: ReceiptDecision; reason: string } | null;
     };

@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.*;
 import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -159,7 +160,10 @@ class PurchaseReceipts {
         var input = ReceiptDraft.read(body, true);
         var contract = contracts.lockForReceiving(header(id).contractId(), false);
         var current = lockReceipt(id);
-        requireState(current, Status.DRAFT, input.version());
+        requireEditable(current, input.version());
+        if (current.status() == Status.NEEDS_ACTION) {
+            requireOriginalWeighing(snapshot(current), input);
+        }
         requireLinked(input.lines(), contracts.detail(contract));
         try {
             db.sql("""
@@ -189,7 +193,7 @@ class PurchaseReceipts {
             }
             return detail(saved.snapshot());
         }
-        requireState(current, Status.DRAFT, input.version());
+        requireEditable(current, input.version());
         var data = snapshot(current);
         boolean received = validateSubmission(data.lines());
         var context = received ? reviewContext(data.lines(), contracts.detail(contract)) : null;
@@ -324,6 +328,29 @@ class PurchaseReceipts {
         }
     }
 
+    private static void requireOriginalWeighing(Snapshot original, ReceiptDraft input) {
+        if (!original.receipt().deliveryNo().equals(input.deliveryNo())) {
+            throw ApiError.field("deliveryNo", "重提须沿用原磅单号");
+        }
+        if (!Instant.parse(original.receipt().arrivedAt()).equals(input.arrivedAt().toInstant(ZoneOffset.UTC))) {
+            throw ApiError.field("arrivedAt", "重提须沿用原到货时间");
+        }
+        var weights = original.lines().stream().collect(Collectors.toMap(Line::contractLineId,
+                line -> new BigDecimal(line.weighedQuantity())));
+        if (weights.size() != input.lines().size()) {
+            throw ApiError.field("lines", "重提须保留原磅单的全部明细");
+        }
+        for (int index = 0; index < input.lines().size(); index++) {
+            var line = input.lines().get(index);
+            var expected = weights.get(line.contractLineId());
+            String field = "lines[" + index + "].";
+            if (expected == null) throw ApiError.field(field + "contractLineId", "重提须沿用原磅单的合同明细");
+            if (expected.compareTo(line.weighedQuantity()) != 0) {
+                throw ApiError.field(field + "weighedQuantity", "重提须沿用原过磅量");
+            }
+        }
+    }
+
     private static Map<String, PurchaseContracts.Line> indexLines(PurchaseContracts.Detail contract) {
         return contract.lines().stream().collect(Collectors.toMap(PurchaseContracts.Line::contractLineId, Function.identity()));
     }
@@ -420,10 +447,18 @@ class PurchaseReceipts {
     }
 
     private static void requireState(Header receipt, Status expected, long version) {
-        if (receipt.status() != expected || receipt.version() != version) {
-            throw new ApiError(409, "PURCHASE_RECEIPT_STATE_CONFLICT", "到货批次状态或版本已变化，请刷新后核对")
-                    .with("currentVersion", receipt.version()).with("currentStatus", receipt.status());
+        if (receipt.status() != expected || receipt.version() != version) throw stateConflict(receipt);
+    }
+
+    private static void requireEditable(Header receipt, long version) {
+        if ((receipt.status() != Status.DRAFT && receipt.status() != Status.NEEDS_ACTION) || receipt.version() != version) {
+            throw stateConflict(receipt);
         }
+    }
+
+    private static ApiError stateConflict(Header receipt) {
+        return new ApiError(409, "PURCHASE_RECEIPT_STATE_CONFLICT", "到货批次状态或版本已变化，请刷新后核对")
+                .with("currentVersion", receipt.version()).with("currentStatus", receipt.status());
     }
 
     private static ApiError requestConflict() {
