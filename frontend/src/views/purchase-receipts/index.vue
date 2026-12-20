@@ -3,6 +3,8 @@ import { computed, h, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
+import Magnify from '~icons/mdi/magnify';
+import Plus from '~icons/mdi/plus';
 import { purchaseBuyer, purchaseReceiver } from '@/constants/access';
 import { receiptStatusLabels as labels } from '@/constants/purchase';
 import { createReceipt, fetchPurchaseContract, fetchPurchaseContracts, fetchReceipt, fetchReceipts, reverseReceipt, reviewReceipt, submitReceipt, updateReceipt } from '@/service/api/purchase';
@@ -511,44 +513,56 @@ onUnmounted(() => {
 
 <template>
   <section class="min-w-0">
-    <NCard title="到货记录">
-      <template #header-extra>
-        <NButton v-if="canReceive && scopeOverview?.status === 'ACTIVE'" type="primary"
-          @click="router.push({ path, query: { contractId: scope, new: '1' } })">登记到货</NButton>
-      </template>
-      <NFormItem label="采购合同" :show-feedback="false" class="mb-12px max-w-660px">
-        <NSelect id="receipt-contract-selector" :value="scope ?? null" :options="selectableContracts" :loading="contractOptionsLoading"
-          filterable remote clearable placeholder="全部合同，可按合同编号或供应商搜索"
-          @search="searchContracts" @update:value="chooseContract" />
-        <NButton v-if="scope" text type="primary" class="ml-12px shrink-0" @click="chooseContract(null)">全部批次</NButton>
-      </NFormItem>
-      <NAlert v-if="contractOptionsError" type="warning" class="mb-12px">{{ contractOptionsError }}</NAlert>
-      <NAlert v-if="scopeError" type="error" role="alert" class="mb-12px">{{ scopeError }}</NAlert>
-      <DeliveryProgress v-if="scopeOverview" :contract="scopeOverview" class="mb-18px" />
-      <NSkeleton v-else-if="scope && scopeLoading" height="104px" class="mb-18px rounded-8px" />
-      <NEmpty v-else-if="!scope && route.query.view !== 'all' && !contractOptionsLoading && !selectableContracts.length && !contractOptionsError"
-        description="暂无可跟踪到货的合同" class="mb-18px py-10px">
-        <template #extra><RouterLink class="text-primary" to="/purchase-contracts">查看采购合同</RouterLink></template>
-      </NEmpty>
-      <h2 class="mb-10px font-600">到货明细</h2>
-      <NForm class="mb-16px grid gap-12px sm:grid-cols-[minmax(0,1fr)_150px_auto] sm:items-end"
-        :show-feedback="false" @submit.prevent="search">
-        <NFormItem :label="scope ? '磅单号' : '磅单号、合同编号或供应商'" label-for="receipt-keyword">
-          <NInput v-model:value="keyword" clearable :input-props="{ id: 'receipt-keyword' }" />
-        </NFormItem>
-        <NFormItem label="状态"><NSelect v-model:value="status" :options="statuses" clearable placeholder="全部状态" /></NFormItem>
-        <NSpace>
-          <NButton type="primary" attr-type="submit">查询</NButton>
-          <NButton @click="keyword = ''; status = null; search()">重置</NButton>
-        </NSpace>
-      </NForm>
-      <NAlert v-if="listError" type="error" role="alert" class="mb-12px">{{ listError }}</NAlert>
-      <NDataTable :columns="columns" :data="rows" :loading="listLoading" :row-key="row => row.receiptId" :scroll-x="scope ? 870 : 1165" />
-      <div class="mt-16px flex items-center justify-between gap-10px">
-        <span class="text-13px">共 {{ total }} 批</span>
-        <NPagination :page="page" :page-size="pageSize" :item-count="total" :page-slot="5" @update:page="value => { page = value; loadList(); }" />
+    <header class="receipt-header">
+      <h1>到货记录</h1>
+      <NButton v-if="canReceive && scopeOverview?.status === 'ACTIVE'" type="primary"
+        @click="router.push({ path, query: { contractId: scope, new: '1' } })">
+        <template #icon><Plus aria-hidden="true" /></template>
+        登记到货
+      </NButton>
+    </header>
+    <div class="contract-toolbar">
+      <label id="receipt-contract-label">采购合同</label>
+      <NSelect id="receipt-contract-selector" :value="scope ?? null" :options="selectableContracts" :loading="contractOptionsLoading"
+        class="contract-selector" filterable remote clearable placeholder="按合同编号或供应商搜索"
+        aria-labelledby="receipt-contract-label" @search="searchContracts" @update:value="chooseContract" />
+      <NButton v-if="scope" text type="primary" class="shrink-0" @click="chooseContract(null)">全部批次</NButton>
+    </div>
+    <NAlert v-if="contractOptionsError" type="warning" class="mb-12px">{{ contractOptionsError }}</NAlert>
+    <NAlert v-if="scopeError" type="error" role="alert" class="mb-12px">{{ scopeError }}</NAlert>
+    <DeliveryProgress v-if="scopeOverview" :contract="scopeOverview" class="mb-20px" />
+    <NSkeleton v-else-if="scope && scopeLoading" height="232px" class="mb-20px rounded-8px" />
+    <div v-else-if="!scope && route.query.view !== 'all' && !contractOptionsLoading && !selectableContracts.length && !contractOptionsError"
+      class="receipt-empty">
+      <div>
+        <h2>暂无可跟踪到货的合同</h2>
+        <p>采购合同生效后，这里会显示实收、待到和收货进度。</p>
       </div>
-    </NCard>
+      <RouterLink to="/purchase-contracts">查看采购合同 ↗</RouterLink>
+    </div>
+    <section class="receipt-ledger bg-container" aria-labelledby="receipt-ledger-title">
+      <header class="ledger-toolbar">
+        <h2 id="receipt-ledger-title">到货明细</h2>
+        <NForm class="ledger-filters" :show-feedback="false" @submit.prevent="search">
+          <NInput v-model:value="keyword" size="small" clearable :placeholder="scope ? '搜索磅单号' : '磅单号、合同编号或供应商'"
+            :input-props="{ id: 'receipt-keyword', 'aria-label': scope ? '搜索磅单号' : '搜索磅单号、合同编号或供应商' }">
+            <template #prefix><Magnify aria-hidden="true" /></template>
+          </NInput>
+          <NSelect v-model:value="status" size="small" :options="statuses" clearable placeholder="全部状态" aria-label="批次状态" />
+          <NButton size="small" secondary attr-type="submit">查询</NButton>
+          <NButton size="small" quaternary @click="keyword = ''; status = null; search()">重置</NButton>
+        </NForm>
+      </header>
+      <NAlert v-if="listError" type="error" role="alert" class="mx-16px mb-12px">{{ listError }}</NAlert>
+      <NDataTable size="small" :bordered="false" :columns="columns" :data="rows" :loading="listLoading"
+        :row-key="row => row.receiptId" :scroll-x="scope ? 870 : 1165">
+        <template #empty><NEmpty :description="status || keyword ? '暂无匹配的到货批次' : '暂无到货批次'" /></template>
+      </NDataTable>
+      <footer class="ledger-footer">
+        <span>共 {{ total }} 批</span>
+        <NPagination :page="page" :page-size="pageSize" :item-count="total" :page-slot="5" @update:page="value => { page = value; loadList(); }" />
+      </footer>
+    </section>
 
     <NDrawer :show="drawer" :width="850" :style="{ maxWidth: '100vw' }"
       :mask-closable="!action" :close-on-esc="!action" @update:show="value => { if (!value && !action) close(); }">
@@ -750,3 +764,68 @@ onUnmounted(() => {
     </NDrawer>
   </section>
 </template>
+
+<style scoped>
+.receipt-header, .contract-toolbar, .ledger-toolbar, .ledger-footer, .receipt-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.receipt-header, .ledger-toolbar, .ledger-footer, .receipt-empty {
+  justify-content: space-between;
+}
+
+.receipt-header { margin-bottom: 14px; }
+.receipt-header h1 { font-size: 24px; font-weight: 700; }
+.contract-toolbar { margin-bottom: 12px; }
+.contract-toolbar label { font-size: 13px; font-weight: 600; }
+.contract-selector { flex: 0 1 420px; min-width: 180px; }
+
+.receipt-ledger {
+  border: 1px solid rgb(128 146 163 / 26%);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.ledger-toolbar, .ledger-footer { padding: 12px 16px; }
+.ledger-toolbar h2 { font-size: 17px; font-weight: 650; }
+.ledger-toolbar { border-bottom: 1px solid rgb(128 146 163 / 20%); }
+.ledger-footer { font-size: 13px; }
+
+.ledger-filters {
+  display: grid;
+  grid-template-columns: minmax(180px, 240px) 125px auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.receipt-ledger :deep(.n-data-table .n-data-table-td),
+.receipt-ledger :deep(.n-data-table .n-data-table-th) {
+  padding: 9px 14px;
+}
+
+.receipt-empty {
+  margin-bottom: 20px;
+  padding: 20px;
+  border: 1px solid #2b455b;
+  border-radius: 10px;
+  color: #eef8ff;
+  background: #152b3e;
+}
+
+.receipt-empty h2 { font-size: 16px; font-weight: 650; }
+.receipt-empty p { margin-top: 4px; color: #a6bbcd; font-size: 13px; }
+.receipt-empty a { color: #b0e5f8; text-underline-offset: 3px; }
+.receipt-empty a:hover { text-decoration: underline; }
+
+@media (max-width: 700px) {
+  .ledger-filters { grid-template-columns: minmax(115px, 1fr) 115px auto auto; width: 100%; }
+  .contract-selector { flex: 1 1 180px; }
+}
+
+@media (max-width: 480px) {
+  .ledger-filters { grid-template-columns: 1fr 1fr; }
+}
+</style>
