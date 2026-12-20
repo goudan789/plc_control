@@ -16,6 +16,7 @@ import java.util.Set;
 @Configuration(proxyBeanMethods = false)
 class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
     static final String ACTOR = "purchaseActor";
+    static final String PRINCIPAL = "purchasePrincipal";
     private static final Set<String> VIEWERS = Set.of(Access.PURCHASE_BUYER, Access.PURCHASE_REVIEWER, Access.PURCHASE_RECEIVER);
     private final Access access;
 
@@ -40,19 +41,32 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
         if (read && principal.roles().stream().noneMatch(VIEWERS::contains)) {
             throw new ApiError(403, "FORBIDDEN", "仅采购角色可查看采购记录");
         }
-        if (!read) {
-            var pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
-            boolean review = (PurchasePlans.API_PATH + PurchasePlans.REVIEW_PATH).equals(pattern);
-            boolean receiving = PurchaseReceipts.class.isAssignableFrom(endpoint);
-            boolean receiptReview = PurchaseReceipts.REVIEW_PATH.equals(pattern);
-            String role = review ? Access.PURCHASE_REVIEWER
-                    : receiving && !receiptReview ? Access.PURCHASE_RECEIVER : Access.PURCHASE_BUYER;
-            if (!principal.hasRole(role)) {
-                throw new ApiError(403, "FORBIDDEN", receiptReview ? "仅采购员可审核超量到货" : receiving ? "仅收货员可登记常规到货"
-                        : review ? "需要审核权限才能审核计划" : "仅采购员可维护采购记录");
-            }
-        }
+        if (!read) requireWriter(endpoint, request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE), principal);
         request.setAttribute(ACTOR, principal.userId());
+        request.setAttribute(PRINCIPAL, principal);
         return true;
+    }
+
+    private static void requireWriter(Class<?> endpoint, Object path, Access.Principal principal) {
+        if (PurchaseReceipts.class.isAssignableFrom(endpoint)) {
+            if (PurchaseReceipts.EDIT_PATH.equals(path) || PurchaseReceipts.SUBMIT_PATH.equals(path)) {
+                // The receipt transaction checks the specific role against the locked state or saved submission.
+                if (principal.hasRole(Access.PURCHASE_BUYER) || principal.hasRole(Access.PURCHASE_RECEIVER)) return;
+                throw new ApiError(403, "FORBIDDEN", "需要收货或采购权限才能维护到货");
+            }
+            if (PurchaseReceipts.REVERSE_PATH.equals(path) || PurchaseReceipts.REVIEW_PATH.equals(path)) {
+                requireRole(principal, Access.PURCHASE_BUYER, "仅采购员可审核或撤销到货");
+            } else {
+                requireRole(principal, Access.PURCHASE_RECEIVER, "仅收货员可登记常规到货");
+            }
+        } else if ((PurchasePlans.API_PATH + PurchasePlans.REVIEW_PATH).equals(path)) {
+            requireRole(principal, Access.PURCHASE_REVIEWER, "需要审核权限才能审核计划");
+        } else {
+            requireRole(principal, Access.PURCHASE_BUYER, "仅采购员可维护采购记录");
+        }
+    }
+
+    private static void requireRole(Access.Principal principal, String role, String message) {
+        if (!principal.hasRole(role)) throw new ApiError(403, "FORBIDDEN", message);
     }
 }

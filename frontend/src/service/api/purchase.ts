@@ -273,7 +273,7 @@ export function closePurchaseContract(id: string, data: { version: number; reque
   return request<ContractDetail>({ url: `${contractUrl(id)}/close`, method: 'post', data });
 }
 
-export type ReceiptStatus = 'DRAFT' | 'PENDING_REVIEW' | 'NEEDS_ACTION' | 'POSTED' | 'RETURNED';
+export type ReceiptStatus = 'DRAFT' | 'PENDING_REVIEW' | 'NEEDS_ACTION' | 'POSTED' | 'PENDING_CORRECTION' | 'RETURNED';
 export type ReceiptDecision = 'ACCEPT' | 'REJECT';
 export interface ReceiptReviewInput {
   version: number;
@@ -297,6 +297,13 @@ export interface ReceiptOverage {
 interface ReceiptReviewContext {
   contractVersion: number;
   overages: ReceiptOverage[];
+}
+
+interface ReceiptReversal {
+  originalVersion: number;
+  reason: string;
+  contractVersion: number;
+  contractProgress: ContractDetail['receiptProgress'];
 }
 
 export interface ReceiptAllocationInput {
@@ -342,8 +349,9 @@ interface ReceiptLine extends ReceiptLineInput {
 export interface ReceiptDetail extends ReceiptHeader {
   lines: ReceiptLine[];
   pendingReview: ReceiptReviewContext | null;
+  lastReversal: ReceiptReversal | null;
   history: {
-    action: 'SUBMIT' | 'REVIEW';
+    action: 'SUBMIT' | 'REVIEW' | 'REVERSE';
     actorId: string;
     actorName: string | null;
     occurredAt: string;
@@ -353,6 +361,8 @@ export interface ReceiptDetail extends ReceiptHeader {
       lines: ReceiptLine[];
       reviewContext: ReceiptReviewContext | null;
       review: { decision: ReceiptDecision; reason: string } | null;
+      correction: boolean;
+      reversal: ReceiptReversal | null;
     };
   }[];
 }
@@ -388,4 +398,8 @@ export function submitReceipt(id: string, data: { version: number; requestId: st
 
 export function reviewReceipt(id: string, data: ReceiptReviewInput) {
   return request<ReceiptDetail>({ url: `${receiptUrl(id)}/review`, method: 'post', data });
+}
+
+export function reverseReceipt(id: string, data: { version: number; requestId: string; reason: string }) {
+  return request<ReceiptDetail>({ url: `${receiptUrl(id)}/reverse`, method: 'post', data });
 }

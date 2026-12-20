@@ -11,5 +11,6 @@ export const receiptStatusLabels: Record<ReceiptStatus, string> = {
   PENDING_REVIEW: '待采购确认',
   NEEDS_ACTION: '待处理',
   POSTED: '正式到货',
+  PENDING_CORRECTION: '待更正',
   RETURNED: '已退回'
 };

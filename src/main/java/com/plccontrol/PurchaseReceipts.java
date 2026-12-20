@@ -30,7 +30,10 @@ import static com.plccontrol.ContractAllocations.quantity;
 @RestController
 class PurchaseReceipts {
     static final String API_PATH = "/api/v1/purchase/receipts";
-    static final String REVIEW_PATH = API_PATH + "/{receiptId}/review";
+    static final String EDIT_PATH = API_PATH + "/{receiptId}";
+    static final String SUBMIT_PATH = EDIT_PATH + "/submit";
+    static final String REVIEW_PATH = EDIT_PATH + "/review";
+    static final String REVERSE_PATH = EDIT_PATH + "/reverse";
     private static final String CONTRACT_RECEIPTS = PurchaseContracts.API_PATH + "/{contractId}/receipts";
     private static final String TABLES = """
             FROM purchase_receipt r JOIN purchase_contract c ON c.id = r.contract_id
@@ -50,7 +53,7 @@ class PurchaseReceipts {
             WHERE a.receipt_id = :id
             """;
 
-    enum Status { DRAFT, PENDING_REVIEW, NEEDS_ACTION, POSTED, RETURNED }
+    enum Status { DRAFT, PENDING_REVIEW, NEEDS_ACTION, POSTED, PENDING_CORRECTION, RETURNED }
     enum Decision { ACCEPT, REJECT }
 
     record Header(String receiptId, String contractId, String contractNumber, String supplierName,
@@ -64,16 +67,28 @@ class PurchaseReceipts {
                    String proposedQuantity, String projectedQuantity, String excessQuantity) {}
     record ReviewContext(long contractVersion, List<Overage> overages) {}
     record ReviewDecision(Decision decision, String reason) {}
-    record Snapshot(Header receipt, List<Line> lines, ReviewContext reviewContext, ReviewDecision review) {}
+    record Reversal(long originalVersion, String reason, long contractVersion, List<PurchaseContracts.UnitProgress> contractProgress) {}
+    record Snapshot(Header receipt, List<Line> lines, ReviewContext reviewContext, ReviewDecision review,
+                    boolean correction, Reversal reversal) {}
     record History(String action, String requestId, String actorId, String actorName, String occurredAt,
                    long requestedVersion, long resultVersion, Snapshot snapshot) {}
     record Detail(String receiptId, String contractId, String contractNumber, String supplierName, String deliveryNo,
-                  String arrivedAt, Status status, long version, List<Line> lines, ReviewContext pendingReview, List<History> history) {
+                  String arrivedAt, Status status, long version, List<Line> lines, ReviewContext pendingReview,
+                  Reversal lastReversal, List<History> history) {
         Detail(Snapshot data, List<History> history) {
             this(data.receipt().receiptId(), data.receipt().contractId(), data.receipt().contractNumber(),
                     data.receipt().supplierName(), data.receipt().deliveryNo(), data.receipt().arrivedAt(),
                     data.receipt().status(), data.receipt().version(), data.lines(),
-                    data.receipt().status() == Status.PENDING_REVIEW ? data.reviewContext() : null, history);
+                    data.receipt().status() == Status.PENDING_REVIEW ? data.reviewContext() : null,
+                    history.stream().filter(entry -> entry.snapshot().reversal() != null).map(entry -> entry.snapshot().reversal())
+                            .reduce((earlier, later) -> later).orElse(null), history);
+        }
+    }
+    private record ReverseInput(long version, UUID requestId, String reason) {
+        static ReverseInput read(JsonNode body) {
+            PlanDraft.requireObject(body, Set.of("version", "requestId", "reason"), "");
+            return new ReverseInput(PlanDraft.readVersion(body, true), PlanDraft.readId(body, "requestId", "", true),
+                    PlanDraft.text(body, "reason", "", 200, true));
         }
     }
     private record ReviewInput(long version, long contractVersion, UUID requestId, ReviewDecision review) {
@@ -126,7 +141,7 @@ class PurchaseReceipts {
         var data = snapshot(header(receiptId.toString()));
         if (data.receipt().status() == Status.PENDING_REVIEW) {
             var current = reviewContext(data.lines(), contracts.receiptProgress(data.receipt().contractId()));
-            data = new Snapshot(data.receipt(), data.lines(), current, null);
+            data = new Snapshot(data.receipt(), data.lines(), current, null, false, null);
         }
         return detail(data);
     }
@@ -153,23 +168,28 @@ class PurchaseReceipts {
         return detail(snapshot(header(id)));
     }
 
-    @PutMapping(API_PATH + "/{receiptId}")
+    @PutMapping(EDIT_PATH)
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    Detail edit(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+    Detail edit(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.PRINCIPAL) Access.Principal principal,
+                @RequestBody JsonNode body) {
         String id = receiptId.toString();
-        var input = ReceiptDraft.read(body, true);
         var contract = contracts.lockForReceiving(header(id).contractId());
         var current = lockReceipt(id);
+        var input = ReceiptDraft.read(body, true);
         requireEditable(current, input.version());
+        boolean correction = current.status() == Status.PENDING_CORRECTION;
+        requireEditingRole(principal, correction);
         if (current.status() == Status.NEEDS_ACTION) {
             requireOriginalWeighing(snapshot(current), input);
+        } else if (correction) {
+            requireOriginalSlip(current, input);
         }
         requireLinked(input.lines(), contracts.detail(contract));
         try {
             db.sql("""
                     UPDATE purchase_receipt SET delivery_no = ?, arrived_at = ?, version = version + 1,
                         updated_by = ?, updated_at = UTC_TIMESTAMP(6) WHERE id = ?
-                    """).params(input.deliveryNo(), input.arrivedAt(), actor, id).update();
+                    """).params(input.deliveryNo(), input.arrivedAt(), principal.userId(), id).update();
         } catch (DuplicateKeyException error) {
             throw duplicateDelivery();
         }
@@ -178,16 +198,19 @@ class PurchaseReceipts {
         return detail(snapshot(header(id)));
     }
 
-    @PostMapping(API_PATH + "/{receiptId}/submit")
+    @PostMapping(SUBMIT_PATH)
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    Detail submit(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+    Detail submit(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.PRINCIPAL) Access.Principal principal,
+                  @RequestBody JsonNode body) {
         var input = PlanDraft.Submit.read(body);
+        String actor = principal.userId();
         String id = receiptId.toString();
         var contract = contracts.lockDelivery(header(id).contractId());
         var current = lockReceipt(id);
         var replay = previousAction(id, "SUBMIT", actor, input.requestId());
         if (replay.isPresent()) {
             var saved = replay.get();
+            requireEditingRole(principal, saved.snapshot().correction());
             if (saved.requestedVersion() != input.version()) {
                 throw requestConflict();
             }
@@ -195,13 +218,15 @@ class PurchaseReceipts {
         }
         PurchaseContracts.requireReceiving(contract);
         requireEditable(current, input.version());
+        boolean correction = current.status() == Status.PENDING_CORRECTION;
+        requireEditingRole(principal, correction);
         var data = snapshot(current);
         boolean received = validateSubmission(data.lines());
         var context = received ? reviewContext(data.lines(), contracts.detail(contract)) : null;
         boolean pending = context != null && !context.overages().isEmpty();
         Status posting = pending ? Status.PENDING_REVIEW : received ? Status.POSTED : Status.RETURNED;
         var updated = changeStatus(current, posting, actor);
-        var result = new Snapshot(updated, data.lines(), pending ? context : null, null);
+        var result = new Snapshot(updated, data.lines(), pending ? context : null, null, correction, null);
         return recordAction(result, "SUBMIT", actor, input.requestId(), input.version());
     }
 
@@ -229,9 +254,38 @@ class PurchaseReceipts {
         }
         var data = snapshot(current);
         var context = reviewContext(data.lines(), contracts.detail(contract));
-        Status next = input.review().decision() == Decision.ACCEPT ? Status.POSTED : Status.NEEDS_ACTION;
+        boolean correction = db.sql(HISTORY + " AND a.action = 'SUBMIT' AND a.result_version = :version")
+                .param("id", id).param("version", current.version()).query(this::mapHistory).single().snapshot().correction();
+        Status next = input.review().decision() == Decision.ACCEPT ? Status.POSTED
+                : correction ? Status.PENDING_CORRECTION : Status.NEEDS_ACTION;
         var updated = changeStatus(current, next, actor);
-        return recordAction(new Snapshot(updated, data.lines(), context, input.review()), "REVIEW", actor, input.requestId(), input.version());
+        return recordAction(new Snapshot(updated, data.lines(), context, input.review(), correction, null),
+                "REVIEW", actor, input.requestId(), input.version());
+    }
+
+    @PostMapping(REVERSE_PATH)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail reverse(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+        var input = ReverseInput.read(body);
+        String id = receiptId.toString();
+        var contract = contracts.lockDelivery(header(id).contractId());
+        var current = lockReceipt(id);
+        var replay = previousAction(id, "REVERSE", actor, input.requestId());
+        if (replay.isPresent()) {
+            var saved = replay.get();
+            if (saved.requestedVersion() != input.version() || !saved.snapshot().reversal().reason().equals(input.reason())) {
+                throw requestConflict();
+            }
+            return detail(saved.snapshot());
+        }
+        PurchaseContracts.requireReceiving(contract);
+        requireState(current, Status.POSTED, input.version());
+        var original = snapshot(current);
+        var updated = changeStatus(current, Status.PENDING_CORRECTION, actor);
+        var progress = contracts.receiptProgress(current.contractId());
+        var reversal = new Reversal(current.version(), input.reason(), progress.version(), progress.receiptProgress());
+        return recordAction(new Snapshot(updated, original.lines(), null, null, true, reversal),
+                "REVERSE", actor, input.requestId(), input.version());
     }
 
     private Header changeStatus(Header current, Status next, String actor) {
@@ -239,7 +293,7 @@ class PurchaseReceipts {
                 UPDATE purchase_receipt SET status = ?, version = version + 1, updated_by = ?, updated_at = UTC_TIMESTAMP(6)
                 WHERE id = ?
                 """).params(next.name(), actor, current.receiptId()).update();
-        if (next == Status.POSTED) {
+        if ((current.status() == Status.POSTED) != (next == Status.POSTED)) {
             db.sql("""
                     UPDATE purchase_contract SET version = version + 1, updated_by = ?, updated_at = UTC_TIMESTAMP(6)
                     WHERE id = ?
@@ -330,13 +384,17 @@ class PurchaseReceipts {
         }
     }
 
-    private static void requireOriginalWeighing(Snapshot original, ReceiptDraft input) {
-        if (!original.receipt().deliveryNo().equals(input.deliveryNo())) {
+    private static void requireOriginalSlip(Header original, ReceiptDraft input) {
+        if (!original.deliveryNo().equals(input.deliveryNo())) {
             throw ApiError.field("deliveryNo", "重提须沿用原磅单号");
         }
-        if (!Instant.parse(original.receipt().arrivedAt()).equals(input.arrivedAt().toInstant(ZoneOffset.UTC))) {
+        if (!Instant.parse(original.arrivedAt()).equals(input.arrivedAt().toInstant(ZoneOffset.UTC))) {
             throw ApiError.field("arrivedAt", "重提须沿用原到货时间");
         }
+    }
+
+    private static void requireOriginalWeighing(Snapshot original, ReceiptDraft input) {
+        requireOriginalSlip(original.receipt(), input);
         var weights = original.lines().stream().collect(Collectors.toMap(Line::contractLineId,
                 line -> new BigDecimal(line.weighedQuantity())));
         if (weights.size() != input.lines().size()) {
@@ -396,7 +454,7 @@ class PurchaseReceipts {
                             row.getObject("accepted_coil_count", Integer.class), row.getString("return_reason"),
                             quantity(accepted.subtract(distributed)), parts);
                 }).list();
-        return new Snapshot(header, lines, null, null);
+        return new Snapshot(header, lines, null, null, false, null);
     }
 
     private Detail detail(Snapshot data) {
@@ -453,8 +511,17 @@ class PurchaseReceipts {
     }
 
     private static void requireEditable(Header receipt, long version) {
-        if ((receipt.status() != Status.DRAFT && receipt.status() != Status.NEEDS_ACTION) || receipt.version() != version) {
+        if ((receipt.status() != Status.DRAFT && receipt.status() != Status.NEEDS_ACTION
+                && receipt.status() != Status.PENDING_CORRECTION) || receipt.version() != version) {
             throw stateConflict(receipt);
+        }
+    }
+
+    private static void requireEditingRole(Access.Principal principal, boolean correction) {
+        String role = correction ? Access.PURCHASE_BUYER : Access.PURCHASE_RECEIVER;
+        if (!principal.hasRole(role)) {
+            throw new ApiError(403, "FORBIDDEN", correction ? "仅采购员可维护和提交更正"
+                    : "仅收货员可维护和提交常规到货");
         }
     }
 

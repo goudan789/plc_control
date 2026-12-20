@@ -1922,6 +1922,202 @@ class HostApiTest {
         }
     }
 
+    @Test
+    void reversalRemovesTheWholePostedBatchAndOnlyTheCorrectedVersionCounts() {
+        var buyer = login("buyer");
+        var reviewer = login("reviewer");
+        var receiver = login("receiver");
+        var left = approvedContractPlan(buyer, reviewer, "60");
+        var right = approvedContractPlan(buyer, reviewer, "40");
+        String leftLine = left.at("/lines/0/planLineId").asText();
+        String rightLine = right.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "100",
+                List.of(allocation(leftLine, "60"), allocation(rightLine, "40"))), 200);
+        String contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        var posted = submitReceiptDraft(contractPath, receiver, receiptInput(contract, "CORRECT", "53", "53", "0",
+                List.of(allocation(leftLine, "33"), allocation(rightLine, "20"))));
+        String path = "/purchase/receipts/" + posted.path("receiptId").asText();
+        long original = posted.path("version").asLong();
+        var attempt = closeAction(original, "原磅单录入时数字写反");
+        request(HttpMethod.POST, path + "/reverse", receiver, attempt, 403);
+        request(HttpMethod.POST, path + "/reverse", buyer, receiptAction(original), 400);
+        request(HttpMethod.POST, path + "/reverse", buyer, closeAction(original - 1, "旧版本"), 409);
+        var reversed = request(HttpMethod.POST, path + "/reverse", buyer, attempt, 200);
+        assertThat(reversed.path("status").asText()).isEqualTo("PENDING_CORRECTION");
+        assertThat(reversed.path("version").asLong()).isEqualTo(original + 1);
+        assertThat(reversed.at("/lastReversal/originalVersion").asLong()).isEqualTo(original);
+        assertThat(reversed.at("/lastReversal/contractProgress/0/acceptedQuantity").asText()).isEqualTo("0.000");
+        assertThat(reversed.at("/history/1/snapshot/lines/0/allocations/0/quantity").asText()).isEqualTo("33.000");
+        assertThat(reversed.at("/history/1/snapshot/reversal/reason").asText()).isEqualTo(attempt.get("reason"));
+        assertThat(request(HttpMethod.POST, path + "/reverse", buyer, attempt, 200)).isEqualTo(reversed);
+        var changed = new java.util.HashMap<>(attempt);
+        changed.put("reason", "另一个撤销原因");
+        assertThat(request(HttpMethod.POST, path + "/reverse", buyer, changed, 409).path("code").asText()).isEqualTo("IDEMPOTENCY_KEY_REUSED");
+        assertThat(readContractPlan(buyer, left).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("0.000");
+        assertThat(readContractPlan(buyer, right).at("/lineCommitments/0/signedOutstandingQuantity").asText()).isEqualTo("40.000");
+        var open = request(HttpMethod.GET, contractPath, buyer, null, 200);
+        assertThat(open.at("/lines/0/acceptedCoilCount").isNull()).isTrue();
+        assertThat(open.path("version").asLong()).isEqualTo(contract.path("version").asLong() + 2);
+        assertThat(request(HttpMethod.POST, contractPath + "/close", buyer, closeAction(open.path("version").asLong(), "停止交付"), 409)
+                .path("receiptStatus").asText()).isEqualTo("PENDING_CORRECTION");
+        var corrected = receiptReturnInput(contract, "CORRECT", "35", "35", "0", null,
+                List.of(allocation(leftLine, "21"), allocation(rightLine, "14")), original + 1);
+        request(HttpMethod.PUT, path, receiver, corrected, 403);
+        request(HttpMethod.POST, path + "/submit", receiver, receiptAction(original + 1), 403);
+        var newSlip = new java.util.HashMap<>(corrected);
+        newSlip.put("deliveryNo", "OTHER-SLIP");
+        assertThat(request(HttpMethod.PUT, path, buyer, newSlip, 400).path("fields").has("deliveryNo")).isTrue();
+        var invalid = receiptReturnInput(contract, "CORRECT", "35", "35", "0", null,
+                List.of(allocation(leftLine, "20"), allocation(rightLine, "14")), original + 1);
+        var incomplete = request(HttpMethod.PUT, path, buyer, invalid, 200);
+        request(HttpMethod.POST, path + "/submit", buyer, receiptAction(incomplete.path("version").asLong()), 400);
+        assertThat(request(HttpMethod.GET, contractPath, buyer, null, 200).at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("0.000");
+        var finalInput = new java.util.HashMap<>(corrected);
+        finalInput.put("version", incomplete.path("version").asLong());
+        var saved = request(HttpMethod.PUT, path, buyer, finalInput, 200);
+        var resubmit = receiptAction(saved.path("version").asLong());
+        var complete = request(HttpMethod.POST, path + "/submit", buyer, resubmit, 200);
+        assertThat(complete.path("receiptId").asText()).isEqualTo(posted.path("receiptId").asText());
+        assertThat(complete.path("status").asText()).isEqualTo("POSTED");
+        assertThat(complete.at("/history/0/snapshot/lines/0/acceptedQuantity").asText()).isEqualTo("53.000");
+        assertThat(complete.at("/history/2/snapshot/lines/0/acceptedQuantity").asText()).isEqualTo("35.000");
+        assertThat(request(HttpMethod.POST, path + "/submit", buyer, resubmit, 200)).isEqualTo(complete);
+        assertThat(request(HttpMethod.POST, path + "/reverse", buyer, attempt, 200)).isEqualTo(reversed);
+        var progress = request(HttpMethod.GET, contractPath, buyer, null, 200);
+        assertThat(progress.at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("35.000");
+        assertThat(readContractPlan(buyer, left).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("21.000");
+        assertThat(readContractPlan(buyer, right).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("14.000");
+        request(HttpMethod.POST, contractPath + "/close", buyer, closeAction(progress.path("version").asLong(), "余量不再交付"), 200);
+        assertThat(request(HttpMethod.POST, path + "/reverse", buyer, closeAction(complete.path("version").asLong(), "已结束后撤销"), 409)
+                .path("code").asText()).isEqualTo("PURCHASE_CONTRACT_STATE_CONFLICT");
+    }
+
+    @Test
+    void correctedOverageCanBeRejectedAndResubmittedWithoutRestoringTheOldPosting() {
+        var buyer = login("buyer");
+        var receiver = login("receiver");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "100");
+        String line = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "100", List.of(allocation(line, "100"))), 200);
+        String contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        var first = submitReceiptDraft(contractPath, receiver, receiptInput(contract, "CHANGE", "53", "53", "0", List.of(allocation(line, "53"))));
+        String path = "/purchase/receipts/" + first.path("receiptId").asText();
+        var reversed = request(HttpMethod.POST, path + "/reverse", buyer, closeAction(first.path("version").asLong(), "重新核对"), 200);
+        submitReceiptDraft(contractPath, receiver, receiptInput(contract, "OTHER", "10", "10", "0", List.of(allocation(line, "10"))));
+        var saved = request(HttpMethod.PUT, path, buyer,
+                receiptReturnInput(contract, "CHANGE", "95", "95", "0", null, List.of(allocation(line, "95")), reversed.path("version").asLong()), 200);
+        var pending = request(HttpMethod.POST, path + "/submit", buyer, receiptAction(saved.path("version").asLong()), 200);
+        assertThat(pending.path("status").asText()).isEqualTo("PENDING_REVIEW");
+        assertThat(pending.at("/pendingReview/overages/0/projectedQuantity").asText()).isEqualTo("105.000");
+        assertThat(request(HttpMethod.GET, contractPath, buyer, null, 200).at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("10.000");
+        var rejected = request(HttpMethod.POST, path + "/review", buyer, receiptReview(pending, "REJECT", "超出剩余可收量"), 200);
+        assertThat(rejected.path("status").asText()).isEqualTo("PENDING_CORRECTION");
+        assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("10.000");
+        var fixed = receiptReturnInput(contract, "CHANGE", "95", "90", "5", "退回多发的 5 吨",
+                List.of(allocation(line, "90")), rejected.path("version").asLong());
+        request(HttpMethod.PUT, path, receiver, fixed, 403);
+        var ready = request(HttpMethod.PUT, path, buyer, fixed, 200);
+        var complete = request(HttpMethod.POST, path + "/submit", buyer, receiptAction(ready.path("version").asLong()), 200);
+        assertThat(complete.path("status").asText()).isEqualTo("POSTED");
+        assertThat(complete.at("/history/3/snapshot/review/reason").asText()).isEqualTo("超出剩余可收量");
+        assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("100.000");
+    }
+
+    @Test
+    void concurrentReversalsOnlySubtractOnceAndFailureToSaveHistoryRollsBack() throws Exception {
+        var buyer = login("buyer");
+        var receiver = login("receiver");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "20");
+        String line = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "20", List.of(allocation(line, "20"))), 200);
+        String contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        var posted = submitReceiptDraft(contractPath, receiver, receiptInput(contract, "REVERSE", "15", "15", "0", List.of(allocation(line, "15"))));
+        String id = posted.path("receiptId").asText();
+        String path = "/purchase/receipts/" + id;
+        long version = posted.path("version").asLong();
+        long contractVersion = request(HttpMethod.GET, contractPath, buyer, null, 200).path("version").asLong();
+        jdbc.sql("""
+                INSERT INTO purchase_receipt_action(receipt_id, action, actor_id, request_id, requested_version,
+                    result_version, occurred_at, snapshot)
+                VALUES (?, 'TEST', ?, ?, ?, ?, UTC_TIMESTAMP(6), '{}')
+                """).params(id, UUID.randomUUID().toString(), UUID.randomUUID().toString(), version, version + 1).update();
+        try {
+            request(HttpMethod.POST, path + "/reverse", buyer, closeAction(version, "模拟历史写入失败"), 500);
+            assertThat(request(HttpMethod.GET, path, buyer, null, 200)).isEqualTo(posted);
+            var progress = request(HttpMethod.GET, contractPath, buyer, null, 200);
+            assertThat(progress.path("version").asLong()).isEqualTo(contractVersion);
+            assertThat(progress.at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("15.000");
+            assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("15.000");
+        } finally {
+            jdbc.sql("DELETE FROM purchase_receipt_action WHERE receipt_id = ? AND action = 'TEST'").param(id).update();
+        }
+        var pool = Executors.newFixedThreadPool(2);
+        try (var other = secondServer()) {
+            var gate = new CyclicBarrier(2);
+            var roots = List.of(client.getRootUri(), "http://127.0.0.1:" + other.getWebServer().getPort());
+            var jobs = roots.stream().map(root -> pool.submit(() -> {
+                var headers = new HttpHeaders();
+                headers.setBearerAuth(buyer);
+                gate.await(10, TimeUnit.SECONDS);
+                return client.exchange(root + "/api/v1" + path + "/reverse", HttpMethod.POST,
+                        new HttpEntity<>(closeAction(version, "并发请求"), headers), JsonNode.class).getStatusCode().value();
+            })).toList();
+            assertThat(List.of(jobs.get(0).get(30, TimeUnit.SECONDS), jobs.get(1).get(30, TimeUnit.SECONDS))).containsExactlyInAnyOrder(200, 409);
+        } finally {
+            pool.shutdownNow();
+        }
+        var reversed = request(HttpMethod.GET, path, buyer, null, 200);
+        assertThat(reversed.path("history").size()).isEqualTo(2);
+        assertThat(reversed.path("status").asText()).isEqualTo("PENDING_CORRECTION");
+        assertThat(reversed.at("/lastReversal/contractVersion").asLong()).isEqualTo(contractVersion + 1);
+        assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("0.000");
+    }
+
+    @Test
+    void contractClosureAndReversalCannotBothCommitFromTheSameState() throws Exception {
+        var buyer = login("buyer");
+        var receiver = login("receiver");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "20");
+        String line = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "20", List.of(allocation(line, "20"))), 200);
+        String contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        var posted = submitReceiptDraft(contractPath, receiver, receiptInput(contract, "BATCH", "20", "20", "0", List.of(allocation(line, "20"))));
+        String batchPath = "/purchase/receipts/" + posted.path("receiptId").asText();
+        long version = request(HttpMethod.GET, contractPath, buyer, null, 200).path("version").asLong();
+        var pool = Executors.newFixedThreadPool(2);
+        try (var other = secondServer()) {
+            var gate = new CyclicBarrier(2);
+            var headers = new HttpHeaders();
+            headers.setBearerAuth(buyer);
+            var close = pool.submit(() -> {
+                gate.await(10, TimeUnit.SECONDS);
+                return client.exchange(client.getRootUri() + "/api/v1" + contractPath + "/close", HttpMethod.POST,
+                        new HttpEntity<>(closeAction(version, null), headers), JsonNode.class).getStatusCode().value();
+            });
+            var reverse = pool.submit(() -> {
+                gate.await(10, TimeUnit.SECONDS);
+                return client.exchange("http://127.0.0.1:" + other.getWebServer().getPort() + "/api/v1" + batchPath + "/reverse",
+                        HttpMethod.POST, new HttpEntity<>(closeAction(posted.path("version").asLong(), "核对原磅单"), headers),
+                        JsonNode.class).getStatusCode().value();
+            });
+            int closing = close.get(30, TimeUnit.SECONDS);
+            assertThat(List.of(closing, reverse.get(30, TimeUnit.SECONDS))).containsExactlyInAnyOrder(200, 409);
+            var result = request(HttpMethod.GET, contractPath, buyer, null, 200);
+            if (closing == 200) {
+                assertThat(result.path("status").asText()).isEqualTo("CLOSED");
+                assertThat(result.at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("20.000");
+            } else {
+                assertThat(result.path("status").asText()).isEqualTo("ACTIVE");
+                assertThat(result.at("/receiptProgress/0/acceptedQuantity").asText()).isEqualTo("0.000");
+                assertThat(request(HttpMethod.POST, contractPath + "/close", buyer,
+                        closeAction(result.path("version").asLong(), "停止到货"), 409)
+                        .path("receiptStatus").asText()).isEqualTo("PENDING_CORRECTION");
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private Map<String, Object> closeAction(long version, String reason) {
         var action = new java.util.HashMap<>(receiptAction(version));
         if (reason != null) action.put("reason", reason);
