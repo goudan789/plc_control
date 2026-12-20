@@ -12,6 +12,11 @@ import ThemeDark from '~icons/material-symbols/nightlight-rounded';
 import ThemeLight from '~icons/material-symbols/sunny';
 import AlignLeft from '~icons/mdi/format-horizontal-align-left';
 import AlignRight from '~icons/mdi/format-horizontal-align-right';
+import CartOutline from '~icons/mdi/cart-outline';
+import ClipboardCheck from '~icons/mdi/clipboard-check-outline';
+import ClipboardText from '~icons/mdi/clipboard-text-outline';
+import Domain from '~icons/mdi/domain';
+import FileDocument from '~icons/mdi/file-document-outline';
 import Help from '~icons/mdi/help-circle';
 import Menu from '~icons/mdi/menu';
 import ClipboardList from '~icons/mdi/clipboard-list-outline';
@@ -20,6 +25,7 @@ import PinOffOutline from '~icons/mdi/pin-off-outline';
 import PinOff from '~icons/mdi/pin-off';
 import PinOutline from '~icons/mdi/pin-outline';
 import Pin from '~icons/mdi/pin';
+import TruckDelivery from '~icons/mdi/truck-delivery-outline';
 import CollapseLeft from '~icons/ph/caret-double-left-bold';
 import CollapseRight from '~icons/ph/caret-double-right-bold';
 import SignOut from '~icons/ph/sign-out';
@@ -55,6 +61,11 @@ const bundledIcons = {
   'material-symbols:hdr-auto': ThemeAuto,
   'material-symbols:nightlight-rounded': ThemeDark,
   'material-symbols:sunny': ThemeLight,
+  'mdi:cart-outline': CartOutline,
+  'mdi:clipboard-check-outline': ClipboardCheck,
+  'mdi:clipboard-text-outline': ClipboardText,
+  'mdi:domain': Domain,
+  'mdi:file-document-outline': FileDocument,
   'mdi:format-horizontal-align-left': AlignLeft,
   'mdi:format-horizontal-align-right': AlignRight,
   'mdi:help-circle': Help,
@@ -65,6 +76,7 @@ const bundledIcons = {
   'mdi:pin-off': PinOff,
   'mdi:pin-outline': PinOutline,
   'mdi:pin': Pin,
+  'mdi:truck-delivery-outline': TruckDelivery,
   'ph:caret-double-left-bold': CollapseLeft,
   'ph:caret-double-right-bold': CollapseRight,
   'ph:sign-out': SignOut,

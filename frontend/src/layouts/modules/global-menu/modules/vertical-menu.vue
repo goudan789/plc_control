@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { useRoute } from 'vue-router';
 import { SimpleScrollbar } from '@sa/materials';
 import { GLOBAL_SIDER_MENU_ID } from '@/constants/app';
 import { useAppStore } from '@/store/modules/app';
@@ -13,7 +12,6 @@ defineOptions({
   name: 'VerticalMenu'
 });
 
-const route = useRoute();
 const appStore = useAppStore();
 const themeStore = useThemeStore();
 const routeStore = useRouteStore();
@@ -29,11 +27,11 @@ function updateExpandedKeys() {
     expandedKeys.value = [];
     return;
   }
-  expandedKeys.value = routeStore.getSelectedMenuKeyPath(selectedKey.value);
+  expandedKeys.value = routeStore.getSelectedMenuKeyPath(selectedKey.value).slice(0, -1);
 }
 
 watch(
-  () => route.name,
+  [selectedKey, () => routeStore.menus, () => appStore.siderCollapse],
   () => {
     updateExpandedKeys();
   },

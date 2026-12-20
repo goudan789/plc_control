@@ -214,7 +214,7 @@ declare namespace App {
       /**
        * The menu key
        *
-       * Equal to the route key
+       * Equal to the route key for a page, or a unique key for a menu group
        */
       key: string;
       /** The menu label */
@@ -479,7 +479,7 @@ declare namespace App {
           resetSuccessMsg: string;
         };
       };
-      route: Record<I18nRouteKey, string>;
+      route: Record<I18nRouteKey | 'purchase', string>;
       page: {
         login: {
           common: {

@@ -15,7 +15,6 @@ export const [provideMixMenuContext, useMixMenuContext] = useContext(
 );
 
 function useMixMenu() {
-  const route = useRoute();
   const routeStore = useRouteStore();
   const themeStore = useThemeStore();
   const { selectedKey } = useMenu();
@@ -38,9 +37,8 @@ function useMixMenu() {
   }
 
   function getActiveFirstLevelMenuKey() {
-    const [firstLevelRouteName] = selectedKey.value.split('_');
-
-    setActiveFirstLevelMenuKey(firstLevelRouteName);
+    const [firstKey] = routeStore.getSelectedMenuKeyPath(selectedKey.value);
+    setActiveFirstLevelMenuKey(firstKey ?? '');
   }
 
   const isActiveFirstLevelMenuHasChildren = computed(() => {
@@ -53,11 +51,13 @@ function useMixMenu() {
     return Boolean(findItem?.children?.length);
   });
 
-  function handleSelectFirstLevelMenu(key: RouteKey) {
+  function handleSelectFirstLevelMenu(key: string) {
+    const menu = allMenus.value.find(item => item.key === key);
+    if (!menu) return;
     setActiveFirstLevelMenuKey(key);
 
-    if (!isActiveFirstLevelMenuHasChildren.value) {
-      routerPushByKeyWithMetaQuery(key);
+    if (!menu.children?.length) {
+      routerPushByKeyWithMetaQuery(menu.routeKey);
     }
   }
 
@@ -72,18 +72,8 @@ function useMixMenu() {
   }
 
   function getActiveSecondLevelMenuKey() {
-    const keys = selectedKey.value.split('_');
-
-    if (keys.length < 2) {
-      setActiveSecondLevelMenuKey('');
-      return;
-    }
-
-    const [firstLevelRouteName, level2SuffixName] = keys;
-
-    const secondLevelRouteName = `${firstLevelRouteName}_${level2SuffixName}`;
-
-    setActiveSecondLevelMenuKey(secondLevelRouteName);
+    const [, secondKey] = routeStore.getSelectedMenuKeyPath(selectedKey.value);
+    setActiveSecondLevelMenuKey(secondKey ?? '');
   }
 
   const isActiveSecondLevelMenuHasChildren = computed(() => {
@@ -96,11 +86,13 @@ function useMixMenu() {
     return Boolean(findItem?.children?.length);
   });
 
-  function handleSelectSecondLevelMenu(key: RouteKey) {
+  function handleSelectSecondLevelMenu(key: string) {
+    const menu = secondLevelMenus.value.find(item => item.key === key);
+    if (!menu) return;
     setActiveSecondLevelMenuKey(key);
 
-    if (!isActiveSecondLevelMenuHasChildren.value) {
-      routerPushByKeyWithMetaQuery(key);
+    if (!menu.children?.length) {
+      routerPushByKeyWithMetaQuery(menu.routeKey);
     }
   }
 
@@ -136,18 +128,14 @@ function useMixMenu() {
     const deepestLevelMenuKey = getDeepestLevelMenuKey();
     if (!deepestLevelMenuKey) return;
 
-    // select the deepest second level menu
-    handleSelectSecondLevelMenu(deepestLevelMenuKey);
+    routerPushByKeyWithMetaQuery(deepestLevelMenuKey);
   }
 
   watch(
-    () => route.name,
+    [selectedKey, allMenus],
     () => {
       getActiveFirstLevelMenuKey();
-      // if there are child level menus, get the active second level menu key
-      if (hasChildLevelMenus.value) {
-        getActiveSecondLevelMenuKey();
-      }
+      getActiveSecondLevelMenuKey();
     },
     { immediate: true }
   );

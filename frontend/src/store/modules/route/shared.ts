@@ -4,6 +4,8 @@ import { isDev } from '@/constants/env';
 import { $t } from '@/locales';
 import { useSvgIcon } from '@/hooks/common/icon';
 
+const purchaseMenuRoutes = new Set<RouteKey>(['suppliers', 'purchase-plans', 'purchase-reviews', 'purchase-contracts', 'purchase-receipts']);
+
 /**
  * Filter auth routes by roles
  *
@@ -116,6 +118,28 @@ export function sortRoutesByOrder(routes: ElegantConstRoute[]) {
  * @param routes Auth routes
  */
 export function getGlobalMenusByAuthRoutes(routes: ElegantConstRoute[]) {
+  const menus = buildRouteMenus(routes);
+  const isPurchaseMenu = (menu: App.Global.Menu) => purchaseMenuRoutes.has(menu.routeKey);
+  const children = menus.filter(isPurchaseMenu);
+  const firstPurchaseMenu = children[0];
+  if (!firstPurchaseMenu) return menus;
+
+  const { SvgIconVNode } = useSvgIcon();
+  const group: App.Global.Menu = {
+    key: 'purchase',
+    routeKey: firstPurchaseMenu.routeKey,
+    routePath: firstPurchaseMenu.routePath,
+    label: $t('route.purchase'),
+    i18nKey: 'route.purchase',
+    icon: SvgIconVNode({ icon: 'mdi:cart-outline', fontSize: 20 }),
+    children
+  };
+  const grouped = menus.filter(menu => !isPurchaseMenu(menu));
+  grouped.splice(menus.indexOf(firstPurchaseMenu), 0, group);
+  return grouped;
+}
+
+function buildRouteMenus(routes: ElegantConstRoute[]) {
   const menus: App.Global.Menu[] = [];
 
   routes.forEach(route => {
@@ -123,7 +147,7 @@ export function getGlobalMenusByAuthRoutes(routes: ElegantConstRoute[]) {
       const menu = getGlobalMenuByBaseRoute(route);
 
       if (route.children?.some(child => !child.meta?.hideInMenu)) {
-        menu.children = getGlobalMenusByAuthRoutes(route.children);
+        menu.children = buildRouteMenus(route.children);
       }
 
       menus.push(menu);
