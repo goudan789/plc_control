@@ -336,6 +336,19 @@ export interface ReceiptHeader extends Omit<ReceiptInput, 'lines'> {
   version: number;
 }
 
+export interface ReceiptBatchQuantity {
+  unit: string;
+  weighedQuantity: string;
+  acceptedQuantity: string;
+  returnedQuantity: string;
+  acceptedCoilCount: number | null;
+  coilCountComplete: boolean;
+}
+
+export interface ReceiptListItem extends ReceiptHeader {
+  quantities: ReceiptBatchQuantity[];
+}
+
 interface ReceiptLine extends ReceiptLineInput {
   unallocatedQuantity: string;
   allocations: (ReceiptAllocationInput & {
@@ -377,7 +390,7 @@ const receiptsUrl = '/purchase/receipts';
 const receiptUrl = (id: string) => `${receiptsUrl}/${encodeURIComponent(id)}`;
 
 export function fetchReceipts(params: ReceiptFilters & { page: number; size: number }, signal: AbortSignal) {
-  return request<{ items: ReceiptHeader[]; page: number; size: number; total: number }>({ url: receiptsUrl, params, signal });
+  return request<{ items: ReceiptListItem[]; page: number; size: number; total: number }>({ url: receiptsUrl, params, signal });
 }
 
 export function fetchReceipt(id: string, signal: AbortSignal) {

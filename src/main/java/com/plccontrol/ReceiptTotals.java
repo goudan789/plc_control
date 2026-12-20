@@ -6,17 +6,22 @@ import org.springframework.stereotype.Component;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static com.plccontrol.ContractAllocations.quantity;
+
 @Component
 class ReceiptTotals {
     record Share(String contractLineId, String planLineId) {}
     record Batch(String receiptId, String deliveryNo, String arrivedAt, String status) {}
     record UnresolvedBatch(String receiptId, String deliveryNo, String status) {}
+    record BatchQuantity(String unit, String weighedQuantity, String acceptedQuantity, String returnedQuantity,
+                         Long acceptedCoilCount, boolean coilCountComplete) {}
     record Line(BigDecimal quantity, Long coilCount, boolean coilCountComplete) {
         static final Line EMPTY = new Line(BigDecimal.ZERO, null, true);
     }
@@ -41,6 +46,25 @@ class ReceiptTotals {
                 WHERE contract_id = ? AND status NOT IN ('DRAFT', 'POSTED', 'RETURNED')
                 ORDER BY arrived_at, id LIMIT 1
                 """).param(contractId).query(UnresolvedBatch.class).optional();
+    }
+
+    Map<String, List<BatchQuantity>> batchQuantities(Collection<String> receiptIds) {
+        if (receiptIds.isEmpty()) return Map.of();
+        var grouped = new HashMap<String, List<BatchQuantity>>();
+        db.sql("""
+                SELECT l.receipt_id, JSON_UNQUOTE(JSON_EXTRACT(c.specification, '$.specification.unit')) AS unit,
+                       SUM(l.weighed_quantity) AS weighed, SUM(l.accepted_quantity) AS accepted,
+                       SUM(l.returned_quantity) AS returned, SUM(l.accepted_coil_count) AS coils,
+                       SUM(l.accepted_quantity > 0 AND l.accepted_coil_count IS NULL) = 0 AS coils_complete
+                FROM purchase_receipt_line l JOIN purchase_contract_line c ON c.id = l.contract_line_id
+                WHERE l.receipt_id IN (:ids)
+                GROUP BY l.receipt_id, unit ORDER BY l.receipt_id, unit
+                """).param("ids", receiptIds).query((row, index) -> Map.entry(row.getString("receipt_id"),
+                new BatchQuantity(row.getString("unit"), quantity(row.getBigDecimal("weighed")),
+                        quantity(row.getBigDecimal("accepted")), quantity(row.getBigDecimal("returned")),
+                        row.getObject("coils", Long.class), row.getBoolean("coils_complete"))))
+                .list().forEach(entry -> grouped.computeIfAbsent(entry.getKey(), key -> new ArrayList<>()).add(entry.getValue()));
+        return grouped;
     }
 
     Map<String, Line> lines(String contractId) {

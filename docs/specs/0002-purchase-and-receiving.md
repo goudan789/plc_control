@@ -86,7 +86,7 @@
 | `GET /contracts`、`GET /contracts/{contractId}` | 列表可选 `keyword`、`status`、`supplierId`、`planId` 和分页。详情含计划分配、到货量、差额、结束记录和批次。 |
 | `POST /contracts`、`PUT /contracts/{contractId}` | `number`、`supplierId`、`signedOn`、`lines`。每条明细含 `quantity`、`allocations`，分配含 `planLineId`、`quantity`，可选 `coilCount`；编辑含 `version`，已有明细带 `contractLineId`。采购员创建返回 `201`，修改返回 `200`。 |
 | `POST /contracts/{contractId}/activate`、`POST /contracts/{contractId}/close` | `version`、`requestId`，短量结束必填 `reason`。服务端判定结束类型。采购员操作返回 `200`。 |
-| `GET /receipts`、`GET /receipts/{receiptId}` | 列表可选 `keyword`、`contractId`、`status` 和分页。详情含过磅、接收、退回、分配和操作历史。 |
+| `GET /receipts`、`GET /receipts/{receiptId}` | 列表可选 `keyword`、`contractId`、`status` 和分页。每批列表项按计量单位汇总过磅、接收、退回和已登记卷数。详情含各明细的数量、分配和操作历史。 |
 | `POST /contracts/{contractId}/receipts`、`PUT /receipts/{receiptId}` | `deliveryNo`、`arrivedAt`、`lines`。明细含 `contractLineId`、`weighedQuantity`、`acceptedQuantity`、`returnedQuantity`、`allocations`，可选 `acceptedCoilCount`，有退回时须填 `returnReason`；分配含 `planLineId` 与 `quantity`。编辑另含 `version`。收货员维护常规批次，采购员维护已发起更正的批次。创建返回 `201`，修改返回 `200`。 |
 | `POST /receipts/{receiptId}/submit` | `version`、`requestId`。收货员提交常规批次，采购员重新提交更正批次。返回 `200` 及正式到货、整批待确认或整批退回的状态。 |
 | `POST /receipts/{receiptId}/review` | `version`、`contractVersion`、`requestId`、`decision`、`reason`。采购员确认或驳回超量，返回 `200`；期间累计变化时刷新后再确认。 |

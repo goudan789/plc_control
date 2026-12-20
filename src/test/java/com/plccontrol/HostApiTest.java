@@ -1549,8 +1549,12 @@ class HostApiTest {
         var rightProgress = readContractPlan(buyer, right).at("/lineCommitments/0");
         assertThat(rightProgress.path("acceptedQuantity").asText()).isEqualTo("50.000");
         assertThat(rightProgress.path("signedOutstandingQuantity").asText()).isEqualTo("150.000");
-        assertThat(request(HttpMethod.GET, "/purchase/receipts?status=POSTED&contractId=" + contract.path("contractId").asText(),
-                reviewer, null, 200).at("/items/0/deliveryNo").asText()).isEqualTo(delivery);
+        var listRow = request(HttpMethod.GET, "/purchase/receipts?status=POSTED&contractId=" + contract.path("contractId").asText(),
+                reviewer, null, 200).at("/items/0");
+        assertThat(listRow.path("deliveryNo").asText()).isEqualTo(delivery);
+        assertThat(listRow.at("/quantities/0/unit").asText()).isEqualTo("T");
+        assertThat(listRow.at("/quantities/0/acceptedQuantity").asText()).isEqualTo("350.000");
+        assertThat(listRow.at("/quantities/0/acceptedCoilCount").asLong()).isEqualTo(20);
         assertThat(request(HttpMethod.GET, path, reviewer, null, 200)).isEqualTo(posted);
 
         var overflow = request(HttpMethod.POST, contractPath + "/receipts", receiver,
@@ -2116,6 +2120,47 @@ class HostApiTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void receiptListReportsBatchQuantitiesSeparatelyForEachUnit() {
+        var buyer = login("buyer");
+        var reviewer = login("reviewer");
+        var receiver = login("receiver");
+        var planInput = purchasePlan("混合单位收货验收", "25");
+        planInput.put("lines", List.of(
+                Map.of("materialCode", "COIL-01", "materialName", "钢卷", "unit", "T", "quantity", "25"),
+                Map.of("materialCode", "PART-01", "materialName", "隔板", "unit", "件", "quantity", "5")));
+        var draftPlan = request(HttpMethod.POST, "/purchase/plans", buyer, planInput, 201);
+        var planPath = "/purchase/plans/" + draftPlan.path("planId").asText();
+        request(HttpMethod.POST, planPath + "/submit", buyer, receiptAction(1), 200);
+        var plan = request(HttpMethod.POST, planPath + "/review", reviewer,
+                Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "APPROVE"), 200);
+        String steel = plan.at("/lines/0/planLineId").asText();
+        String parts = plan.at("/lines/1/planLineId").asText();
+        var input = contractInput(contractSupplier(buyer), "25", List.of(allocation(steel, "25")));
+        input.put("lines", List.of(Map.of("quantity", "25", "allocations", List.of(allocation(steel, "25"))),
+                Map.of("quantity", "5", "allocations", List.of(allocation(parts, "5")))));
+        var contract = activateContract(buyer, request(HttpMethod.POST, "/purchase/contracts", buyer, input, 201), 200);
+        String contractId = contract.path("contractId").asText();
+        var accepted = submitReceiptDraft("/purchase/contracts/" + contractId, receiver,
+                Map.of("deliveryNo", "MIXED-UNITS", "arrivedAt", "2027-01-18T14:05:00+08:00", "lines", List.of(
+                        Map.of("contractLineId", contract.at("/lines/0/contractLineId").asText(),
+                                "weighedQuantity", "10.125", "acceptedQuantity", "10", "returnedQuantity", "0.125",
+                                "acceptedCoilCount", 2, "returnReason", "差额退回", "allocations", List.of(allocation(steel, "10"))),
+                        Map.of("contractLineId", contract.at("/lines/1/contractLineId").asText(),
+                                "weighedQuantity", "2", "acceptedQuantity", "2", "returnedQuantity", "0",
+                                "allocations", List.of(allocation(parts, "2"))))));
+        assertThat(accepted.path("status").asText()).isEqualTo("POSTED");
+        var quantities = request(HttpMethod.GET, "/purchase/receipts?contractId=" + contractId, reviewer, null, 200)
+                .at("/items/0/quantities");
+        assertThat(quantities.size()).isEqualTo(2);
+        assertThat(quantities.at("/0/unit").asText()).isEqualTo("T");
+        assertThat(quantities.at("/0/weighedQuantity").asText()).isEqualTo("10.125");
+        assertThat(quantities.at("/0/returnedQuantity").asText()).isEqualTo("0.125");
+        assertThat(quantities.at("/1/unit").asText()).isEqualTo("件");
+        assertThat(quantities.at("/1/acceptedQuantity").asText()).isEqualTo("2.000");
+        assertThat(quantities.at("/1/acceptedCoilCount").isNull()).isTrue();
     }
 
     private Map<String, Object> closeAction(long version, String reason) {

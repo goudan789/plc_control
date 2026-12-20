@@ -5,9 +5,11 @@ import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { purchaseBuyer, purchaseReceiver } from '@/constants/access';
 import { receiptStatusLabels as labels } from '@/constants/purchase';
-import { createReceipt, fetchPurchaseContract, fetchReceipt, fetchReceipts, reverseReceipt, reviewReceipt, submitReceipt, updateReceipt } from '@/service/api/purchase';
-import type { ContractDetail, ReceiptDecision, ReceiptDetail, ReceiptFilters, ReceiptHeader, ReceiptInput, ReceiptOverage, ReceiptReviewInput, ReceiptStatus } from '@/service/api/purchase';
+import { createReceipt, fetchPurchaseContract, fetchPurchaseContracts, fetchReceipt, fetchReceipts, reverseReceipt, reviewReceipt, submitReceipt, updateReceipt } from '@/service/api/purchase';
+import type { ContractDetail, ContractHeader, ReceiptDecision, ReceiptDetail, ReceiptFilters, ReceiptInput, ReceiptListItem, ReceiptOverage, ReceiptReviewInput, ReceiptStatus } from '@/service/api/purchase';
 import { useAuthStore } from '@/store/modules/auth';
+import DeliveryProgress from './components/delivery-progress.vue';
+import { formatReceiptQuantity } from './format-quantity';
 
 type EditorLine = {
   contractLineId: string;
@@ -27,15 +29,26 @@ const canReceive = computed(() => auth.userInfo.roles.includes(purchaseReceiver)
 const isBuyer = computed(() => auth.userInfo.roles.includes(purchaseBuyer));
 const canReview = computed(() => isBuyer.value && detail.value?.status === 'PENDING_REVIEW');
 const scope = computed(() => typeof route.query.contractId === 'string' ? route.query.contractId : undefined);
-const activeScope = ref(false);
+const scopeOverview = ref<ContractDetail>();
+const scopeLoading = ref(false);
+const scopeError = ref('');
 let scopeRequest: AbortController | undefined;
+const contractOptions = ref<ContractHeader[]>([]);
+const contractOptionsLoading = ref(false);
+const contractOptionsError = ref('');
+let contractOptionsRequest: AbortController | undefined;
+const selectableContracts = computed(() => {
+  const options = new Map(contractOptions.value.map(item => [item.contractId, item]));
+  if (scopeOverview.value) options.set(scopeOverview.value.contractId, scopeOverview.value);
+  return [...options.values()].map(item => ({ value: item.contractId, label: item.number + ' · ' + item.supplierName }));
+});
 const selectedId = computed(() => typeof route.query.id === 'string' ? route.query.id : undefined);
 const newReceipt = computed(() => route.query.new === '1' && Boolean(scope.value) && canReceive.value);
 const drawer = computed(() => route.path === path && Boolean(selectedId.value || newReceipt.value));
 const statuses = Object.entries(labels).map(([value, label]) => ({ value, label }));
 const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
 
-const rows = ref<ReceiptHeader[]>([]);
+const rows = ref<ReceiptListItem[]>([]);
 const keyword = ref('');
 const status = ref<ReceiptStatus | null>(null);
 const page = ref(1);
@@ -81,18 +94,38 @@ const remainingOptions = computed(() => (contract.value?.lines ?? []).flatMap((l
     [{ value: line.contractLineId, label: (index + 1) + ' · ' + lineName(line.contractLineId) }]
 ));
 const title = computed(() => detail.value ? '磅单 ' + detail.value.deliveryNo : newReceipt.value ? '登记到货' : '到货详情');
-const columns: DataTableColumns<ReceiptHeader> = [
+const columns = computed<DataTableColumns<ReceiptListItem>>(() => [
   { title: '磅单号', key: 'deliveryNo', minWidth: 155, render: row =>
-    h(NButton, { text: true, type: 'primary', onClick: () => router.push({ path, query: { contractId: scope.value, id: row.receiptId } }) },
+    h(NButton, { text: true, type: 'primary',
+      onClick: () => router.push({ path, query: { contractId: scope.value, view: route.query.view, id: row.receiptId } }) },
       () => row.deliveryNo) },
-  { title: '合同编号', key: 'contractNumber', minWidth: 145 },
-  { title: '供应商', key: 'supplierName', minWidth: 150 },
+  ...(!scope.value ? [
+    { title: '合同编号', key: 'contractNumber', minWidth: 145 },
+    { title: '供应商', key: 'supplierName', minWidth: 150 }
+  ] : []),
   { title: '到货时间', key: 'arrivedAt', width: 176, render: row => time.format(new Date(row.arrivedAt)) },
+  { title: '过磅量', key: 'weighedQuantity', minWidth: 105, render: row => quantityCells(row, 'weighedQuantity') },
+  { title: '接收量', key: 'acceptedQuantity', minWidth: 105, render: row => quantityCells(row, 'acceptedQuantity') },
+  { title: '退回量', key: 'returnedQuantity', minWidth: 105, render: row => quantityCells(row, 'returnedQuantity') },
+  {
+    title: '实收卷数', key: 'acceptedCoilCount', minWidth: 110, render: row => {
+      const counts = row.quantities.filter(item => item.acceptedCoilCount !== null);
+      if (!counts.length) return '—';
+      const known = counts.reduce((sum, item) => sum + (item.acceptedCoilCount ?? 0), 0);
+      return formatReceiptQuantity(known) + ' 卷' + (row.quantities.every(item => item.coilCountComplete) ? '' : '（部分）');
+    }
+  },
   { title: '状态', key: 'status', width: 105, render: row =>
     h(NTag, { size: 'small', bordered: false, type: row.status === 'POSTED' ? 'success'
       : row.status === 'PENDING_REVIEW' ? 'warning'
         : row.status === 'NEEDS_ACTION' || row.status === 'PENDING_CORRECTION' ? 'error' : 'default' }, () => labels[row.status]) }
-];
+]);
+
+function quantityCells(row: ReceiptListItem, field: 'weighedQuantity' | 'acceptedQuantity' | 'returnedQuantity') {
+  if (!row.quantities.length) return '—';
+  return row.quantities.map(item => h('span', { key: item.unit, class: 'block whitespace-nowrap tabular-nums' },
+    formatReceiptQuantity(item[field]) + ' ' + item.unit));
+}
 
 function lineName(id: string) {
   const line = lineLookup.value.get(id);
@@ -220,6 +253,59 @@ function search() {
   void loadList();
 }
 
+async function searchContracts(value: string, selectDefault = false) {
+  contractOptionsRequest?.abort();
+  const request = new AbortController();
+  contractOptionsRequest = request;
+  contractOptionsLoading.value = true;
+  contractOptionsError.value = '';
+  const keyword = value.trim() || undefined;
+  const [active, closed] = await Promise.all([
+    fetchPurchaseContracts({ status: 'ACTIVE', page: 1, size: 20, keyword }, request.signal),
+    fetchPurchaseContracts({ status: 'CLOSED', page: 1, size: 20, keyword }, request.signal)
+  ]);
+  if (request.signal.aborted) return;
+  contractOptionsLoading.value = false;
+  contractOptions.value = [...(active.data?.items ?? []), ...(closed.data?.items ?? [])];
+  if (active.error || closed.error) contractOptionsError.value = '部分合同读取失败，可重新搜索。';
+  const first = contractOptions.value[0];
+  if (selectDefault && first && route.path === path && !scope.value && !selectedId.value && route.query.view !== 'all') {
+    void router.replace({ path, query: { contractId: first.contractId } });
+  }
+}
+
+function chooseContract(id: string | null) {
+  keyword.value = '';
+  status.value = null;
+  filters = {};
+  void router.push({ path, query: id ? { contractId: id } : { view: 'all' } });
+}
+
+async function refreshOverview() {
+  scopeRequest?.abort();
+  const id = scope.value;
+  scopeError.value = '';
+  if (scopeOverview.value?.contractId !== id || route.path !== path) scopeOverview.value = undefined;
+  if (route.path !== path || !id) {
+    scopeLoading.value = false;
+    return;
+  }
+  const request = new AbortController();
+  scopeRequest = request;
+  scopeLoading.value = true;
+  const result = await fetchPurchaseContract(id, request.signal);
+  if (request.signal.aborted) return;
+  scopeLoading.value = false;
+  if (result.error) scopeError.value = result.error.response?.data?.message || '读取合同到货进度失败。';
+  else scopeOverview.value = result.data;
+}
+
+function refreshProgressAndList() {
+  if (route.path !== path) return;
+  void refreshOverview();
+  void loadList();
+}
+
 async function loadDetail(id: string | undefined, contractId: string | undefined) {
   detailRequest?.abort();
   detailGeneration++;
@@ -270,7 +356,7 @@ async function loadDetail(id: string | undefined, contractId: string | undefined
 }
 
 function close() {
-  void router.replace({ path, query: { contractId: scope.value } });
+  void router.replace({ path, query: { contractId: scope.value, view: route.query.view } });
 }
 
 function reload() {
@@ -336,7 +422,7 @@ async function submit() {
     notice.value = result.data.status === 'PENDING_REVIEW' ? '整批已提交采购确认'
       : result.data.status === 'POSTED' ? '已计入正式到货' : '已登记整批退回';
   }
-  void loadList();
+  refreshProgressAndList();
 }
 
 async function review(decision: ReceiptDecision) {
@@ -367,7 +453,7 @@ async function review(decision: ReceiptDecision) {
   setDetail(result.data);
   notice.value = decision === 'ACCEPT' ? '整批已计入正式到货'
     : result.data.status === 'PENDING_CORRECTION' ? '已驳回，整批待更正' : '已驳回，整批待处理';
-  void loadList();
+  refreshProgressAndList();
 }
 
 async function reverse() {
@@ -394,10 +480,10 @@ async function reverse() {
   }
   await loadDetail(current.receiptId, undefined);
   if (detail.value?.receiptId === current.receiptId && correcting.value) notice.value = '已撤销整批入账';
-  if (route.path === path) void loadList();
+  refreshProgressAndList();
 }
 
-watch(() => [route.path, scope.value] as const, ([current]) => {
+watch([() => route.path, scope], ([current]) => {
   if (current !== path) {
     listRequest?.abort();
     return;
@@ -405,33 +491,49 @@ watch(() => [route.path, scope.value] as const, ([current]) => {
   page.value = 1;
   void loadList();
 }, { immediate: true });
-watch([() => route.path, scope, canReceive], async ([current, contractId, allowed]) => {
-  scopeRequest?.abort();
-  activeScope.value = false;
-  if (current !== path || !contractId || !allowed) return;
-  const request = new AbortController();
-  scopeRequest = request;
-  const result = await fetchPurchaseContract(contractId, request.signal);
-  if (!request.signal.aborted) activeScope.value = result.data?.status === 'ACTIVE';
+watch([() => route.path, scope], refreshOverview, { immediate: true });
+watch(() => route.path, current => {
+  if (current === path) void searchContracts('', true);
+  else contractOptionsRequest?.abort();
 }, { immediate: true });
 watch(() => [route.path, selectedId.value, newReceipt.value ? scope.value : undefined] as const, ([current, id, source]) => {
   if (current === path && id && id === detail.value?.receiptId && !opening.value) return;
   void loadDetail(current === path ? id : undefined, current === path ? source : undefined);
 }, { immediate: true });
-onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abort(); scopeRequest?.abort(); });
+onUnmounted(() => {
+  detailGeneration++;
+  detailRequest?.abort();
+  listRequest?.abort();
+  scopeRequest?.abort();
+  contractOptionsRequest?.abort();
+});
 </script>
 
 <template>
   <section class="min-w-0">
     <NCard title="到货记录">
       <template #header-extra>
-        <NButton v-if="canReceive && activeScope" type="primary"
+        <NButton v-if="canReceive && scopeOverview?.status === 'ACTIVE'" type="primary"
           @click="router.push({ path, query: { contractId: scope, new: '1' } })">登记到货</NButton>
-        <RouterLink v-else-if="canReceive && !scope" class="text-primary" to="/purchase-contracts">从采购合同登记</RouterLink>
       </template>
+      <NFormItem label="采购合同" :show-feedback="false" class="mb-12px max-w-660px">
+        <NSelect id="receipt-contract-selector" :value="scope ?? null" :options="selectableContracts" :loading="contractOptionsLoading"
+          filterable remote clearable placeholder="全部合同，可按合同编号或供应商搜索"
+          @search="searchContracts" @update:value="chooseContract" />
+        <NButton v-if="scope" text type="primary" class="ml-12px shrink-0" @click="chooseContract(null)">全部批次</NButton>
+      </NFormItem>
+      <NAlert v-if="contractOptionsError" type="warning" class="mb-12px">{{ contractOptionsError }}</NAlert>
+      <NAlert v-if="scopeError" type="error" role="alert" class="mb-12px">{{ scopeError }}</NAlert>
+      <DeliveryProgress v-if="scopeOverview" :contract="scopeOverview" class="mb-18px" />
+      <NSkeleton v-else-if="scope && scopeLoading" height="104px" class="mb-18px rounded-8px" />
+      <NEmpty v-else-if="!scope && route.query.view !== 'all' && !contractOptionsLoading && !selectableContracts.length && !contractOptionsError"
+        description="暂无可跟踪到货的合同" class="mb-18px py-10px">
+        <template #extra><RouterLink class="text-primary" to="/purchase-contracts">查看采购合同</RouterLink></template>
+      </NEmpty>
+      <h2 class="mb-10px font-600">到货明细</h2>
       <NForm class="mb-16px grid gap-12px sm:grid-cols-[minmax(0,1fr)_150px_auto] sm:items-end"
         :show-feedback="false" @submit.prevent="search">
-        <NFormItem label="磅单号、合同编号或供应商" label-for="receipt-keyword">
+        <NFormItem :label="scope ? '磅单号' : '磅单号、合同编号或供应商'" label-for="receipt-keyword">
           <NInput v-model:value="keyword" clearable :input-props="{ id: 'receipt-keyword' }" />
         </NFormItem>
         <NFormItem label="状态"><NSelect v-model:value="status" :options="statuses" clearable placeholder="全部状态" /></NFormItem>
@@ -440,9 +542,8 @@ onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abo
           <NButton @click="keyword = ''; status = null; search()">重置</NButton>
         </NSpace>
       </NForm>
-      <NTag v-if="scope" closable class="mb-12px" @close="router.replace({ path })">指定采购合同</NTag>
       <NAlert v-if="listError" type="error" role="alert" class="mb-12px">{{ listError }}</NAlert>
-      <NDataTable :columns="columns" :data="rows" :loading="listLoading" :row-key="row => row.receiptId" :scroll-x="726" />
+      <NDataTable :columns="columns" :data="rows" :loading="listLoading" :row-key="row => row.receiptId" :scroll-x="scope ? 870 : 1165" />
       <div class="mt-16px flex items-center justify-between gap-10px">
         <span class="text-13px">共 {{ total }} 批</span>
         <NPagination :page="page" :page-size="pageSize" :item-count="total" :page-slot="5" @update:page="value => { page = value; loadList(); }" />

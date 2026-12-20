@@ -58,7 +58,14 @@ class PurchaseReceipts {
 
     record Header(String receiptId, String contractId, String contractNumber, String supplierName,
                   String deliveryNo, String arrivedAt, Status status, long version) {}
-    record Page(List<Header> items, int page, int size, long total) {}
+    record ListItem(String receiptId, String contractId, String contractNumber, String supplierName, String deliveryNo,
+                    String arrivedAt, Status status, long version, List<ReceiptTotals.BatchQuantity> quantities) {
+        ListItem(Header header, List<ReceiptTotals.BatchQuantity> quantities) {
+            this(header.receiptId(), header.contractId(), header.contractNumber(), header.supplierName(),
+                    header.deliveryNo(), header.arrivedAt(), header.status(), header.version(), quantities);
+        }
+    }
+    record Page(List<ListItem> items, int page, int size, long total) {}
     record Allocation(String planLineId, String planId, String planNumber, int planLinePosition, String department,
                       String quantity) {}
     record Line(String contractLineId, String weighedQuantity, String acceptedQuantity, String returnedQuantity,
@@ -111,11 +118,13 @@ class PurchaseReceipts {
 
     private final JdbcClient db;
     private final PurchaseContracts contracts;
+    private final ReceiptTotals receiptTotals;
     private final ObjectMapper json;
 
-    PurchaseReceipts(JdbcClient db, PurchaseContracts contracts, ObjectMapper json) {
+    PurchaseReceipts(JdbcClient db, PurchaseContracts contracts, ReceiptTotals receiptTotals, ObjectMapper json) {
         this.db = db;
         this.contracts = contracts;
+        this.receiptTotals = receiptTotals;
         this.json = json;
     }
 
@@ -132,7 +141,9 @@ class PurchaseReceipts {
                 keyword, contractId, status).param("size", size).param("offset", (long) (page - 1) * size)
                 .query(this::mapHeader).list();
         long total = filter("SELECT COUNT(*) " + TABLES + FILTER, keyword, contractId, status).query(Long.class).single();
-        return new Page(items, page, size, total);
+        var quantities = receiptTotals.batchQuantities(items.stream().map(Header::receiptId).toList());
+        var rows = items.stream().map(header -> new ListItem(header, quantities.getOrDefault(header.receiptId(), List.of()))).toList();
+        return new Page(rows, page, size, total);
     }
 
     @GetMapping(API_PATH + "/{receiptId}")
