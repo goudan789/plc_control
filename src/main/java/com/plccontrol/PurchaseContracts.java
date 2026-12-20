@@ -98,7 +98,11 @@ class PurchaseContracts {
             if (acceptedQuantity == null) acceptedQuantity = "0.000";
         }
     }
-    record UnitProgress(String unit, String signedQuantity, String acceptedQuantity, String outstandingQuantity) {}
+    record UnitProgress(String unit, String signedQuantity, String acceptedQuantity, String outstandingQuantity, String excessQuantity) {
+        UnitProgress {
+            if (excessQuantity == null) excessQuantity = "0.000";
+        }
+    }
     private record SavedLine(String id, BigDecimal quantity, String specification) {}
     private record SavedAllocation(String contractLineId, String planLineId, BigDecimal quantity, Integer coilCount) {}
     private record Activation(long requestedVersion, String responseSnapshot) {}
@@ -126,6 +130,10 @@ class PurchaseContracts {
         var header = header(contractId.toString());
         var detail = detail(header);
         return new Detail(header, detail.lines(), detail.receiptProgress(), receiptTotals.recentBatches(header.contractId()));
+    }
+
+    Detail receiptProgress(String contractId) {
+        return detail(header(contractId));
     }
 
     @PostMapping
@@ -315,18 +323,22 @@ class PurchaseContracts {
     }
 
     private static List<UnitProgress> progress(List<Line> lines) {
-        record Amounts(BigDecimal signed, BigDecimal accepted, BigDecimal outstanding) {
+        record Amounts(BigDecimal signed, BigDecimal accepted, BigDecimal outstanding, BigDecimal excess) {
             Amounts plus(Amounts other) {
-                return new Amounts(signed.add(other.signed), accepted.add(other.accepted), outstanding.add(other.outstanding));
+                return new Amounts(signed.add(other.signed), accepted.add(other.accepted),
+                        outstanding.add(other.outstanding), excess.add(other.excess));
             }
         }
         var byUnit = new LinkedHashMap<String, Amounts>();
         for (var line : lines) {
-            byUnit.merge(line.product().specification().unit(), new Amounts(new BigDecimal(line.quantity()),
-                    new BigDecimal(line.acceptedQuantity()), new BigDecimal(line.outstandingQuantity())), Amounts::plus);
+            var signed = new BigDecimal(line.quantity());
+            var accepted = new BigDecimal(line.acceptedQuantity());
+            byUnit.merge(line.product().specification().unit(),
+                    new Amounts(signed, accepted, new BigDecimal(line.outstandingQuantity()),
+                            accepted.subtract(signed).max(BigDecimal.ZERO)), Amounts::plus);
         }
         return byUnit.entrySet().stream().map(entry -> new UnitProgress(entry.getKey(), quantity(entry.getValue().signed()),
-                quantity(entry.getValue().accepted()), quantity(entry.getValue().outstanding()))).toList();
+                quantity(entry.getValue().accepted()), quantity(entry.getValue().outstanding()), quantity(entry.getValue().excess()))).toList();
     }
 
     private Header header(String id) {

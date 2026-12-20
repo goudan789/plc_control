@@ -226,7 +226,7 @@ export interface ContractLine extends Omit<ContractLineInput, 'contractLineId' |
 
 export interface ContractDetail extends ContractHeader {
   lines: ContractLine[];
-  receiptProgress: { unit: string; signedQuantity: string; acceptedQuantity: string; outstandingQuantity: string }[];
+  receiptProgress: { unit: string; signedQuantity: string; acceptedQuantity: string; outstandingQuantity: string; excessQuantity: string }[];
   recentReceipts: { receiptId: string; deliveryNo: string; arrivedAt: string; status: ReceiptStatus }[];
 }
 
@@ -260,7 +260,31 @@ export function activatePurchaseContract(id: string, data: { version: number; re
   return request<ContractDetail>({ url: `${contractUrl(id)}/activate`, method: 'post', data });
 }
 
-export type ReceiptStatus = 'DRAFT' | 'POSTED' | 'RETURNED';
+export type ReceiptStatus = 'DRAFT' | 'PENDING_REVIEW' | 'NEEDS_ACTION' | 'POSTED' | 'RETURNED';
+export type ReceiptDecision = 'ACCEPT' | 'REJECT';
+export interface ReceiptReviewInput {
+  version: number;
+  contractVersion: number;
+  requestId: string;
+  decision: ReceiptDecision;
+  reason: string;
+}
+
+export interface ReceiptOverage {
+  contractLineId: string;
+  planLineId: string | null;
+  unit: string;
+  signedQuantity: string;
+  acceptedQuantity: string;
+  proposedQuantity: string;
+  projectedQuantity: string;
+  excessQuantity: string;
+}
+
+interface ReceiptReviewContext {
+  contractVersion: number;
+  overages: ReceiptOverage[];
+}
 
 export interface ReceiptAllocationInput {
   planLineId: string;
@@ -304,7 +328,19 @@ interface ReceiptLine extends ReceiptLineInput {
 
 export interface ReceiptDetail extends ReceiptHeader {
   lines: ReceiptLine[];
-  history: { action: 'SUBMIT'; actorId: string; actorName: string | null; occurredAt: string; resultVersion: number }[];
+  pendingReview: ReceiptReviewContext | null;
+  history: {
+    action: 'SUBMIT' | 'REVIEW';
+    actorId: string;
+    actorName: string | null;
+    occurredAt: string;
+    resultVersion: number;
+    snapshot: {
+      receipt: ReceiptHeader;
+      reviewContext: ReceiptReviewContext | null;
+      review: { decision: ReceiptDecision; reason: string } | null;
+    };
+  }[];
 }
 
 export interface ReceiptFilters {
@@ -334,4 +370,8 @@ export function updateReceipt(id: string, data: ReceiptInput & { version: number
 
 export function submitReceipt(id: string, data: { version: number; requestId: string }) {
   return request<ReceiptDetail>({ url: `${receiptUrl(id)}/submit`, method: 'post', data });
+}
+
+export function reviewReceipt(id: string, data: ReceiptReviewInput) {
+  return request<ReceiptDetail>({ url: `${receiptUrl(id)}/review`, method: 'post', data });
 }

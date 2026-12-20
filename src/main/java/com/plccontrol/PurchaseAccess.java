@@ -41,12 +41,14 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
             throw new ApiError(403, "FORBIDDEN", "仅采购角色可查看采购记录");
         }
         if (!read) {
-            boolean review = (PurchasePlans.API_PATH + PurchasePlans.REVIEW_PATH).equals(
-                    request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE));
+            var pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+            boolean review = (PurchasePlans.API_PATH + PurchasePlans.REVIEW_PATH).equals(pattern);
             boolean receiving = PurchaseReceipts.class.isAssignableFrom(endpoint);
-            String role = receiving ? Access.PURCHASE_RECEIVER : review ? Access.PURCHASE_REVIEWER : Access.PURCHASE_BUYER;
+            boolean receiptReview = PurchaseReceipts.REVIEW_PATH.equals(pattern);
+            String role = review ? Access.PURCHASE_REVIEWER
+                    : receiving && !receiptReview ? Access.PURCHASE_RECEIVER : Access.PURCHASE_BUYER;
             if (!principal.hasRole(role)) {
-                throw new ApiError(403, "FORBIDDEN", receiving ? "仅收货员可登记常规到货"
+                throw new ApiError(403, "FORBIDDEN", receiptReview ? "仅采购员可审核超量到货" : receiving ? "仅收货员可登记常规到货"
                         : review ? "需要审核权限才能审核计划" : "仅采购员可维护采购记录");
             }
         }

@@ -15,8 +15,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -26,6 +29,7 @@ import static com.plccontrol.ContractAllocations.quantity;
 @RestController
 class PurchaseReceipts {
     static final String API_PATH = "/api/v1/purchase/receipts";
+    static final String REVIEW_PATH = API_PATH + "/{receiptId}/review";
     private static final String CONTRACT_RECEIPTS = PurchaseContracts.API_PATH + "/{contractId}/receipts";
     private static final String TABLES = """
             FROM purchase_receipt r JOIN purchase_contract c ON c.id = r.contract_id
@@ -45,7 +49,8 @@ class PurchaseReceipts {
             WHERE a.receipt_id = :id
             """;
 
-    enum Status { DRAFT, POSTED, RETURNED }
+    enum Status { DRAFT, PENDING_REVIEW, NEEDS_ACTION, POSTED, RETURNED }
+    enum Decision { ACCEPT, REJECT }
 
     record Header(String receiptId, String contractId, String contractNumber, String supplierName,
                   String deliveryNo, String arrivedAt, Status status, long version) {}
@@ -54,15 +59,37 @@ class PurchaseReceipts {
                       String quantity) {}
     record Line(String contractLineId, String weighedQuantity, String acceptedQuantity, String returnedQuantity,
                 Integer acceptedCoilCount, String returnReason, String unallocatedQuantity, List<Allocation> allocations) {}
-    record Snapshot(Header receipt, List<Line> lines) {}
+    record Overage(String contractLineId, String planLineId, String unit, String signedQuantity, String acceptedQuantity,
+                   String proposedQuantity, String projectedQuantity, String excessQuantity) {}
+    record ReviewContext(long contractVersion, List<Overage> overages) {}
+    record ReviewDecision(Decision decision, String reason) {}
+    record Snapshot(Header receipt, List<Line> lines, ReviewContext reviewContext, ReviewDecision review) {}
     record History(String action, String requestId, String actorId, String actorName, String occurredAt,
                    long requestedVersion, long resultVersion, Snapshot snapshot) {}
     record Detail(String receiptId, String contractId, String contractNumber, String supplierName, String deliveryNo,
-                  String arrivedAt, Status status, long version, List<Line> lines, List<History> history) {
+                  String arrivedAt, Status status, long version, List<Line> lines, ReviewContext pendingReview, List<History> history) {
         Detail(Snapshot data, List<History> history) {
             this(data.receipt().receiptId(), data.receipt().contractId(), data.receipt().contractNumber(),
                     data.receipt().supplierName(), data.receipt().deliveryNo(), data.receipt().arrivedAt(),
-                    data.receipt().status(), data.receipt().version(), data.lines(), history);
+                    data.receipt().status(), data.receipt().version(), data.lines(),
+                    data.receipt().status() == Status.PENDING_REVIEW ? data.reviewContext() : null, history);
+        }
+    }
+    private record ReviewInput(long version, long contractVersion, UUID requestId, ReviewDecision review) {
+        static ReviewInput read(JsonNode body) {
+            PlanDraft.requireObject(body, Set.of("version", "contractVersion", "requestId", "decision", "reason"), "");
+            var contract = body.path("contractVersion");
+            if (!contract.isIntegralNumber() || !contract.canConvertToLong() || contract.longValue() < 1) {
+                throw ApiError.field("contractVersion", "合同版本须为正整数");
+            }
+            var decision = switch (PlanDraft.text(body, "decision", "", 12, true)) {
+                case "ACCEPT" -> Decision.ACCEPT;
+                case "REJECT" -> Decision.REJECT;
+                default -> throw ApiError.field("decision", "请选择确认入账或驳回");
+            };
+            var reason = PlanDraft.text(body, "reason", "", 200, true);
+            return new ReviewInput(PlanDraft.readVersion(body, true), contract.longValue(),
+                    PlanDraft.readId(body, "requestId", "", true), new ReviewDecision(decision, reason));
         }
     }
 
@@ -95,7 +122,12 @@ class PurchaseReceipts {
     @GetMapping(API_PATH + "/{receiptId}")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Detail get(@PathVariable UUID receiptId) {
-        return detail(snapshot(header(receiptId.toString())));
+        var data = snapshot(header(receiptId.toString()));
+        if (data.receipt().status() == Status.PENDING_REVIEW) {
+            var current = reviewContext(data.lines(), contracts.receiptProgress(data.receipt().contractId()));
+            data = new Snapshot(data.receipt(), data.lines(), current, null);
+        }
+        return detail(data);
     }
 
     @PostMapping(CONTRACT_RECEIPTS)
@@ -127,7 +159,7 @@ class PurchaseReceipts {
         var input = ReceiptDraft.read(body, true);
         var contract = contracts.lockForReceiving(header(id).contractId(), false);
         var current = lockReceipt(id);
-        requireDraft(current, input.version());
+        requireState(current, Status.DRAFT, input.version());
         requireLinked(input.lines(), contracts.detail(contract));
         try {
             db.sql("""
@@ -147,42 +179,86 @@ class PurchaseReceipts {
     Detail submit(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
         var input = PlanDraft.Submit.read(body);
         String id = receiptId.toString();
-        String request = input.requestId().toString();
         var contract = contracts.lockForReceiving(header(id).contractId(), true);
         var current = lockReceipt(id);
-        var replay = db.sql(HISTORY + " AND a.action = 'SUBMIT' AND a.actor_id = :actor AND a.request_id = :request")
-                .param("id", id).param("actor", actor).param("request", request).query(this::mapHistory).optional();
+        var replay = previousAction(id, "SUBMIT", actor, input.requestId());
         if (replay.isPresent()) {
             var saved = replay.get();
             if (saved.requestedVersion() != input.version()) {
-                throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "此请求号已用于另一到货批次版本");
+                throw requestConflict();
             }
             return detail(saved.snapshot());
         }
-        requireDraft(current, input.version());
+        requireState(current, Status.DRAFT, input.version());
         var data = snapshot(current);
-        var posting = validateSubmission(data.lines(), contracts.detail(contract));
+        boolean received = validateSubmission(data.lines());
+        var context = received ? reviewContext(data.lines(), contracts.detail(contract)) : null;
+        boolean pending = context != null && !context.overages().isEmpty();
+        Status posting = pending ? Status.PENDING_REVIEW : received ? Status.POSTED : Status.RETURNED;
+        var updated = changeStatus(current, posting, actor);
+        var result = new Snapshot(updated, data.lines(), pending ? context : null, null);
+        return recordAction(result, "SUBMIT", actor, input.requestId(), input.version());
+    }
+
+    @PostMapping(REVIEW_PATH)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail review(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
+        var input = ReviewInput.read(body);
+        String id = receiptId.toString();
+        var contract = contracts.lockForReceiving(header(id).contractId(), true);
+        var current = lockReceipt(id);
+        var replay = previousAction(id, "REVIEW", actor, input.requestId());
+        if (replay.isPresent()) {
+            var saved = replay.get();
+            if (saved.requestedVersion() != input.version() || saved.snapshot().reviewContext().contractVersion() != input.contractVersion()
+                    || !input.review().equals(saved.snapshot().review())) {
+                throw requestConflict();
+            }
+            return detail(saved.snapshot());
+        }
+        requireState(current, Status.PENDING_REVIEW, input.version());
+        if (contract.version() != input.contractVersion()) {
+            throw new ApiError(409, "PURCHASE_RECEIPT_CONTRACT_CHANGED", "合同到货累计已变化，请刷新后重新核对")
+                    .with("currentContractVersion", contract.version());
+        }
+        var data = snapshot(current);
+        var context = reviewContext(data.lines(), contracts.detail(contract));
+        Status next = input.review().decision() == Decision.ACCEPT ? Status.POSTED : Status.NEEDS_ACTION;
+        var updated = changeStatus(current, next, actor);
+        return recordAction(new Snapshot(updated, data.lines(), context, input.review()), "REVIEW", actor, input.requestId(), input.version());
+    }
+
+    private Header changeStatus(Header current, Status next, String actor) {
         db.sql("""
                 UPDATE purchase_receipt SET status = ?, version = version + 1, updated_by = ?, updated_at = UTC_TIMESTAMP(6)
                 WHERE id = ?
-                """).params(posting.name(), actor, id).update();
-        if (posting == Status.POSTED) {
+                """).params(next.name(), actor, current.receiptId()).update();
+        if (next == Status.POSTED) {
             db.sql("""
                     UPDATE purchase_contract SET version = version + 1, updated_by = ?, updated_at = UTC_TIMESTAMP(6)
                     WHERE id = ?
                     """).params(actor, current.contractId()).update();
         }
-        var result = snapshot(header(id));
+        return header(current.receiptId());
+    }
+
+    private Optional<History> previousAction(String id, String action, String actor, UUID requestId) {
+        return db.sql(HISTORY + " AND a.action = :action AND a.actor_id = :actor AND a.request_id = :request")
+                .param("id", id).param("action", action).param("actor", actor).param("request", requestId.toString())
+                .query(this::mapHistory).optional();
+    }
+
+    private Detail recordAction(Snapshot result, String action, String actor, UUID requestId, long requestedVersion) {
         db.sql("""
                 INSERT INTO purchase_receipt_action(receipt_id, action, actor_id, request_id, requested_version,
                     result_version, occurred_at, snapshot)
-                VALUES (?, 'SUBMIT', ?, ?, ?, ?, UTC_TIMESTAMP(6), ?)
-                """).params(id, actor, request, input.version(), result.receipt().version(), encode(result)).update();
+                VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6), ?)
+                """).params(result.receipt().receiptId(), action, actor, requestId.toString(), requestedVersion,
+                result.receipt().version(), encode(result)).update();
         return detail(result);
     }
 
-    private static Status validateSubmission(List<Line> lines, PurchaseContracts.Detail contract) {
-        var options = indexLines(contract);
+    private static boolean validateSubmission(List<Line> lines) {
         boolean hasReceipts = false;
         for (int i = 0; i < lines.size(); i++) {
             var line = lines.get(i);
@@ -199,26 +275,36 @@ class PurchaseReceipts {
             if (new BigDecimal(line.unallocatedQuantity()).signum() != 0) {
                 throw ApiError.field(field + "allocations", "分配合计必须等于本批接收量");
             }
-            var signed = options.get(line.contractLineId());
-            checkLimit(accepted, signed.acceptedQuantity(), signed.quantity(), field + "acceptedQuantity", "合同明细");
-            var shares = signed.allocations().stream().collect(Collectors.toMap(PurchaseContracts.Allocation::planLineId, Function.identity()));
-            for (int position = 0; position < line.allocations().size(); position++) {
-                var part = line.allocations().get(position);
-                var share = shares.get(part.planLineId());
-                checkLimit(new BigDecimal(part.quantity()), share.acceptedQuantity(), share.quantity(),
-                        field + "allocations[" + position + "].quantity", "计划签约分配");
-            }
             hasReceipts |= accepted.signum() > 0;
         }
-        return hasReceipts ? Status.POSTED : Status.RETURNED;
+        return hasReceipts;
     }
 
-    private static void checkLimit(BigDecimal requested, String accepted, String signed, String field, String label) {
+    private static ReviewContext reviewContext(List<Line> lines, PurchaseContracts.Detail contract) {
+        var options = indexLines(contract);
+        var overages = new ArrayList<Overage>();
+        for (var line : lines) {
+            var signed = options.get(line.contractLineId());
+            String unit = signed.product().specification().unit();
+            addOverage(overages, line.contractLineId(), null, unit, line.acceptedQuantity(), signed.acceptedQuantity(), signed.quantity());
+            var shares = signed.allocations().stream().collect(Collectors.toMap(PurchaseContracts.Allocation::planLineId, Function.identity()));
+            for (var part : line.allocations()) {
+                var share = shares.get(part.planLineId());
+                addOverage(overages, line.contractLineId(), part.planLineId(), unit, part.quantity(),
+                        share.acceptedQuantity(), share.quantity());
+            }
+        }
+        return new ReviewContext(contract.version(), overages);
+    }
+
+    private static void addOverage(List<Overage> overages, String lineId, String planLineId, String unit,
+                                   String proposed, String accepted, String signed) {
+        var requested = new BigDecimal(proposed);
         var limit = new BigDecimal(signed);
         var next = new BigDecimal(accepted).add(requested);
         if (requested.signum() > 0 && next.compareTo(limit) > 0) {
-            String message = label + "预计累计 " + quantity(next) + "，超出签约量 " + quantity(next.subtract(limit)) + "。本批仍为草稿";
-            throw new ApiError(409, "PURCHASE_RECEIPT_QUANTITY_CONFLICT", message).with("fields", Map.of(field, message));
+            overages.add(new Overage(lineId, planLineId, unit, signed, accepted, proposed,
+                    quantity(next), quantity(next.subtract(limit))));
         }
     }
 
@@ -281,7 +367,7 @@ class PurchaseReceipts {
                             row.getObject("accepted_coil_count", Integer.class), row.getString("return_reason"),
                             quantity(accepted.subtract(distributed)), parts);
                 }).list();
-        return new Snapshot(header, lines);
+        return new Snapshot(header, lines, null, null);
     }
 
     private Detail detail(Snapshot data) {
@@ -333,11 +419,15 @@ class PurchaseReceipts {
         return row.getObject(column, LocalDateTime.class).toInstant(ZoneOffset.UTC).toString();
     }
 
-    private static void requireDraft(Header receipt, long version) {
-        if (receipt.status() != Status.DRAFT || receipt.version() != version) {
+    private static void requireState(Header receipt, Status expected, long version) {
+        if (receipt.status() != expected || receipt.version() != version) {
             throw new ApiError(409, "PURCHASE_RECEIPT_STATE_CONFLICT", "到货批次状态或版本已变化，请刷新后核对")
                     .with("currentVersion", receipt.version()).with("currentStatus", receipt.status());
         }
+    }
+
+    private static ApiError requestConflict() {
+        return new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "此请求号已用于另一项到货操作");
     }
 
     private static ApiError duplicateDelivery() {

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { purchaseBuyer, purchaseReceiver } from '@/constants/access';
+import { receiptStatusLabels } from '@/constants/purchase';
 import {
   activatePurchaseContract, createPurchaseContract, fetchPurchaseContract, fetchPurchaseContracts, fetchPurchasePlan,
   fetchPurchasePlans, fetchSuppliers, updatePurchaseContract
@@ -514,6 +515,7 @@ onUnmounted(() => {
             <div class="grid gap-4px">
               <p v-for="progress in detail.receiptProgress" :key="progress.unit">
                 正式到货 {{ progress.acceptedQuantity }} / {{ progress.signedQuantity }} {{ progress.unit }} · 待到 {{ progress.outstandingQuantity }} {{ progress.unit }}
+                <span v-if="progress.excessQuantity !== '0.000'" class="font-600 text-warning"> · 超收 {{ progress.excessQuantity }} {{ progress.unit }}</span>
               </p>
             </div>
             <NSpace align="center">
@@ -547,7 +549,7 @@ onUnmounted(() => {
                 <RouterLink class="text-primary" :to="{ path: '/purchase-receipts', query: { contractId: detail.contractId, id: receipt.receiptId } }">
                   {{ receipt.deliveryNo }}
                 </RouterLink>
-                · {{ time.format(new Date(receipt.arrivedAt)) }} · {{ receipt.status === 'POSTED' ? '正式到货' : receipt.status === 'RETURNED' ? '已退回' : '草稿' }}
+                · {{ time.format(new Date(receipt.arrivedAt)) }} · {{ receiptStatusLabels[receipt.status] }}
               </li>
             </ul>
           </section>

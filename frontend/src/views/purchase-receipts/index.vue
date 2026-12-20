@@ -3,9 +3,10 @@ import { computed, h, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
-import { purchaseReceiver } from '@/constants/access';
-import { createReceipt, fetchPurchaseContract, fetchReceipt, fetchReceipts, submitReceipt, updateReceipt } from '@/service/api/purchase';
-import type { ContractDetail, ContractLine, ReceiptDetail, ReceiptFilters, ReceiptHeader, ReceiptInput, ReceiptStatus } from '@/service/api/purchase';
+import { purchaseBuyer, purchaseReceiver } from '@/constants/access';
+import { receiptStatusLabels as labels } from '@/constants/purchase';
+import { createReceipt, fetchPurchaseContract, fetchReceipt, fetchReceipts, reviewReceipt, submitReceipt, updateReceipt } from '@/service/api/purchase';
+import type { ContractDetail, ReceiptDecision, ReceiptDetail, ReceiptFilters, ReceiptHeader, ReceiptInput, ReceiptOverage, ReceiptReviewInput, ReceiptStatus } from '@/service/api/purchase';
 import { useAuthStore } from '@/store/modules/auth';
 
 type EditorLine = {
@@ -23,11 +24,11 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const canReceive = computed(() => auth.userInfo.roles.includes(purchaseReceiver));
+const canReview = computed(() => auth.userInfo.roles.includes(purchaseBuyer) && detail.value?.status === 'PENDING_REVIEW');
 const scope = computed(() => typeof route.query.contractId === 'string' ? route.query.contractId : undefined);
 const selectedId = computed(() => typeof route.query.id === 'string' ? route.query.id : undefined);
 const newReceipt = computed(() => route.query.new === '1' && Boolean(scope.value) && canReceive.value);
 const drawer = computed(() => route.path === path && Boolean(selectedId.value || newReceipt.value));
-const labels: Record<ReceiptStatus, string> = { DRAFT: '草稿', POSTED: '正式到货', RETURNED: '已退回' };
 const statuses = Object.entries(labels).map(([value, label]) => ({ value, label }));
 const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
 
@@ -45,9 +46,10 @@ let listRequest: AbortController | undefined;
 const detail = ref<ReceiptDetail>();
 const contract = ref<ContractDetail>();
 const opening = ref(false);
-const action = ref<'save' | 'submit'>();
+const action = ref<'save' | 'submit' | ReceiptDecision>();
 const problem = ref('');
 const notice = ref('');
+const reviewReason = ref('');
 const fields = ref<Record<string, string>>({});
 const stale = ref(false);
 const saved = ref('');
@@ -55,6 +57,7 @@ const form = ref({ deliveryNo: '', arrivedAt: '', lines: [] as EditorLine[] });
 let detailRequest: AbortController | undefined;
 let detailGeneration = 0;
 let submission: { id: string; version: number; requestId: string } | undefined;
+let reviewAttempt: (ReceiptReviewInput & { id: string }) | undefined;
 const editable = computed(() => canReceive.value && contract.value?.status === 'ACTIVE'
   && (newReceipt.value || detail.value?.status === 'DRAFT'));
 const dirty = computed(() => JSON.stringify(payload()) !== saved.value);
@@ -72,7 +75,8 @@ const columns: DataTableColumns<ReceiptHeader> = [
   { title: '供应商', key: 'supplierName', minWidth: 150 },
   { title: '到货时间', key: 'arrivedAt', width: 176, render: row => time.format(new Date(row.arrivedAt)) },
   { title: '状态', key: 'status', width: 105, render: row =>
-    h(NTag, { size: 'small', bordered: false, type: row.status === 'POSTED' ? 'success' : 'default' }, () => labels[row.status]) }
+    h(NTag, { size: 'small', bordered: false, type: row.status === 'POSTED' ? 'success'
+      : row.status === 'PENDING_REVIEW' ? 'warning' : row.status === 'NEEDS_ACTION' ? 'error' : 'default' }, () => labels[row.status]) }
 ];
 
 function lineName(id: string) {
@@ -81,6 +85,20 @@ function lineName(id: string) {
   const spec = line.product.specification;
   return [line.product.materialName, spec.materialCode, spec.grade, spec.widthMm && '宽 ' + spec.widthMm,
     spec.thicknessMm && '厚 ' + spec.thicknessMm].filter(Boolean).join(' · ');
+}
+
+function overageName(overage: ReceiptOverage) {
+  const line = lineName(overage.contractLineId);
+  if (!overage.planLineId) return line;
+  const part = detail.value?.lines.find(row => row.contractLineId === overage.contractLineId)
+    ?.allocations.find(row => row.planLineId === overage.planLineId);
+  return part ? part.planNumber + ' · 第 ' + part.planLinePosition + ' 行 · ' + part.department : line;
+}
+
+function historyLabel(entry: ReceiptDetail['history'][number]) {
+  const decision = entry.snapshot.review?.decision;
+  if (decision) return decision === 'ACCEPT' ? '采购确认入账' : '采购驳回';
+  return entry.snapshot.receipt.status === 'PENDING_REVIEW' ? '提交采购确认' : '提交到货';
 }
 
 function allocations(id: string) {
@@ -183,6 +201,8 @@ async function loadDetail(id: string | undefined, contractId: string | undefined
   opening.value = Boolean(id || contractId);
   action.value = undefined;
   submission = undefined;
+  reviewAttempt = undefined;
+  reviewReason.value = '';
   stale.value = false;
   problem.value = notice.value = '';
   fields.value = {};
@@ -271,7 +291,38 @@ async function submit() {
     return;
   }
   setDetail(result.data);
-  notice.value = result.data.status === 'POSTED' ? '已计入正式到货' : '已登记整批退回';
+  notice.value = result.data.status === 'PENDING_REVIEW' ? '整批已提交采购确认'
+    : result.data.status === 'POSTED' ? '已计入正式到货' : '已登记整批退回';
+  void loadList();
+}
+
+async function review(decision: ReceiptDecision) {
+  const receipt = detail.value;
+  const pending = receipt?.pendingReview;
+  const reason = reviewReason.value.trim();
+  if (!receipt || !pending || !canReview.value || !reason || stale.value || action.value) return;
+  const generation = detailGeneration;
+  if (!reviewAttempt || reviewAttempt.id !== receipt.receiptId || reviewAttempt.version !== receipt.version
+    || reviewAttempt.contractVersion !== pending.contractVersion || reviewAttempt.decision !== decision || reviewAttempt.reason !== reason) {
+    reviewAttempt = { id: receipt.receiptId, version: receipt.version, contractVersion: pending.contractVersion,
+      decision, reason, requestId: crypto.randomUUID() };
+  }
+  const { id, ...payload } = reviewAttempt;
+  action.value = decision;
+  notice.value = problem.value = '';
+  fields.value = {};
+  const result = await reviewReceipt(id, payload);
+  if (generation !== detailGeneration) return;
+  action.value = undefined;
+  if (result.error) {
+    const error = result.error.response?.data;
+    problem.value = error?.message || '审核结果未确认，可以重试。';
+    fields.value = error?.fields ?? {};
+    stale.value = error?.code === 'PURCHASE_RECEIPT_STATE_CONFLICT' || error?.code === 'PURCHASE_RECEIPT_CONTRACT_CHANGED';
+    return;
+  }
+  setDetail(result.data);
+  notice.value = decision === 'ACCEPT' ? '整批已计入正式到货' : '已驳回，整批待处理';
   void loadList();
 }
 
@@ -323,7 +374,7 @@ onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abo
       <NDrawerContent :title="title" :closable="!action">
         <NSpin v-if="opening" />
         <NAlert v-if="problem" type="error" role="alert" class="mb-12px">{{ problem }}</NAlert>
-        <NAlert v-if="notice" type="success" role="status" class="mb-12px">{{ notice }}</NAlert>
+        <NAlert v-if="notice" :type="detail?.status === 'PENDING_REVIEW' ? 'info' : 'success'" role="status" class="mb-12px">{{ notice }}</NAlert>
         <NDescriptions v-if="contract && !opening" :column="1" label-placement="left" bordered class="mb-16px">
           <NDescriptionsItem label="采购合同">
             <RouterLink class="text-primary" :to="{ path: '/purchase-contracts', query: { id: contract.contractId } }">{{ contract.number }}</RouterLink>
@@ -332,6 +383,32 @@ onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abo
           <NDescriptionsItem v-if="detail" label="状态">{{ labels[detail.status] }}</NDescriptionsItem>
           <NDescriptionsItem v-if="detail && !editable" label="到货时间">{{ time.format(new Date(detail.arrivedAt)) }}</NDescriptionsItem>
         </NDescriptions>
+        <section v-if="detail?.pendingReview && !opening" class="mb-16px" aria-label="超量核对">
+          <h3 class="mb-8px font-600">超量核对</h3>
+          <p class="mb-8px text-13px">采购确认前，整批接收量暂未计入正式到货。</p>
+          <div v-if="detail.pendingReview.overages.length" class="overflow-x-auto">
+            <NTable size="small" :single-line="false" class="min-w-610px">
+              <thead><tr>
+                <th scope="col">超量位置</th><th scope="col">签约</th><th scope="col">已收</th>
+                <th scope="col">本批拟收</th><th scope="col">预计累计</th><th scope="col">超量</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="row in detail.pendingReview.overages" :key="row.contractLineId + ':' + (row.planLineId ?? '')">
+                  <th scope="row">
+                    <span>{{ row.planLineId ? '计划分配' : '合同明细' }}</span>
+                    <div class="text-13px">{{ overageName(row) }}</div>
+                  </th>
+                  <td>{{ row.signedQuantity }} {{ row.unit }}</td>
+                  <td>{{ row.acceptedQuantity }} {{ row.unit }}</td>
+                  <td>{{ row.proposedQuantity }} {{ row.unit }}</td>
+                  <td>{{ row.projectedQuantity }} {{ row.unit }}</td>
+                  <td class="font-600 text-warning">{{ row.excessQuantity }} {{ row.unit }}</td>
+                </tr>
+              </tbody>
+            </NTable>
+          </div>
+          <p v-else>按当前累计已无超量，仍需处理这条待确认记录。</p>
+        </section>
 
         <NForm v-if="editable && !opening" id="receipt-form" :disabled="Boolean(action)" @submit.prevent="save">
           <div class="grid gap-x-16px sm:grid-cols-2">
@@ -390,7 +467,7 @@ onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abo
 
         <template v-else-if="detail && !opening">
           <NCard v-for="line in detail.lines" :key="line.contractLineId" size="small" class="mb-12px" :title="lineName(line.contractLineId)">
-            <p>过磅 {{ line.weighedQuantity }} · 接收 {{ line.acceptedQuantity }} · 退回 {{ line.returnedQuantity }} {{ unit(line.contractLineId) }}</p>
+            <p>过磅 {{ line.weighedQuantity }} · {{ detail.status === 'PENDING_REVIEW' || detail.status === 'NEEDS_ACTION' ? '拟接收' : '接收' }} {{ line.acceptedQuantity }} · 退回 {{ line.returnedQuantity }} {{ unit(line.contractLineId) }}</p>
             <p v-if="line.acceptedCoilCount !== null && line.acceptedCoilCount !== undefined" class="mt-6px">实收 {{ line.acceptedCoilCount }} 卷</p>
             <p v-if="line.returnReason" class="mt-6px">退回原因 {{ line.returnReason }}</p>
             <p v-if="detail.status === 'DRAFT'" class="mt-6px">接收与分配差额 {{ line.unallocatedQuantity }} {{ unit(line.contractLineId) }}</p>
@@ -406,10 +483,16 @@ onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abo
           <h3 class="mb-8px font-600">提交历史</h3>
           <ul class="grid gap-6px">
             <li v-for="entry in detail.history" :key="entry.resultVersion">
-              {{ entry.actorName ?? entry.actorId }} · {{ time.format(new Date(entry.occurredAt)) }} · 提交到货
+              {{ entry.actorName ?? entry.actorId }} · {{ time.format(new Date(entry.occurredAt)) }} · {{ historyLabel(entry) }}
+              <p v-if="entry.snapshot.review?.reason">{{ entry.snapshot.review.reason }}</p>
             </li>
           </ul>
         </section>
+        <NFormItem v-if="canReview && !opening" class="mt-16px" label="采购意见" label-for="receipt-review-reason" required
+          :feedback="fields.reason" :validation-status="fields.reason ? 'error' : undefined">
+          <NInput v-model:value="reviewReason" type="textarea" :rows="2" :maxlength="200" :disabled="Boolean(action)"
+            :input-props="{ id: 'receipt-review-reason' }" />
+        </NFormItem>
         <template #footer>
           <NSpace>
             <NButton :disabled="Boolean(action)" @click="close">关闭</NButton>
@@ -419,8 +502,22 @@ onUnmounted(() => { detailGeneration++; detailRequest?.abort(); listRequest?.abo
               <template #trigger>
                 <NButton type="primary" :loading="action === 'submit'" :disabled="dirty || Boolean(action) || stale">提交到货</NButton>
               </template>
-              提交后，符合签约余量的接收量将计入合同和采购计划。
+              符合签约余量时整批入账。任一明细或计划分配超量时，整批交采购确认。
             </NPopconfirm>
+            <template v-if="canReview && !opening">
+              <NPopconfirm positive-text="确认驳回" negative-text="取消" @positive-click="review('REJECT')">
+                <template #trigger>
+                  <NButton type="error" secondary :loading="action === 'REJECT'" :disabled="!reviewReason.trim() || Boolean(action) || stale">驳回批次</NButton>
+                </template>
+                整批将转为待处理，正式累计保持原值。
+              </NPopconfirm>
+              <NPopconfirm positive-text="确认入账" negative-text="取消" @positive-click="review('ACCEPT')">
+                <template #trigger>
+                  <NButton type="primary" :loading="action === 'ACCEPT'" :disabled="!reviewReason.trim() || Boolean(action) || stale">整批确认入账</NButton>
+                </template>
+                将本批接收量和实际分配计入正式到货。
+              </NPopconfirm>
+            </template>
           </NSpace>
         </template>
       </NDrawerContent>
