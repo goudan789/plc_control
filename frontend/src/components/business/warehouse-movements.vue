@@ -40,9 +40,12 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
               <span v-else-if="movement.openingId">期初 · {{ movement.sourceNote }}</span>
               <span v-else>{{ movement.deliveryNo ?? '—' }}</span>
             </template>
-            <RouterLink v-else-if="inspectSource && movement.countNumber" class="text-primary" :to="{ path: '/warehouse-counts', query: { id: movement.sourceId } }">
-              {{ movement.countNumber }}
-            </RouterLink>
+            <template v-else-if="movement.countNumber">
+              <RouterLink v-if="inspectSource" class="text-primary" :to="{ path: '/warehouse-counts', query: { id: movement.sourceId } }">
+                {{ movement.countNumber }}
+              </RouterLink>
+              <span v-else>{{ movement.countNumber }}</span>
+            </template>
             <NButton v-else-if="inspectSource && movement.receiptId" text type="primary" @click="emit('receipt', movement.receiptId)">
               {{ movement.deliveryNo }}
             </NButton>
@@ -50,7 +53,7 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
               期初 · {{ movement.openingId.slice(0, 8).toUpperCase() }}
             </NButton>
             <span v-else-if="movement.openingId">期初 · {{ movement.sourceNote }}</span>
-            <template v-else>{{ movement.countNumber ?? movement.deliveryNo ?? '—' }}</template>
+            <template v-else>{{ movement.deliveryNo ?? '—' }}</template>
           </td>
           <td class="whitespace-nowrap">{{ movement.locationCode }} · {{ movement.locationName }}</td>
           <td class="whitespace-nowrap">{{ movement.quantity }} {{ movement.specification.unit }}</td>

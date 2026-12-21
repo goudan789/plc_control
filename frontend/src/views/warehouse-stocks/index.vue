@@ -232,7 +232,8 @@ onMounted(async () => {
       <NPagination v-model:page="page" :item-count="total" :page-size="size" />
     </div>
   </NCard>
-  <NDrawer :show="Boolean(selected)" width="min(900px, 100vw)" @update:show="show => { if (!show) selected = undefined; }">
+  <NDrawer :show="Boolean(selected) && !openingShown" width="min(900px, 100vw)"
+    @update:show="show => { if (!show) selected = undefined; }">
     <NDrawerContent title="库存流水" closable>
       <p v-if="selected">
         {{ selected.deliveryNo ?? selected.countNumber ?? '期初库存' }} · 批次 {{ selected.batchId }} · {{ selected.locationCode }}

@@ -1,6 +1,7 @@
 package com.plccontrol;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -11,6 +12,9 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.List;
@@ -32,14 +36,21 @@ class WarehouseOpeningApiTest {
     private static final String OPENINGS = "/warehouse/opening-stocks";
     @Autowired TestRestTemplate client;
     @Autowired JdbcClient db;
+    @Autowired WarehouseLedger ledger;
+    @Autowired WarehouseTransfers transfers;
+    @Autowired ObjectMapper json;
+    @Autowired PlatformTransactionManager transactionManager;
     private String keeper;
+    private String keeperId;
 
     @BeforeEach
     void startWithAnEmptyLedger() {
         assertThat(db.sql("SELECT DATABASE()").query(String.class).single()).isEqualTo("plc_control_opening_test");
         db.sql("DELETE FROM warehouse_count_adjustment").update();
         db.sql("DELETE FROM warehouse_stock_movement").update();
-        keeper = login("keeper");
+        var session = api(POST, "/auth/login", null, Map.of("username", "keeper", "password", "integration-password"), 200);
+        keeper = session.path("accessToken").asText();
+        keeperId = session.path("userId").asText();
     }
 
     @Test
@@ -136,6 +147,52 @@ class WarehouseOpeningApiTest {
         String unused = openingPath(opening(bin, "INBOUND-WAIT-" + UUID.randomUUID()));
         raceWithFirstDayPosting(racePath, receipt, action(1), 200);
         assertClosed(unused, bin);
+    }
+
+    @Test
+    void openingConfirmationAlreadyWaitingForTheLockRechecksTheNewDailyPosting() throws Exception {
+        String from = location();
+        String to = location();
+        String base = openingPath(opening(from, "FIRST-" + UUID.randomUUID()));
+        var posted = api(POST, base + "/confirm", keeper, action(1), 200);
+        String pending = openingPath(opening(to, "WAITING-" + UUID.randomUUID()));
+        var transfer = Map.of("batchId", posted.at("/opening/batchId").asText(), "fromLocationId", from, "toLocationId", to,
+                "quantity", "1", "requestId", UUID.randomUUID());
+        var tx = new TransactionTemplate(transactionManager);
+        tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var waiting = tx.execute(status -> {
+                ledger.lock();
+                var confirmation = pool.submit(() -> exchange(POST, pending + "/confirm", keeper, action(1)));
+                awaitOpeningLockWait();
+                transfers.create(keeperId, json.valueToTree(transfer));
+                return confirmation;
+            });
+            var blocked = waiting.get(10, TimeUnit.SECONDS);
+            assertThat(blocked.getStatusCode().value()).isEqualTo(409);
+            assertThat(blocked.getBody().path("code").asText()).isEqualTo("OPENING_STOCK_CLOSED");
+            assertThat(api(GET, pending, keeper, null, 200).path("movements").size()).isZero();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private void awaitOpeningLockWait() {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            if (db.sql("""
+                    SELECT EXISTS(SELECT 1 FROM information_schema.PROCESSLIST
+                        WHERE DB = DATABASE() AND ID <> CONNECTION_ID() AND INFO LIKE 'SELECT id FROM warehouse%FOR UPDATE')
+                    """).query(Boolean.class).single()) return;
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("Interrupted while waiting for opening confirmation", error);
+            }
+        }
+        throw new AssertionError("Opening confirmation did not reach the held warehouse lock");
     }
 
     private void assertClosed(String draft, String bin) {

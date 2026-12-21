@@ -36,7 +36,7 @@ function selectOpening(id?: string) {
 
 watch([() => props.show, () => props.openingId], ([show, id]) => {
   if (!show) return;
-  accepting.value = undefined;
+  if (accepting.value !== false) accepting.value = undefined;
   page.value = 1;
   selectOpening(id);
 });
@@ -52,7 +52,7 @@ watch([() => props.show, page, refresh], async ([show, currentPage], _previous, 
   if (result.data) {
     rows.value = result.data.items;
     total.value = result.data.total;
-    accepting.value = result.data.acceptingOpeningStock;
+    if (accepting.value !== false) accepting.value = result.data.acceptingOpeningStock;
   } else {
     listError.value = '读取期初库存失败。';
   }
