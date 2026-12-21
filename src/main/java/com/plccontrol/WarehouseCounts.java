@@ -78,7 +78,8 @@ class WarehouseCounts {
     private record NoteInput(String receiptId, String contractLineId, BigDecimal quantity, String note) {
         ReceiptLineKey key() { return new ReceiptLineKey(receiptId, contractLineId); }
     }
-    private record ExtraInput(MaterialSpecification specification, BigDecimal actualQuantity, String reason) {}
+    private record ExtraInput(MaterialSpecification specification, @JsonInclude(JsonInclude.Include.NON_NULL) UUID specificationId,
+                              BigDecimal actualQuantity, String reason) {}
     private record SaveInput(long version, String requestId, List<LineInput> countedLines, List<NoteInput> pendingReceiptNotes,
                              @JsonInclude(JsonInclude.Include.NON_NULL) List<ExtraInput> extraLines) {
         static SaveInput read(JsonNode body) {
@@ -327,11 +328,17 @@ class WarehouseCounts {
         db.sql("DELETE FROM warehouse_count_extra WHERE count_id = ?").param(countId).update();
         for (int index = 0; index < items.size(); index++) {
             var item = items.get(index);
+            var spec = item.specification();
+            if (item.specificationId() != null) {
+                var registered = ledger.registeredSpecification(item.specificationId());
+                if (registered.isEmpty()) throw ApiError.field("extraLines[" + index + "].specificationId", "找不到已登记的物料规格");
+                spec = registered.get();
+            }
             db.sql("""
                     INSERT INTO warehouse_count_extra(id, count_id, position, material_name, specification, actual_quantity, reason)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """).params(UUID.randomUUID().toString(), countId, index, item.specification().materialName(),
-                    ledger.specificationJson(item.specification()), item.actualQuantity(), item.reason()).update();
+                    """).params(UUID.randomUUID().toString(), countId, index, spec.materialName(),
+                    ledger.specificationJson(spec), item.actualQuantity(), item.reason()).update();
         }
     }
 
@@ -379,8 +386,13 @@ class WarehouseCounts {
         for (int index = 0; index < rows.size(); index++) {
             var row = rows.get(index);
             String prefix = "extraLines[" + index + "].";
-            PlanDraft.requireObject(row, Set.of("specification", "actualQuantity", "reason"), prefix);
-            result.add(new ExtraInput(readSpecification(row.path("specification"), prefix + "specification."),
+            PlanDraft.requireObject(row, Set.of("specification", "specificationId", "actualQuantity", "reason"), prefix);
+            var specificationId = PlanDraft.readId(row, "specificationId", prefix, false);
+            var specification = row.path("specification");
+            if (specificationId != null && !specification.isMissingNode() && !specification.isNull()) {
+                throw ApiError.field(prefix + "specificationId", "请选择已有规格或填写新规格");
+            }
+            result.add(new ExtraInput(specificationId == null ? readSpecification(specification, prefix + "specification.") : null, specificationId,
                     PlanDraft.decimal(row, "actualQuantity", prefix, true, true).setScale(3),
                     PlanDraft.text(row, "reason", prefix, 200, true)));
         }

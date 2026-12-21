@@ -59,6 +59,7 @@ class WarehouseLedger {
     record Location(String locationId, String code, String name, long version, boolean frozen) {}
     record Filters(String materialCode, String unit, String locationId, String batchId, String deliveryNo, String specificationKey) {}
     record Page<T>(List<T> items, int page, int size, long total) {}
+    record RegisteredSpecification(String specificationId, MaterialSpecification specification) {}
     record MaterialSpecification(String materialName, String materialCode, String material, String grade, String unit,
                                  String widthMm, String thicknessMm, String widthToleranceMm, String thicknessToleranceMm) {
         MaterialSpecification(String name, ContractAllocations.Specification identity) {
@@ -251,6 +252,28 @@ class WarehouseLedger {
 
     MaterialSpecification specification(ResultSet row, String column) throws SQLException {
         return new MaterialSpecification(row.getString("material_name"), read(row.getString(column), ContractAllocations.Specification.class));
+    }
+
+    Page<RegisteredSpecification> registeredSpecifications(String keyword, String unit, int page, int size) {
+        String candidates = """
+                SELECT MIN(b.id) AS specification_id FROM warehouse_batch b
+                WHERE (:keyword IS NULL OR LOCATE(:keyword, b.material_name) > 0
+                    OR LOCATE(:keyword, b.specification->>'$.materialCode') > 0)
+                    AND (:unit IS NULL OR (b.specification->>'$.unit') COLLATE utf8mb4_bin = :unit)
+                GROUP BY
+                """ + " " + SPEC_KEY;
+        long total = db.sql("SELECT COUNT(*) FROM (" + candidates + ") candidates")
+                .param("keyword", keyword).param("unit", unit).query(Long.class).single();
+        var items = paginate(db.sql("SELECT b.id, b.material_name, b.specification FROM (" + candidates + ") candidates"
+                + " JOIN warehouse_batch b ON b.id = candidates.specification_id ORDER BY b.material_name, b.id")
+                .param("keyword", keyword).param("unit", unit), page, size)
+                .query((row, index) -> new RegisteredSpecification(row.getString("id"), specification(row, "specification"))).list();
+        return new Page<>(items, page, size, total);
+    }
+
+    Optional<MaterialSpecification> registeredSpecification(UUID id) {
+        return db.sql("SELECT material_name, specification FROM warehouse_batch WHERE id = ?").param(id.toString())
+                .query((row, index) -> specification(row, "specification")).optional();
     }
 
     String specificationJson(MaterialSpecification specification) {

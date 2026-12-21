@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"workshop.initial-password=integration-password", "workshop.scan.enabled=false",
+        properties = {"workshop.initial-password=integration-password", "workshop.count-reviewer-initial-password=integration-password", "workshop.scan.enabled=false",
                 "spring.datasource.url=jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/plc_control_test?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"})
 @org.springframework.context.annotation.Import(HostApiTest.TimeConfig.class)
 class HostApiTest {
@@ -2424,8 +2424,13 @@ class HostApiTest {
         var next = request(HttpMethod.POST, "/warehouse/counts", keeper,
                 Map.of("locationId", bin.path("locationId").asText(), "requestId", UUID.randomUUID()), 201);
         assertThat(next.path("lines").findValuesAsText("bookQuantity")).containsExactlyInAnyOrder("19.800", "0.400");
-        request(HttpMethod.POST, "/warehouse/counts/" + next.at("/count/countId").asText() + "/cancel", keeper,
-                closeAction(1, "结束复盘验收"), 200);
+        var registered = request(HttpMethod.GET, "/warehouse/material-specs?keyword=GAIN-COLD&unit=T", keeper, null, 200);
+        String nextPath = "/warehouse/counts/" + next.at("/count/countId").asText();
+        var nextDraft = request(HttpMethod.PUT, nextPath, keeper, Map.of("version", 1, "requestId", UUID.randomUUID(),
+                "extraLines", List.of(Map.of("specificationId", registered.at("/items/0/specificationId").asText(),
+                        "actualQuantity", "1.1", "reason", "同规格账外实物"))), 200);
+        assertThat(nextDraft.at("/extraLines/0/specification")).isEqualTo(approved.at("/extraLines/0/specification"));
+        request(HttpMethod.POST, nextPath + "/cancel", keeper, closeAction(2, "结束复盘验收"), 200);
     }
 
     @Test

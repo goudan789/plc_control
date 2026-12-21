@@ -37,6 +37,7 @@ class Access {
     ApplicationRunner bootstrapUsers(@Value("${workshop.initial-password}") String password,
                                      @Value("${workshop.purchase-initial-password}") String purchasePassword,
                                      @Value("${workshop.warehouse-initial-password}") String warehousePassword,
+                                     @Value("${workshop.count-reviewer-initial-password}") String countReviewerPassword,
                                      TransactionTemplate tx) {
         return args -> tx.executeWithoutResult(status -> {
             Set<String> existing = db.sql("SELECT username FROM workshop_user").query(String.class).set();
@@ -49,8 +50,11 @@ class Access {
                         existing, purchasePassword, "WORKSHOP_PURCHASE_INITIAL_PASSWORD");
             }
             if (!warehousePassword.isBlank()) {
-                seedUsers(Map.of("keeper", WAREHOUSE_KEEPER, "count-reviewer", WAREHOUSE_COUNT_REVIEWER),
-                        existing, warehousePassword, "WORKSHOP_WAREHOUSE_INITIAL_PASSWORD");
+                seedUsers(Map.of("keeper", WAREHOUSE_KEEPER), existing, warehousePassword, "WORKSHOP_WAREHOUSE_INITIAL_PASSWORD");
+            }
+            if (!countReviewerPassword.isBlank()) {
+                seedUsers(Map.of("count-reviewer", WAREHOUSE_COUNT_REVIEWER), existing, countReviewerPassword,
+                        "WORKSHOP_COUNT_REVIEWER_INITIAL_PASSWORD");
             }
         });
     }

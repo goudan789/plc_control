@@ -81,6 +81,14 @@ class WarehouseStocks {
         });
     }
 
+    @GetMapping("/material-specs")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Page<RegisteredSpecification> materialSpecs(@RequestParam(required = false) String keyword, @RequestParam(required = false) String unit,
+                                                @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
+        validatePage(page, size);
+        return ledger.registeredSpecifications(filterText("keyword", keyword, 120), filterText("unit", unit, 20), page, size);
+    }
+
     @GetMapping("/stocks/summary")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Page<StockSummary> summaries(@RequestParam(required = false) String materialCode, @RequestParam(required = false) String unit,

@@ -197,9 +197,13 @@ export interface PendingReceiptNote extends PendingReceiptNoteInput {
 
 export interface CountExtraInput {
   specification: MaterialSpecification;
+  specificationId?: string;
   actualQuantity: string;
   reason: string;
 }
+
+type CountExtraPayload = Pick<CountExtraInput, 'actualQuantity' | 'reason'> &
+  ({ specification: MaterialSpecification } | { specificationId: string });
 
 export interface CountExtraLine extends CountExtraInput {
   extraLineId: string;
@@ -303,7 +307,7 @@ export function startCount(data: { locationId: string; note: string; requestId: 
 
 export function saveCount(id: string, data: {
   version: number; requestId: string; countedLines: CountLineInput[]; pendingReceiptNotes?: PendingReceiptNoteInput[];
-  extraLines?: CountExtraInput[];
+  extraLines?: CountExtraPayload[];
 }) {
   return request<CountDetail>({ url: counts + '/' + id, method: 'put', data });
 }
@@ -318,4 +322,10 @@ export function cancelCount(id: string, data: { version: number; requestId: stri
 
 export function reviewCount(id: string, data: { version: number; requestId: string; decision: CountDecision; reason: string }) {
   return request<CountDetail>({ url: counts + '/' + id + '/review', method: 'post', data });
+}
+
+export function fetchRegisteredSpecifications(keyword: string, signal: AbortSignal) {
+  return request<WarehousePage<{ specificationId: string; specification: MaterialSpecification }>>({
+    url: prefix + '/material-specs', params: { keyword, size: 20 }, signal
+  });
 }

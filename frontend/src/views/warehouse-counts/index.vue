@@ -61,6 +61,7 @@ const cancelOpen = ref(false);
 const cancelReason = ref('');
 const cancelError = ref('');
 const reviewDecision = ref<CountDecision>();
+const reviewTarget = ref<{ countId: string; version: number }>();
 const reviewReason = ref('');
 const reviewError = ref('');
 
@@ -85,7 +86,9 @@ const changedLines = computed<CountLineInput[]>(() => {
   });
 });
 const notesChanged = computed(() => JSON.stringify(notes.value) !== JSON.stringify(detail.value?.pendingReceiptNotes ?? []));
-const extraPayload = computed(() => extraDraft.value.map(({ specification, actualQuantity, reason }) => ({ specification, actualQuantity, reason })));
+const extraPayload = computed(() => extraDraft.value.map(({ specificationId, specification, actualQuantity, reason }) => ({
+  ...(specificationId ? { specificationId } : { specification }), actualQuantity, reason
+})));
 const extrasChanged = computed(() => JSON.stringify(extraPayload.value) !== JSON.stringify(
   detail.value?.extraLines.map(({ specification, actualQuantity, reason }) => ({ specification, actualQuantity, reason })) ?? []));
 const dirty = computed(() => changedLines.value.length > 0 || notesChanged.value || extrasChanged.value);
@@ -255,6 +258,9 @@ function addExtra(line: CountExtraInput) {
 }
 
 function openReview(decision: CountDecision) {
+  const count = detail.value?.count;
+  if (count?.status !== 'PENDING_REVIEW' || !canReview.value || submittedByMe.value) return;
+  reviewTarget.value = { countId: count.countId, version: count.version };
   reviewReason.value = '';
   reviewError.value = '';
   reviewDecision.value = decision;
@@ -262,20 +268,26 @@ function openReview(decision: CountDecision) {
 
 async function confirmReview() {
   const current = detail.value?.count;
+  const target = reviewTarget.value;
   const decision = reviewDecision.value;
   const reason = reviewReason.value.trim();
-  if (!current || !decision || finishing.value || submittedByMe.value || (decision === 'REJECT' && !reason)) return;
-  const payload = { version: current.version, decision, reason };
+  if (!target || !decision || finishing.value || submittedByMe.value || (decision === 'REJECT' && !reason)) return;
+  if (current?.countId !== target.countId || current.version !== target.version) {
+    reviewError.value = '当前盘点单已切换或更新，请重新打开审核。';
+    return;
+  }
+  const payload = { version: target.version, decision, reason };
   finishing.value = true;
   reviewError.value = '';
-  const result = await reviewCount(current.countId, { ...payload, requestId: ids.for(current.countId + '/review', payload) });
+  const result = await reviewCount(target.countId, { ...payload, requestId: ids.for(target.countId + '/review', payload) });
   finishing.value = false;
   if (!result.data) {
     reviewError.value = result.error?.response?.data?.message || '审核未提交，请重试。';
     return;
   }
   reviewDecision.value = undefined;
-  applyDetail(result.data);
+  reviewTarget.value = undefined;
+  if (activeId.value === target.countId) applyDetail(result.data);
   ids.clear();
   refresh.value++;
   void loadLocations();
