@@ -2674,6 +2674,117 @@ class HostApiTest {
                 .containsExactlyInAnyOrder("5.000", "4.000");
     }
 
+    @Test
+    void warehouseTransferPostsPairedMovementsAndCanBeTracedFromBothBins() {
+        var keeper = login("keeper");
+        var from = warehouseLocation(keeper, "TRANSFER-A01");
+        var to = warehouseLocation(keeper, "TRANSFER-A02");
+        var receipt = warehouseCountReceipt("15");
+        String deliveryNo = receipt.path("deliveryNo").asText();
+        var inbound = request(HttpMethod.POST, warehouseInboundPath(keeper, receipt, from, "12") + "/confirm",
+                keeper, receiptAction(1), 200);
+        request(HttpMethod.POST, warehouseInboundPath(keeper, receipt, to, "3") + "/confirm", keeper, receiptAction(1), 200);
+        String batchId = inbound.at("/movements/0/batchId").asText();
+        var body = warehouseTransferInput(batchId, from, to, "5");
+        body.put("note", "移到靠线库位");
+        var transfer = request(HttpMethod.POST, "/warehouse/transfers", keeper, body, 201);
+        String transferId = transfer.path("transferId").asText();
+        assertThat(transferId).isNotBlank();
+        assertThat(transfer.path("note").asText()).isEqualTo("移到靠线库位");
+        assertThat(transfer.path("quantity").asText()).isEqualTo("5.000");
+        assertThat(transfer.path("targetBalance").asText()).isEqualTo("8.000");
+        assertThat(transfer.path("movements").findValuesAsText("quantity")).containsExactly("-5.000", "5.000");
+        assertThat(transfer.path("movements").findValuesAsText("actorName")).containsExactly("keeper", "keeper");
+        assertThat(transfer.path("movements").findValuesAsText("deliveryNo")).containsExactly(deliveryNo, deliveryNo);
+        assertThat(request(HttpMethod.POST, "/warehouse/transfers", keeper, body, 201)).isEqualTo(transfer);
+        body.put("quantity", "4");
+        assertThat(request(HttpMethod.POST, "/warehouse/transfers", keeper, body, 409).path("code").asText())
+                .isEqualTo("REQUEST_ID_CONFLICT");
+        for (var location : List.of(from, to)) {
+            String locationId = location.path("locationId").asText();
+            var movement = request(HttpMethod.GET, "/warehouse/stock-movements?sourceType=TRANSFER&batchId=" + batchId
+                    + "&locationId=" + locationId, keeper, null, 200);
+            assertThat(movement.path("total").asInt()).isEqualTo(1);
+            assertThat(movement.at("/items/0/sourceId").asText()).isEqualTo(transferId);
+            assertThat(request(HttpMethod.GET, "/warehouse/transfers/" + movement.at("/items/0/sourceId").asText(),
+                    keeper, null, 200)).isEqualTo(transfer);
+            var stock = request(HttpMethod.GET, "/warehouse/stocks/details?batchId=" + batchId + "&locationId=" + locationId,
+                    keeper, null, 200);
+            assertThat(stock.at("/items/0/onHandQuantity").asText()).isEqualTo(location.equals(from) ? "7.000" : "8.000");
+            assertThat(stock.at("/items/0/deliveryNo").asText()).isEqualTo(deliveryNo);
+        }
+        var summary = request(HttpMethod.GET, "/warehouse/stocks/summary?deliveryNo=" + deliveryNo, keeper, null, 200);
+        assertThat(summary.at("/items/0/onHandQuantity").asText()).isEqualTo("15.000");
+    }
+
+    @Test
+    void warehouseTransferRejectsInvalidOrFrozenBinsAndKeepsBothBalances() {
+        var keeper = login("keeper");
+        var from = warehouseLocation(keeper, "TRANSFER-CHECK-FROM");
+        var to = warehouseLocation(keeper, "TRANSFER-CHECK-TO");
+        var receipt = warehouseCountReceipt("15");
+        var inbound = request(HttpMethod.POST, warehouseInboundPath(keeper, receipt, from, "12") + "/confirm",
+                keeper, receiptAction(1), 200);
+        request(HttpMethod.POST, warehouseInboundPath(keeper, receipt, to, "3") + "/confirm", keeper, receiptAction(1), 200);
+        String batchId = inbound.at("/movements/0/batchId").asText();
+        String path = "/warehouse/transfers";
+        var body = warehouseTransferInput(batchId, from, to, "5");
+        request(HttpMethod.POST, path, login("buyer"), body, 403);
+        request(HttpMethod.POST, path, login("count-reviewer"), body, 403);
+        request(HttpMethod.POST, path, keeper, warehouseTransferInput(batchId, from, from, "5"), 400);
+        var shortage = request(HttpMethod.POST, path, keeper, warehouseTransferInput(batchId, from, to, "13"), 409);
+        assertThat(shortage.path("code").asText()).isEqualTo("TRANSFER_INSUFFICIENT_STOCK");
+        assertThat(shortage.path("remainingQuantity").asText()).isEqualTo("12.000");
+        for (var location : List.of(from, to)) {
+            String binId = location.path("locationId").asText();
+            var count = request(HttpMethod.POST, "/warehouse/counts", keeper,
+                    Map.of("locationId", binId, "requestId", UUID.randomUUID()), 201);
+            var frozen = request(HttpMethod.POST, path, keeper, body, 409);
+            assertThat(frozen.path("code").asText()).isEqualTo("LOCATION_FROZEN");
+            assertThat(frozen.path("locationId").asText()).isEqualTo(binId);
+            request(HttpMethod.POST, "/warehouse/counts/" + count.at("/count/countId").asText() + "/cancel", keeper,
+                    closeAction(1, "完成冻结验收"), 200);
+            var stock = request(HttpMethod.GET, "/warehouse/stocks/details?batchId=" + batchId + "&locationId=" + binId,
+                    keeper, null, 200);
+            assertThat(stock.at("/items/0/onHandQuantity").asText()).isEqualTo(location.equals(from) ? "12.000" : "3.000");
+        }
+        var changes = request(HttpMethod.GET, "/warehouse/stock-movements?batchId=" + batchId, keeper, null, 200);
+        assertThat(changes.path("items").findValuesAsText("sourceType")).containsExactly("PURCHASE_INBOUND", "PURCHASE_INBOUND");
+    }
+
+    @Test
+    void warehouseTransferSerializesCompetingRequestsForTheSameStock() throws Exception {
+        var keeper = login("keeper");
+        var from = warehouseLocation(keeper, "TRANSFER-RACE-FROM");
+        var firstTarget = warehouseLocation(keeper, "TRANSFER-RACE-FIRST");
+        var secondTarget = warehouseLocation(keeper, "TRANSFER-RACE-SECOND");
+        var receipt = warehouseCountReceipt("12");
+        var inbound = request(HttpMethod.POST, warehouseInboundPath(keeper, receipt, from, "12") + "/confirm",
+                keeper, receiptAction(1), 200);
+        String batchId = inbound.at("/movements/0/batchId").asText();
+        String path = client.getRootUri() + "/api/v1/warehouse/transfers";
+        var barrier = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> postTogether(path, keeper, warehouseTransferInput(batchId, from, firstTarget, "8"), barrier));
+            var second = pool.submit(() -> postTogether(path, keeper, warehouseTransferInput(batchId, from, secondTarget, "8"), barrier));
+            assertThat(List.of(first.get(10, TimeUnit.SECONDS).getStatusCode().value(),
+                    second.get(10, TimeUnit.SECONDS).getStatusCode().value())).containsExactlyInAnyOrder(201, 409);
+        } finally {
+            pool.shutdownNow();
+        }
+        var stock = request(HttpMethod.GET, "/warehouse/stocks/details?batchId=" + batchId, keeper, null, 200);
+        assertThat(stock.path("items").findValuesAsText("onHandQuantity")).containsExactlyInAnyOrder("4.000", "8.000");
+        var changes = request(HttpMethod.GET, "/warehouse/stock-movements?sourceType=TRANSFER&batchId=" + batchId, keeper, null, 200);
+        assertThat(changes.path("items").findValuesAsText("quantity")).containsExactlyInAnyOrder("-8.000", "8.000");
+        assertThat(changes.path("items").findValuesAsText("sourceId").stream().distinct()).hasSize(1);
+    }
+
+    private Map<String, Object> warehouseTransferInput(String batchId, JsonNode from, JsonNode to, String quantity) {
+        return new java.util.HashMap<>(Map.of("batchId", batchId, "fromLocationId", from.path("locationId").asText(),
+                "toLocationId", to.path("locationId").asText(), "quantity", quantity, "requestId", UUID.randomUUID()));
+    }
+
     private Map<String, String> countLine(JsonNode line) {
         return Map.of("countLineId", line.path("countLineId").asText(), "actualQuantity", line.path("bookQuantity").asText());
     }

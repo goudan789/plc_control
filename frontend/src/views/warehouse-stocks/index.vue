@@ -3,10 +3,11 @@ import { computed, h, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
-import { fetchStockDetails, fetchStockMovements, fetchStockSummary, fetchWarehouseLocations, fetchWarehouseReceipt } from '@/service/api/warehouse';
-import type { StockDetail, StockMovement, StockSummary, WarehouseLocation, WarehouseReceiptSource } from '@/service/api/warehouse';
+import { fetchStockDetails, fetchStockMovements, fetchStockSummary, fetchTransfer, fetchWarehouseLocations, fetchWarehouseReceipt } from '@/service/api/warehouse';
+import type { StockDetail, StockMovement, StockSummary, TransferDetail, WarehouseLocation, WarehouseReceiptSource } from '@/service/api/warehouse';
 import WarehouseMovements from '@/components/business/warehouse-movements.vue';
 import { specificationLabel, warehouseTime } from '../warehouse-shared';
+import TransferDialog from './transfer-dialog.vue';
 
 const locations = ref<WarehouseLocation[]>([]);
 const search = ref({ materialCode: '', deliveryNo: '', locationId: null as string | null });
@@ -31,6 +32,12 @@ const sourceId = ref<string>();
 const sourceReceipt = ref<WarehouseReceiptSource>();
 const sourceLoading = ref(false);
 const sourceError = ref('');
+const transferStock = ref<StockDetail>();
+const transferId = ref<string>();
+const transferDetail = ref<TransferDetail>();
+const transferLoading = ref(false);
+const transferError = ref('');
+const refresh = ref(0);
 const options = computed(() => locations.value.map(row => ({ label: row.code + ' · ' + row.name, value: row.locationId })));
 
 function drill(row: StockSummary) {
@@ -49,6 +56,16 @@ function switchTab(value: 'summary' | 'details') {
 function openMovement(row: StockDetail) {
   movementPage.value = 1;
   selected.value = row;
+}
+
+function showTransfer(id: string) {
+  transferId.value = id;
+}
+
+function transferSaved(transfer: TransferDetail) {
+  transferStock.value = undefined;
+  refresh.value++;
+  showTransfer(transfer.transferId);
 }
 
 const summaryColumns: DataTableColumns<StockSummary> = [
@@ -79,8 +96,12 @@ const detailColumns: DataTableColumns<StockDetail> = [
     render: row => row.onHandQuantity + ' ' + row.specification.unit },
   { title: '可发量', key: 'availableQuantity', minWidth: 115,
     render: row => row.availableQuantity + ' ' + row.specification.unit },
-  { title: '操作', key: 'movements', width: 100, render: row =>
-    h(NButton, { text: true, type: 'primary', onClick: () => openMovement(row) }, () => '查看流水') }
+  { title: '操作', key: 'actions', width: 145, render: row =>
+    h('div', { class: 'flex gap-12px' }, [
+      h(NButton, { text: true, type: 'primary', onClick: () => openMovement(row) }, () => '查看流水'),
+      h(NButton, { text: true, type: 'primary', disabled: row.locationFrozen || Number(row.onHandQuantity) <= 0,
+        onClick: () => transferStock.value = row }, () => '移库')
+    ]) }
 ];
 
 function applyFilters() {
@@ -89,7 +110,7 @@ function applyFilters() {
   page.value = 1;
 }
 
-watch([tab, page, filters, specification], async ([currentTab, currentPage, currentFilters, currentSpec], _prev, onCleanup) => {
+watch([tab, page, filters, specification, refresh], async ([currentTab, currentPage, currentFilters, currentSpec], _prev, onCleanup) => {
   const controller = new AbortController();
   onCleanup(() => controller.abort());
   busy.value = true;
@@ -145,6 +166,20 @@ watch(sourceId, async (id, _prev, onCleanup) => {
   if (result.error) sourceError.value = result.error.response?.data?.message || '读取原磅单失败。';
 });
 
+watch(transferId, async (id, _prev, onCleanup) => {
+  if (!id) return;
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  transferDetail.value = undefined;
+  transferError.value = '';
+  transferLoading.value = true;
+  const result = await fetchTransfer(id, controller.signal);
+  if (controller.signal.aborted) return;
+  transferDetail.value = result.data ?? undefined;
+  transferLoading.value = false;
+  if (result.error) transferError.value = result.error.response?.data?.message || '读取移库记录失败。';
+});
+
 onMounted(async () => {
   const result = await fetchWarehouseLocations();
   if (result.data) locations.value = result.data;
@@ -171,7 +206,7 @@ onMounted(async () => {
       {{ specification.specification.materialName }} · {{ specification.specification.materialCode }} · {{ specificationLabel(specification.specification) }}
     </NTag>
     <NDataTable v-if="tab === 'summary'" class="mt-16px" :columns="summaryColumns" :data="summaries" :loading="busy" :scroll-x="790" />
-    <NDataTable v-else class="mt-16px" :columns="detailColumns" :data="details" :loading="busy" :scroll-x="1120" />
+    <NDataTable v-else class="mt-16px" :columns="detailColumns" :data="details" :loading="busy" :scroll-x="1170" />
     <div class="mt-16px flex items-center justify-between gap-8px">
       <span class="text-sm">共 {{ total }} 条</span>
       <NPagination v-model:page="page" :item-count="total" :page-size="size" />
@@ -182,12 +217,31 @@ onMounted(async () => {
       <p v-if="selected">{{ selected.deliveryNo ?? selected.countNumber }} · 批次 {{ selected.batchId }} · {{ selected.locationCode }}</p>
       <NAlert v-if="movementError" type="error">{{ movementError }}</NAlert>
       <NSpin :show="movementLoading">
-        <WarehouseMovements v-if="movements.length" :items="movements" inspect-source @receipt="id => sourceId = id" />
+        <WarehouseMovements v-if="movements.length" :items="movements" inspect-source
+          @receipt="id => sourceId = id" @transfer="showTransfer" />
         <NEmpty v-else-if="!movementLoading && !movementError" description="暂无流水" />
       </NSpin>
       <NPagination v-if="movementTotal > size" v-model:page="movementPage" class="mt-16px" :item-count="movementTotal" :page-size="size" />
     </NDrawerContent>
   </NDrawer>
+  <TransferDialog :stock="transferStock" @close="transferStock = undefined" @saved="transferSaved" />
+  <NModal :show="Boolean(transferId)" preset="card" title="移库记录" class="max-w-[min(860px,calc(100vw-32px))]"
+    @update:show="show => { if (!show) transferId = undefined; }">
+    <NAlert v-if="transferError" type="error">{{ transferError }}</NAlert>
+    <NSpin :show="transferLoading">
+      <template v-if="transferDetail">
+        <NDescriptions bordered size="small" :column="2" class="mb-16px">
+          <NDescriptionsItem label="移库单号" :span="2">{{ transferDetail.transferId }}</NDescriptionsItem>
+          <NDescriptionsItem label="原库位">{{ transferDetail.movements[0]?.locationCode }}</NDescriptionsItem>
+          <NDescriptionsItem label="目标库位">{{ transferDetail.movements[1]?.locationCode }}</NDescriptionsItem>
+          <NDescriptionsItem label="操作人">{{ transferDetail.actorName }}</NDescriptionsItem>
+          <NDescriptionsItem label="记账时间">{{ warehouseTime(transferDetail.occurredAt) }}</NDescriptionsItem>
+          <NDescriptionsItem label="备注" :span="2">{{ transferDetail.note ?? '—' }}</NDescriptionsItem>
+        </NDescriptions>
+        <WarehouseMovements :items="transferDetail.movements" />
+      </template>
+    </NSpin>
+  </NModal>
   <NModal :show="Boolean(sourceId)" preset="card" title="原磅单" class="max-w-[min(800px,calc(100vw-32px))]"
     @update:show="show => { if (!show) sourceId = undefined; }">
     <NAlert v-if="sourceError" type="error">{{ sourceError }}</NAlert>

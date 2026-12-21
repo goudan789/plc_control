@@ -285,6 +285,21 @@ PREPARE warehouse_batch_upgrade FROM @warehouse_batch_upgrade;
 EXECUTE warehouse_batch_upgrade;
 DEALLOCATE PREPARE warehouse_batch_upgrade;
 
+CREATE TABLE IF NOT EXISTS warehouse_transfer (
+    id CHAR(36) PRIMARY KEY,
+    batch_id CHAR(36) NOT NULL,
+    from_location_id CHAR(36) NOT NULL,
+    to_location_id CHAR(36) NOT NULL,
+    quantity DECIMAL(15,3) NOT NULL,
+    note VARCHAR(500),
+    actor_id CHAR(36) NOT NULL,
+    occurred_at DATETIME(6) NOT NULL,
+    FOREIGN KEY (batch_id) REFERENCES warehouse_batch(id),
+    FOREIGN KEY (from_location_id) REFERENCES warehouse_location(id),
+    FOREIGN KEY (to_location_id) REFERENCES warehouse_location(id),
+    FOREIGN KEY (actor_id) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS warehouse_stock_movement (
     id CHAR(36) PRIMARY KEY,
     batch_id CHAR(36) NOT NULL,

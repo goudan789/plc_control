@@ -134,6 +134,25 @@ export interface StockMovement extends StockSource {
   reason: string | null;
 }
 
+export interface TransferInput {
+  batchId: string;
+  fromLocationId: string;
+  toLocationId: string;
+  quantity: string;
+  note: string;
+  requestId: string;
+}
+
+export interface TransferDetail extends Omit<TransferInput, 'requestId' | 'note'> {
+  transferId: string;
+  note: string | null;
+  actorId: string;
+  actorName: string;
+  occurredAt: string;
+  targetBalance: string;
+  movements: StockMovement[];
+}
+
 export interface InboundDetail {
   inbound: InboundHeader;
   lines: Array<InboundLineInput & { locationCode: string; materialName: string }>;
@@ -244,6 +263,7 @@ const inbounds = prefix + '/inbounds';
 const locations = prefix + '/locations';
 const pending = prefix + '/pending-receipts';
 const counts = prefix + '/counts';
+const transfers = prefix + '/transfers';
 
 export function fetchWarehouseLocations(signal?: AbortSignal) {
   return request<WarehouseLocation[]>({ url: locations, signal });
@@ -291,6 +311,14 @@ export function fetchStockDetails(params: StockParams, signal: AbortSignal) {
 }
 export function fetchStockMovements(params: PageParams & { batchId: string; locationId: string }, signal: AbortSignal) {
   return request<WarehousePage<StockMovement>>({ url: prefix + '/stock-movements', params, signal });
+}
+
+export function createTransfer(data: TransferInput) {
+  return request<TransferDetail>({ url: transfers, method: 'post', data });
+}
+
+export function fetchTransfer(id: string, signal: AbortSignal) {
+  return request<TransferDetail>({ url: transfers + '/' + id, signal });
 }
 
 export function fetchCounts(params: PageParams & { locationId?: string; status?: CountStatus }, signal: AbortSignal) {

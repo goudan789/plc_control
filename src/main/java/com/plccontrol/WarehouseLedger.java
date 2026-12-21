@@ -19,6 +19,7 @@ import java.util.UUID;
 class WarehouseLedger {
     static final String INBOUND = "PURCHASE_INBOUND";
     static final String COUNT_ADJUSTMENT = "COUNT_ADJUSTMENT";
+    static final String TRANSFER = "TRANSFER";
     private static final String STOCK_JOINS = """
             JOIN warehouse_batch b ON b.id = stock.batch_id LEFT JOIN purchase_receipt r ON r.id = b.receipt_id
                 JOIN warehouse_location l ON l.id = stock.location_id
@@ -143,6 +144,25 @@ class WarehouseLedger {
         appendMovement(INBOUND, inboundId, batchId, locationId, quantity, balance(batchId, locationId).add(quantity), actor);
     }
 
+    void postTransfer(String transferId, String batchId, String fromLocationId, String toLocationId, BigDecimal amount, String actor) {
+        requireOpenLocation(fromLocationId);
+        requireOpenLocation(toLocationId);
+        if (db.sql("SELECT id FROM warehouse_batch WHERE id = ?").param(batchId).query(String.class).optional().isEmpty()) {
+            throw new ApiError(404, "BATCH_NOT_FOUND", "找不到库存批次");
+        }
+        var sourceBalance = balance(batchId, fromLocationId);
+        if (sourceBalance.compareTo(amount) < 0) {
+            throw new ApiError(409, "TRANSFER_INSUFFICIENT_STOCK", "原库位余额不足")
+                    .with("locationId", fromLocationId).with("remainingQuantity", quantity(sourceBalance));
+        }
+        var targetBalance = balance(batchId, toLocationId).add(amount);
+        if (targetBalance.precision() - targetBalance.scale() > 12) {
+            throw new ApiError(409, "TRANSFER_BALANCE_LIMIT", "目标库位余额超出可记账范围").with("locationId", toLocationId);
+        }
+        appendMovement(TRANSFER, transferId, batchId, fromLocationId, amount.negate(), sourceBalance.subtract(amount), actor);
+        appendMovement(TRANSFER, transferId, batchId, toLocationId, amount, targetBalance, actor);
+    }
+
     String createCountGainBatch(MaterialSpecification specification) {
         String id = UUID.randomUUID().toString();
         db.sql("INSERT INTO warehouse_batch(id, material_name, specification) VALUES (?, ?, ?)")
@@ -225,6 +245,12 @@ class WarehouseLedger {
         return db.sql(movementSelect() + MOVEMENT_TABLES + """
                 WHERE stock.source_type = 'COUNT_ADJUSTMENT' AND stock.source_id = ? ORDER BY stock.occurred_at, stock.id
                 """).param(countId).query(this::mapMovement).list();
+    }
+
+    List<Movement> transferMovements(String transferId) {
+        return db.sql(movementSelect() + MOVEMENT_TABLES + """
+                WHERE stock.source_type = 'TRANSFER' AND stock.source_id = ? ORDER BY stock.quantity
+                """).param(transferId).query(this::mapMovement).list();
     }
 
     private static String movementSelect() {
