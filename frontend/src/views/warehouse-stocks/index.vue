@@ -232,8 +232,12 @@ onMounted(async () => {
       <template v-if="transferDetail">
         <NDescriptions bordered size="small" :column="2" class="mb-16px">
           <NDescriptionsItem label="移库单号" :span="2">{{ transferDetail.transferId }}</NDescriptionsItem>
-          <NDescriptionsItem label="原库位">{{ transferDetail.movements[0]?.locationCode }}</NDescriptionsItem>
-          <NDescriptionsItem label="目标库位">{{ transferDetail.movements[1]?.locationCode }}</NDescriptionsItem>
+          <NDescriptionsItem label="原库位">
+            {{ transferDetail.movements.find(row => row.locationId === transferDetail?.fromLocationId)?.locationCode }}
+          </NDescriptionsItem>
+          <NDescriptionsItem label="目标库位">
+            {{ transferDetail.movements.find(row => row.locationId === transferDetail?.toLocationId)?.locationCode }}
+          </NDescriptionsItem>
           <NDescriptionsItem label="操作人">{{ transferDetail.actorName }}</NDescriptionsItem>
           <NDescriptionsItem label="记账时间">{{ warehouseTime(transferDetail.occurredAt) }}</NDescriptionsItem>
           <NDescriptionsItem label="备注" :span="2">{{ transferDetail.note ?? '—' }}</NDescriptionsItem>

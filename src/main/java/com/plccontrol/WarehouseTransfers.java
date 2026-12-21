@@ -34,8 +34,8 @@ class WarehouseTransfers {
         }
     }
 
-    record Transfer(String transferId, String batchId, String fromLocationId, String toLocationId, String quantity,
-                    String note, String actorId, String occurredAt) {}
+    private record Transfer(String transferId, String batchId, String fromLocationId, String toLocationId, String quantity,
+                            String note, String actorId, String occurredAt) {}
 
     record Detail(String transferId, String batchId, String fromLocationId, String toLocationId, String quantity,
                   String note, String actorId, String actorName, String occurredAt, String targetBalance,
@@ -80,8 +80,9 @@ class WarehouseTransfers {
                         row.getString("actor_id"), WarehouseLedger.utc(row, "occurred_at")))
                 .optional().orElseThrow(() -> new ApiError(404, "TRANSFER_NOT_FOUND", "找不到移库记录"));
         var movements = ledger.transferMovements(id);
-        var targetMovement = movements.get(1);
-        return new Detail(id, transfer.batchId(), transfer.fromLocationId(), transfer.toLocationId(), transfer.quantity(),
+        var targetMovement = movements.stream().filter(move -> move.locationId().equals(transfer.toLocationId())).findFirst()
+                .orElseThrow(() -> new IllegalStateException("Missing destination movement for transfer " + id));
+        return new Detail(transfer.transferId(), transfer.batchId(), transfer.fromLocationId(), transfer.toLocationId(), transfer.quantity(),
                 transfer.note(), transfer.actorId(), targetMovement.actorName(), transfer.occurredAt(), targetMovement.balanceAfter(), movements);
     }
 }

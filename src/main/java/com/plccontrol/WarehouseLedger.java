@@ -24,7 +24,11 @@ class WarehouseLedger {
             JOIN warehouse_batch b ON b.id = stock.batch_id LEFT JOIN purchase_receipt r ON r.id = b.receipt_id
                 JOIN warehouse_location l ON l.id = stock.location_id
             """;
-    private static final String MOVEMENT_TABLES = "FROM warehouse_stock_movement stock " + STOCK_JOINS
+    private static final String COUNT_GAIN_ORIGIN = """
+                LEFT JOIN warehouse_count_extra gain ON gain.batch_id = b.id
+                LEFT JOIN warehouse_count gain_count ON gain_count.id = gain.count_id
+            """;
+    private static final String MOVEMENT_TABLES = "FROM warehouse_stock_movement stock " + STOCK_JOINS + COUNT_GAIN_ORIGIN
             + """
                 JOIN workshop_user actor ON actor.id = stock.actor_id
                 LEFT JOIN warehouse_count_adjustment adjustment ON adjustment.movement_id = stock.id
@@ -82,7 +86,8 @@ class WarehouseLedger {
     record Movement(String movementId, String batchId, String receiptId, String contractLineId, Long sourceVersion,
                     String deliveryNo, String locationId, String locationCode, String locationName,
                     MaterialSpecification specification, String sourceType, String sourceId, String quantity,
-                    String balanceAfter, String actorId, String actorName, String occurredAt, String countNumber, String reason) {}
+                    String balanceAfter, String actorId, String actorName, String occurredAt, String countNumber,
+                    String originCountId, String originCountNumber, String reason) {}
     private record Replay(String requestSnapshot, String responseSnapshot) {}
 
     private final JdbcClient db;
@@ -209,10 +214,8 @@ class WarehouseLedger {
         var items = paginate(stockQuery(BALANCES + """
                 SELECT b.*, r.delivery_no, l.id AS location_id, l.code AS location_code, l.name AS location_name,
                     stock.balance, l.frozen, gain_count.id AS count_id, gain_count.number AS count_number
-                """ + STOCK_ROWS + """
-                LEFT JOIN warehouse_count_extra gain ON gain.batch_id = b.id
-                LEFT JOIN warehouse_count gain_count ON gain_count.id = gain.count_id
-                """ + FILTER + " ORDER BY COALESCE(r.arrived_at, gain_count.finished_at) DESC, b.id, l.code", filters), page, size)
+                """ + STOCK_ROWS + COUNT_GAIN_ORIGIN + FILTER + " ORDER BY COALESCE(r.arrived_at, gain_count.finished_at) DESC, b.id, l.code",
+                filters), page, size)
                 .query((row, index) -> new StockDetail(row.getString("id"), row.getString("receipt_id"),
                         row.getString("contract_line_id"), row.getObject("source_version", Long.class), row.getString("delivery_no"),
                         row.getString("count_id"), row.getString("count_number"),
@@ -257,7 +260,8 @@ class WarehouseLedger {
         return """
                 SELECT stock.*, b.receipt_id, b.contract_line_id, b.source_version, b.material_name, b.specification,
                     r.delivery_no, l.code AS location_code, l.name AS location_name, actor.username,
-                    count_source.number AS count_number, adjustment.reason
+                    count_source.number AS count_number, gain_count.id AS origin_count_id,
+                    gain_count.number AS origin_count_number, adjustment.reason
                 """;
     }
 
@@ -267,7 +271,8 @@ class WarehouseLedger {
                 row.getString("location_id"), row.getString("location_code"), row.getString("location_name"), specification(row, "specification"),
                 row.getString("source_type"), row.getString("source_id"), quantity(row.getBigDecimal("quantity")),
                 quantity(row.getBigDecimal("balance_after")), row.getString("actor_id"), row.getString("username"),
-                utc(row, "occurred_at"), row.getString("count_number"), row.getString("reason"));
+                utc(row, "occurred_at"), row.getString("count_number"), row.getString("origin_count_id"),
+                row.getString("origin_count_number"), row.getString("reason"));
     }
 
     private JdbcClient.StatementSpec movementQuery(String sql, Filters filter, String sourceType, String sourceId,

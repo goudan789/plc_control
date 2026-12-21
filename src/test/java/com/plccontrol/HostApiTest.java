@@ -2780,6 +2780,27 @@ class HostApiTest {
         assertThat(changes.path("items").findValuesAsText("sourceId").stream().distinct()).hasSize(1);
     }
 
+    @Test
+    void warehouseTransferPreservesTheOriginalCountOfAGainBatch() {
+        var keeper = login("keeper");
+        var from = warehouseLocation(keeper, "TRANSFER-GAIN-FROM");
+        var to = warehouseLocation(keeper, "TRANSFER-GAIN-TO");
+        var count = warehouseVariance(keeper, from, true);
+        String countId = count.at("/count/countId").asText();
+        String countNumber = count.at("/count/number").asText();
+        var approved = request(HttpMethod.POST, "/warehouse/counts/" + countId + "/review", login("count-reviewer"),
+                countReview(3, "APPROVE", "已复核账外批次"), 200);
+        String batchId = approved.at("/extraLines/0/batchId").asText();
+        var transfer = request(HttpMethod.POST, "/warehouse/transfers", keeper,
+                warehouseTransferInput(batchId, from, to, "0.2"), 201);
+        assertThat(transfer.path("movements").findValuesAsText("originCountId")).containsExactly(countId, countId);
+        assertThat(transfer.path("movements").findValuesAsText("originCountNumber")).containsExactly(countNumber, countNumber);
+        var detail = request(HttpMethod.GET, "/warehouse/stocks/details?batchId=" + batchId + "&locationId="
+                + to.path("locationId").asText(), keeper, null, 200);
+        assertThat(detail.at("/items/0/countId").asText()).isEqualTo(countId);
+        assertThat(detail.at("/items/0/onHandQuantity").asText()).isEqualTo("0.200");
+    }
+
     private Map<String, Object> warehouseTransferInput(String batchId, JsonNode from, JsonNode to, String quantity) {
         return new java.util.HashMap<>(Map.of("batchId", batchId, "fromLocationId", from.path("locationId").asText(),
                 "toLocationId", to.path("locationId").asText(), "quantity", quantity, "requestId", UUID.randomUUID()));

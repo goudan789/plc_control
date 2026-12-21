@@ -33,6 +33,10 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
               <NButton v-if="inspectSource" text type="primary" @click="emit('transfer', movement.sourceId)">
                 移库{{ Number(movement.quantity) < 0 ? '出库' : '入库' }} · {{ movement.sourceId.slice(0, 8).toUpperCase() }}
               </NButton>
+              <RouterLink v-else-if="movement.originCountId" class="text-primary"
+                :to="{ path: '/warehouse-counts', query: { id: movement.originCountId } }">
+                {{ movement.originCountNumber }}
+              </RouterLink>
               <span v-else>{{ movement.deliveryNo ?? '—' }}</span>
             </template>
             <RouterLink v-else-if="inspectSource && movement.countNumber" class="text-primary" :to="{ path: '/warehouse-counts', query: { id: movement.sourceId } }">

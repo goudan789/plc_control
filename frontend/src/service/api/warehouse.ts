@@ -131,6 +131,8 @@ export interface StockMovement extends StockSource {
   actorName: string;
   occurredAt: string;
   countNumber: string | null;
+  originCountId: string | null;
+  originCountNumber: string | null;
   reason: string | null;
 }
 
