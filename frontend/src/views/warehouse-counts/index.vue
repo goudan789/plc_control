@@ -1,21 +1,35 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { useAuthStore } from '@/store/modules/auth';
-import { cancelCount, fetchCount, fetchCounts, fetchWarehouseLocations, saveCount, startCount, submitCount } from '@/service/api/warehouse';
+import { warehouseCountReviewer, warehouseKeeper } from '@/constants/access';
+import { cancelCount, fetchCount, fetchCounts, fetchWarehouseLocations, reviewCount, saveCount, startCount, submitCount } from '@/service/api/warehouse';
 import type {
-  CountDetail, CountHeader, CountLine, CountLineInput, CountStatus, PendingReceiptNote, WarehouseLocation
+  CountDecision, CountDetail, CountExtraInput, CountHeader, CountLine, CountLineInput, CountStatus, PendingReceiptNote, WarehouseLocation
 } from '@/service/api/warehouse';
+import WarehouseMovements from '@/components/business/warehouse-movements.vue';
+import CountExtraEditor from './components/count-extra-editor.vue';
 import PendingReceiptNoteEditor from './components/pending-receipt-note.vue';
 import { requestIds, specificationLabel, warehouseTime } from '../warehouse-shared';
 
 const auth = useAuthStore();
-const statusLabels: Record<CountStatus, string> = { COUNTING: '盘点中', COMPLETED: '已完成', CANCELLED: '已取消' };
-const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({ value, label }));
+const route = useRoute();
+const router = useRouter();
+const canCount = computed(() => auth.userInfo.roles.includes(warehouseKeeper));
+const canReview = computed(() => auth.userInfo.roles.includes(warehouseCountReviewer));
+const statusLabels: Record<CountStatus, string> = {
+  COUNTING: '盘点中', PENDING_REVIEW: '待审核', COMPLETED: '已完成', APPROVED: '已通过', REJECTED: '已驳回', CANCELLED: '已取消'
+};
+const statusTypes = {
+  COUNTING: 'warning', PENDING_REVIEW: 'info', COMPLETED: 'success', APPROVED: 'success', REJECTED: 'error', CANCELLED: 'default'
+} as const;
+const statusOptions = computed(() => Object.entries(statusLabels).filter(([value]) => canCount.value ||
+  value === 'PENDING_REVIEW' || value === 'APPROVED' || value === 'REJECTED').map(([value, label]) => ({ value, label })));
 const locations = ref<WarehouseLocation[]>([]);
 const filterLocation = ref<string | null>(null);
-const filterStatus = ref<CountStatus | null>(null);
+const filterStatus = ref<CountStatus | null>(canCount.value ? null : 'PENDING_REVIEW');
 const rows = ref<CountHeader[]>([]);
 const page = ref(1);
 const size = 20;
@@ -37,6 +51,8 @@ const detail = ref<CountDetail>();
 const draft = ref<CountLine[]>([]);
 const notes = ref<PendingReceiptNote[]>([]);
 const pendingNoteOpen = ref(false);
+const extraOpen = ref(false);
+const extraDraft = ref<Array<CountExtraInput & { key: string; batchId: string | null }>>([]);
 const opening = ref(false);
 const saving = ref(false);
 const finishing = ref(false);
@@ -44,6 +60,9 @@ const error = ref('');
 const cancelOpen = ref(false);
 const cancelReason = ref('');
 const cancelError = ref('');
+const reviewDecision = ref<CountDecision>();
+const reviewReason = ref('');
+const reviewError = ref('');
 
 const locationOptions = computed(() => locations.value.map(row => ({
   label: row.code + ' · ' + row.name,
@@ -53,8 +72,9 @@ const locationOptions = computed(() => locations.value.map(row => ({
 const startOptions = computed(() => locationOptions.value.map(row => ({
   label: row.label + (row.frozen ? '（盘点冻结）' : ''), value: row.value, disabled: row.frozen
 })));
-const isCounting = computed(() => detail.value?.count.status === 'COUNTING');
+const isCounting = computed(() => canCount.value && detail.value?.count.status === 'COUNTING');
 const isStarter = computed(() => detail.value?.count.startedBy === auth.userInfo.userId);
+const submittedByMe = computed(() => detail.value?.count.submittedBy === auth.userInfo.userId);
 const changedLines = computed<CountLineInput[]>(() => {
   const original = new Map(detail.value?.lines.map(line => [line.countLineId, line]));
   return draft.value.flatMap(line => {
@@ -65,11 +85,14 @@ const changedLines = computed<CountLineInput[]>(() => {
   });
 });
 const notesChanged = computed(() => JSON.stringify(notes.value) !== JSON.stringify(detail.value?.pendingReceiptNotes ?? []));
-const dirty = computed(() => changedLines.value.length > 0 || notesChanged.value);
+const extraPayload = computed(() => extraDraft.value.map(({ specification, actualQuantity, reason }) => ({ specification, actualQuantity, reason })));
+const extrasChanged = computed(() => JSON.stringify(extraPayload.value) !== JSON.stringify(
+  detail.value?.extraLines.map(({ specification, actualQuantity, reason }) => ({ specification, actualQuantity, reason })) ?? []));
+const dirty = computed(() => changedLines.value.length > 0 || notesChanged.value || extrasChanged.value);
 const fullyCounted = computed(() => draft.value.every(line => Boolean(line.actualQuantity?.trim())));
-const hasDifferences = computed(() => draft.value.some(line => Boolean(line.actualQuantity?.trim()) &&
+const hasDifferences = computed(() => extraDraft.value.length > 0 || draft.value.some(line => Boolean(line.actualQuantity?.trim()) &&
   Number(line.actualQuantity) !== Number(line.bookQuantity)));
-const canFinish = computed(() => Boolean(isCounting.value && fullyCounted.value && !hasDifferences.value && !dirty.value));
+const canFinish = computed(() => Boolean(isCounting.value && fullyCounted.value && !dirty.value));
 
 const columns: DataTableColumns<CountHeader> = [
   { title: '盘点号', key: 'number', minWidth: 292, render: row =>
@@ -77,7 +100,7 @@ const columns: DataTableColumns<CountHeader> = [
   { title: '库位', key: 'locationCode', minWidth: 155, render: row => row.locationCode + ' · ' + row.locationName },
   { title: '清点进度', key: 'progress', width: 105, render: row => row.recordedCount + ' / ' + row.lineCount },
   { title: '状态', key: 'status', width: 105, render: row =>
-    h(NTag, { size: 'small', type: row.status === 'COUNTING' ? 'warning' : row.status === 'COMPLETED' ? 'success' : 'default' },
+    h(NTag, { size: 'small', type: statusTypes[row.status] },
       () => statusLabels[row.status]) },
   { title: '发起人', key: 'startedByName', width: 110 },
   { title: '发起时间', key: 'startedAt', minWidth: 150, render: row => warehouseTime(row.startedAt) }
@@ -99,6 +122,7 @@ watch([filterLocation, filterStatus, page, refresh], async ([locationId, status,
   if (controller.signal.aborted) return;
   rows.value = result.data?.items ?? [];
   total.value = result.data?.total ?? 0;
+  if (result.data && currentPage > Math.max(1, Math.ceil(total.value / size))) page.value = Math.max(1, Math.ceil(total.value / size));
   loading.value = false;
   if (result.error) listError.value = result.error.response?.data?.message || '读取盘点单失败。';
 }, { immediate: true });
@@ -107,6 +131,7 @@ function applyDetail(value: CountDetail) {
   detail.value = value;
   draft.value = value.lines.map(line => ({ ...line }));
   notes.value = value.pendingReceiptNotes.map(note => ({ ...note }));
+  extraDraft.value = value.extraLines.map(line => ({ ...line, key: line.extraLineId }));
 }
 
 watch(activeId, async (id, _prev, onCleanup) => {
@@ -122,6 +147,16 @@ watch(activeId, async (id, _prev, onCleanup) => {
   if (result.data) applyDetail(result.data);
   else error.value = result.error?.response?.data?.message || '读取盘点详情失败。';
 });
+
+watch(() => route.query.id, id => {
+  if (typeof id === 'string') activeId.value = id;
+}, { immediate: true });
+
+function closeDetail(show: boolean) {
+  if (show || saving.value || finishing.value) return;
+  activeId.value = undefined;
+  if (route.query.id) void router.replace({ query: { ...route.query, id: undefined } });
+}
 
 function openStart() {
   startLocation.value = null;
@@ -168,7 +203,8 @@ async function saveDraft() {
     version: current.version, countedLines: changedLines.value,
     ...(notesChanged.value ? { pendingReceiptNotes: notes.value.map(({ receiptId, contractLineId, quantity, note }) => ({
       receiptId, contractLineId, quantity, note
-    })) } : {})
+    })) } : {}),
+    ...(extrasChanged.value ? { extraLines: extraPayload.value } : {})
   };
   saving.value = true;
   const result = await saveCount(current.countId, { ...payload, requestId: ids.for(current.countId + '/save', payload) });
@@ -210,7 +246,40 @@ async function finish(cancel: boolean) {
   ids.clear();
   refresh.value++;
   void loadLocations();
-  window.$message?.success(cancel ? '盘点已取消，库位已解冻' : '盘点已完成，库位已解冻');
+  window.$message?.success(cancel ? '盘点已取消，库位已解冻' : result.data.count.status === 'PENDING_REVIEW'
+    ? '已提交审核，库位继续冻结' : '盘点已完成，库位已解冻');
+}
+
+function addExtra(line: CountExtraInput) {
+  extraDraft.value.push({ ...line, key: crypto.randomUUID(), batchId: null });
+}
+
+function openReview(decision: CountDecision) {
+  reviewReason.value = '';
+  reviewError.value = '';
+  reviewDecision.value = decision;
+}
+
+async function confirmReview() {
+  const current = detail.value?.count;
+  const decision = reviewDecision.value;
+  const reason = reviewReason.value.trim();
+  if (!current || !decision || finishing.value || submittedByMe.value || (decision === 'REJECT' && !reason)) return;
+  const payload = { version: current.version, decision, reason };
+  finishing.value = true;
+  reviewError.value = '';
+  const result = await reviewCount(current.countId, { ...payload, requestId: ids.for(current.countId + '/review', payload) });
+  finishing.value = false;
+  if (!result.data) {
+    reviewError.value = result.error?.response?.data?.message || '审核未提交，请重试。';
+    return;
+  }
+  reviewDecision.value = undefined;
+  applyDetail(result.data);
+  ids.clear();
+  refresh.value++;
+  void loadLocations();
+  window.$message?.success(decision === 'APPROVE' ? '审核已通过，库存已调整，库位已解冻' : '审核已驳回，库位已解冻');
 }
 
 onMounted(loadLocations);
@@ -218,7 +287,7 @@ onMounted(loadLocations);
 
 <template>
   <NCard title="库位盘点">
-    <template #header-extra>
+    <template v-if="canCount" #header-extra>
       <NButton type="primary" @click="openStart">发起盘点</NButton>
     </template>
     <div class="mb-16px grid grid-cols-1 gap-12px sm:grid-cols-[minmax(180px,275px)_170px]">
@@ -251,13 +320,13 @@ onMounted(loadLocations);
   </NModal>
 
   <NDrawer :show="Boolean(activeId)" width="min(940px, 100vw)" :mask-closable="!saving && !finishing"
-    @update:show="show => { if (!show && !saving && !finishing) activeId = undefined; }">
+    @update:show="closeDetail">
     <NDrawerContent :title="detail?.count.number || '盘点详情'" :closable="!saving && !finishing">
       <NAlert v-if="error" type="error" class="mb-12px">{{ error }}</NAlert>
       <NSpin :show="opening">
         <NSpace v-if="detail" vertical :size="16">
           <NSpace align="center">
-            <NTag :type="isCounting ? 'warning' : detail.count.status === 'COMPLETED' ? 'success' : 'default'">
+            <NTag :type="statusTypes[detail.count.status]">
               {{ statusLabels[detail.count.status] }}
             </NTag>
             <strong>{{ detail.count.locationCode }} · {{ detail.count.locationName }}</strong>
@@ -266,6 +335,8 @@ onMounted(loadLocations);
           <NDescriptions bordered size="small" :column="2">
             <NDescriptionsItem label="发起人">{{ detail.count.startedByName }}</NDescriptionsItem>
             <NDescriptionsItem label="发起时间">{{ warehouseTime(detail.count.startedAt) }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="detail.count.submittedByName" label="提交人">{{ detail.count.submittedByName }}</NDescriptionsItem>
+            <NDescriptionsItem v-if="detail.count.submittedAt" label="提交时间">{{ warehouseTime(detail.count.submittedAt) }}</NDescriptionsItem>
             <NDescriptionsItem v-if="detail.count.finishedByName" label="结案人">{{ detail.count.finishedByName }}</NDescriptionsItem>
             <NDescriptionsItem v-if="detail.count.finishedAt" label="结案时间">{{ warehouseTime(detail.count.finishedAt) }}</NDescriptionsItem>
             <NDescriptionsItem v-if="detail.count.note" label="盘点备注">{{ detail.count.note }}</NDescriptionsItem>
@@ -276,14 +347,14 @@ onMounted(loadLocations);
             <NEmpty v-if="!draft.length" description="发起时此库位无账面库存。" />
             <div v-else class="overflow-x-auto">
               <NTable size="small" class="min-w-690px">
-                <thead><tr><th>物料与批次</th><th>来源磅单</th><th>账面数量</th><th>实盘数量</th><th>差异原因</th></tr></thead>
+                <thead><tr><th>物料与批次</th><th>批次来源</th><th>账面数量</th><th>实盘数量</th><th>差异原因</th></tr></thead>
                 <tbody>
                   <tr v-for="(line, index) in draft" :key="line.countLineId">
                     <td>
                       <strong>{{ line.specification.materialName }}</strong><br />
                       <span class="text-xs">{{ specificationLabel(line.specification) }} · {{ line.batchId.slice(0, 8).toUpperCase() }}</span>
                     </td>
-                    <td>{{ line.deliveryNo }}</td>
+                    <td>{{ line.deliveryNo ?? line.originCountNumber ?? '—' }}</td>
                     <td class="whitespace-nowrap">{{ line.bookQuantity }} {{ line.specification.unit }}</td>
                     <td class="min-w-125px">
                       <template v-if="isCounting">
@@ -299,6 +370,26 @@ onMounted(loadLocations);
                         placeholder="有差异时填写" :input-props="{ 'aria-label': '差异原因 ' + (index + 1) }" />
                       <template v-else>{{ line.reason ?? '—' }}</template>
                     </td>
+                  </tr>
+                </tbody>
+              </NTable>
+            </div>
+          </section>
+          <section v-if="isCounting || extraDraft.length" aria-label="账外实物">
+            <div class="mb-8px flex flex-wrap items-center justify-between gap-8px">
+              <h3 class="m-0 text-base font-semibold">账外实物</h3>
+              <NButton v-if="isCounting" size="small" secondary :disabled="saving || finishing" @click="extraOpen = true">登记账外实物</NButton>
+            </div>
+            <NEmpty v-if="!extraDraft.length" description="暂无来源不明的账外实物。" />
+            <div v-else class="overflow-x-auto">
+              <NTable size="small" class="min-w-480px">
+                <thead><tr><th>物料与规格</th><th>实盘数量</th><th>发现原因</th><th v-if="isCounting || detail.count.status === 'APPROVED'">{{ isCounting ? '操作' : '盘盈批次' }}</th></tr></thead>
+                <tbody>
+                  <tr v-for="(extra, index) in extraDraft" :key="extra.key">
+                    <td>{{ extra.specification.materialName }} · {{ extra.specification.materialCode }}<br />{{ specificationLabel(extra.specification) }}</td>
+                    <td class="whitespace-nowrap">{{ extra.actualQuantity }} {{ extra.specification.unit }}</td><td>{{ extra.reason }}</td>
+                    <td v-if="isCounting"><NButton text :disabled="saving || finishing" @click="extraDraft.splice(index, 1)">移除</NButton></td>
+                    <td v-else-if="extra.batchId">{{ extra.batchId.slice(0, 8).toUpperCase() }}</td>
                   </tr>
                 </tbody>
               </NTable>
@@ -325,25 +416,60 @@ onMounted(loadLocations);
               </NTable>
             </div>
           </section>
-          <NAlert v-if="isCounting && hasDifferences" type="warning">有账实差异，可先保存草稿。零差异盘点才可在此完成。</NAlert>
+          <NAlert v-if="isCounting && hasDifferences" type="warning">逐行清点并保存后，可提交差异审核。审核期间库位保持冻结。</NAlert>
           <p v-else-if="isCounting && !fullyCounted" class="m-0 text-sm">逐行填写实盘数量后，保存并确认完成。</p>
+          <NAlert v-if="detail.count.status === 'PENDING_REVIEW' && submittedByMe && canReview" type="info">请由另一名有权限的人员审核。</NAlert>
+          <section v-if="detail.review" aria-label="审核记录">
+            <h3 class="mb-8px mt-0 text-base font-semibold">审核记录</h3>
+            <NDescriptions bordered size="small" :column="2">
+              <NDescriptionsItem label="审核人">{{ detail.review.reviewerName }}</NDescriptionsItem>
+              <NDescriptionsItem label="审核时间">{{ warehouseTime(detail.review.reviewedAt) }}</NDescriptionsItem>
+              <NDescriptionsItem label="审核决定">{{ detail.review.decision === 'APPROVE' ? '通过' : '驳回' }}</NDescriptionsItem>
+              <NDescriptionsItem v-if="detail.review.reason" label="审核意见">{{ detail.review.reason }}</NDescriptionsItem>
+            </NDescriptions>
+          </section>
+          <section v-if="detail.adjustments.length" aria-label="盘点调整流水">
+            <h3 class="mb-8px mt-0 text-base font-semibold">盘点调整流水</h3>
+            <WarehouseMovements :items="detail.adjustments" />
+          </section>
         </NSpace>
       </NSpin>
-      <template v-if="isCounting" #footer>
-        <NSpace>
+      <template v-if="isCounting || (detail?.count.status === 'PENDING_REVIEW' && canReview && !submittedByMe)" #footer>
+        <NSpace v-if="isCounting">
           <NButton v-if="isStarter" :disabled="saving || finishing" @click="openCancel">取消盘点</NButton>
           <NButton :disabled="!dirty || finishing" :loading="saving" @click="saveDraft">保存盘点记录</NButton>
-          <NPopconfirm positive-text="确认完成" :disabled="!canFinish || saving || finishing" @positive-click="finish(false)">
+          <NPopconfirm :positive-text="hasDifferences ? '确认提交' : '确认完成'" :disabled="!canFinish || saving || finishing" @positive-click="finish(false)">
             <template #trigger>
-              <NButton type="primary" :disabled="!canFinish || saving" :loading="finishing">完成零差异盘点</NButton>
+              <NButton type="primary" :disabled="!canFinish || saving" :loading="finishing">{{ hasDifferences ? '提交差异审核' : '完成零差异盘点' }}</NButton>
             </template>
-            完成后将解除该库位冻结，库存数量保持原值。
+            {{ hasDifferences ? '提交后由另一名审核员处理，库位继续冻结。' : '完成后将解除该库位冻结，库存数量保持原值。' }}
           </NPopconfirm>
+        </NSpace>
+        <NSpace v-else>
+          <NButton type="error" secondary :disabled="finishing" @click="openReview('REJECT')">驳回盘点</NButton>
+          <NButton type="primary" :disabled="finishing" @click="openReview('APPROVE')">通过盘点</NButton>
         </NSpace>
       </template>
     </NDrawerContent>
   </NDrawer>
   <PendingReceiptNoteEditor v-model:show="pendingNoteOpen" :existing="notes" @add="note => notes.push(note)" />
+  <CountExtraEditor v-model:show="extraOpen" @add="addExtra" />
+  <NModal :show="Boolean(reviewDecision)" preset="card" :title="reviewDecision === 'REJECT' ? '驳回盘点' : '通过盘点'"
+    class="max-w-[min(450px,calc(100vw-32px))]" :mask-closable="!finishing" :closable="!finishing"
+    @update:show="show => { if (!show && !finishing) reviewDecision = undefined; }">
+    <NAlert v-if="reviewError" type="error" class="mb-12px">{{ reviewError }}</NAlert>
+    <NForm @submit.prevent="confirmReview">
+      <NFormItem :label="reviewDecision === 'REJECT' ? '驳回原因' : '审核意见（选填）'">
+        <NInput v-model:value="reviewReason" type="textarea" :maxlength="200" :disabled="finishing"
+          :input-props="{ 'aria-label': '盘点审核意见' }" />
+      </NFormItem>
+      <div class="flex justify-end">
+        <NButton type="primary" attr-type="submit" :disabled="reviewDecision === 'REJECT' && !reviewReason.trim()" :loading="finishing">
+          {{ reviewDecision === 'REJECT' ? '确认驳回' : '确认通过并调整库存' }}
+        </NButton>
+      </div>
+    </NForm>
+  </NModal>
   <NModal v-model:show="cancelOpen" preset="card" title="取消盘点" class="max-w-[min(440px,calc(100vw-32px))]"
     :mask-closable="!finishing" :closable="!finishing">
     <NAlert v-if="cancelError" type="error" class="mb-12px">{{ cancelError }}</NAlert>

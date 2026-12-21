@@ -1,7 +1,7 @@
 import type { RouteMeta } from 'vue-router';
 import type { RouteKey } from '@elegant-router/types';
 import ElegantVueRouter from '@elegant-router/vue/vite';
-import { purchaseReviewer, purchaseRoles, warehouseKeeper, workshopRoles } from '../../src/constants/access';
+import { purchaseReviewer, purchaseRoles, warehouseCountReviewer, warehouseKeeper, workshopRoles } from '../../src/constants/access';
 
 export function setupElegantRouter() {
   return ElegantVueRouter({
@@ -88,7 +88,7 @@ export function setupElegantRouter() {
         meta.order = 10;
       }
       if (routeName === 'warehouse-counts') {
-        meta.roles = [warehouseKeeper];
+        meta.roles = [warehouseKeeper, warehouseCountReviewer];
         meta.icon = 'mdi:clipboard-list-outline';
         meta.order = 11;
       }

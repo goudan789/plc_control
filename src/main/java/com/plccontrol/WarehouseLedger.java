@@ -18,12 +18,17 @@ import java.util.UUID;
 @Component
 class WarehouseLedger {
     static final String INBOUND = "PURCHASE_INBOUND";
+    static final String COUNT_ADJUSTMENT = "COUNT_ADJUSTMENT";
     private static final String STOCK_JOINS = """
-            JOIN warehouse_batch b ON b.id = stock.batch_id JOIN purchase_receipt r ON r.id = b.receipt_id
+            JOIN warehouse_batch b ON b.id = stock.batch_id LEFT JOIN purchase_receipt r ON r.id = b.receipt_id
                 JOIN warehouse_location l ON l.id = stock.location_id
             """;
     private static final String MOVEMENT_TABLES = "FROM warehouse_stock_movement stock " + STOCK_JOINS
-            + " JOIN workshop_user actor ON actor.id = stock.actor_id ";
+            + """
+                JOIN workshop_user actor ON actor.id = stock.actor_id
+                LEFT JOIN warehouse_count_adjustment adjustment ON adjustment.movement_id = stock.id
+                LEFT JOIN warehouse_count count_source ON stock.source_type = 'COUNT_ADJUSTMENT' AND count_source.id = stock.source_id
+            """;
     private static final String SPEC_KEY = "CAST(b.specification AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin";
     private static final String FILTER = """
             WHERE (:deliveryNo IS NULL OR LOCATE(:deliveryNo, r.delivery_no) > 0)
@@ -68,13 +73,14 @@ class WarehouseLedger {
     }
     record StockSummary(MaterialSpecification specification, String specificationKey,
                         String onHandQuantity, String availableQuantity) {}
-    record StockDetail(String batchId, String receiptId, String contractLineId, long sourceVersion, String deliveryNo,
+    record StockDetail(String batchId, String receiptId, String contractLineId, Long sourceVersion, String deliveryNo,
+                       String countId, String countNumber,
                        String locationId, String locationCode, String locationName, MaterialSpecification specification,
                        String onHandQuantity, String availableQuantity, boolean locationFrozen) {}
-    record Movement(String movementId, String batchId, String receiptId, String contractLineId, long sourceVersion,
+    record Movement(String movementId, String batchId, String receiptId, String contractLineId, Long sourceVersion,
                     String deliveryNo, String locationId, String locationCode, String locationName,
                     MaterialSpecification specification, String sourceType, String sourceId, String quantity,
-                    String balanceAfter, String actorId, String actorName, String occurredAt) {}
+                    String balanceAfter, String actorId, String actorName, String occurredAt, String countNumber, String reason) {}
     private record Replay(String requestSnapshot, String responseSnapshot) {}
 
     private final JdbcClient db;
@@ -133,14 +139,39 @@ class WarehouseLedger {
     }
 
     void postInbound(String inboundId, String batchId, String locationId, BigDecimal quantity, String actor) {
-        var balance = db.sql("""
+        appendMovement(INBOUND, inboundId, batchId, locationId, quantity, balance(batchId, locationId).add(quantity), actor);
+    }
+
+    String createCountGainBatch(MaterialSpecification specification) {
+        String id = UUID.randomUUID().toString();
+        db.sql("INSERT INTO warehouse_batch(id, material_name, specification) VALUES (?, ?, ?)")
+                .params(id, specification.materialName(), write(specification.identity())).update();
+        return id;
+    }
+
+    void postCountAdjustment(String countId, String batchId, String locationId, BigDecimal book, BigDecimal actual,
+                             String actor, String reason) {
+        if (balance(batchId, locationId).compareTo(book) != 0) {
+            throw new ApiError(409, "COUNT_STOCK_CHANGED", "该批次库存已变化，请核对盘点记录").with("batchId", batchId);
+        }
+        String movementId = appendMovement(COUNT_ADJUSTMENT, countId, batchId, locationId, actual.subtract(book), actual, actor);
+        db.sql("INSERT INTO warehouse_count_adjustment(movement_id, reason) VALUES (?, ?)").params(movementId, reason).update();
+    }
+
+    private BigDecimal balance(String batchId, String locationId) {
+        return db.sql("""
                 SELECT COALESCE(SUM(quantity), 0) FROM warehouse_stock_movement WHERE batch_id = ? AND location_id = ?
-                """).params(batchId, locationId).query(BigDecimal.class).single().add(quantity);
+                """).params(batchId, locationId).query(BigDecimal.class).single();
+    }
+
+    private String appendMovement(String sourceType, String sourceId, String batchId, String locationId, BigDecimal quantity,
+                                  BigDecimal balanceAfter, String actor) {
+        String movementId = UUID.randomUUID().toString();
         db.sql("""
                 INSERT INTO warehouse_stock_movement(id, batch_id, location_id, source_type, source_id, quantity,
                     balance_after, actor_id, occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6))
-                """).params(UUID.randomUUID().toString(), batchId, locationId, INBOUND, inboundId, quantity,
-                balance, actor).update();
+                """).params(movementId, batchId, locationId, sourceType, sourceId, quantity, balanceAfter, actor).update();
+        return movementId;
     }
 
     Page<StockSummary> summaries(Filters filters, int page, int size) {
@@ -156,10 +187,14 @@ class WarehouseLedger {
         var total = stockQuery(BALANCES + "SELECT COUNT(*) " + STOCK_ROWS + FILTER, filters).query(Long.class).single();
         var items = paginate(stockQuery(BALANCES + """
                 SELECT b.*, r.delivery_no, l.id AS location_id, l.code AS location_code, l.name AS location_name,
-                    stock.balance, l.frozen
-                """ + STOCK_ROWS + FILTER + " ORDER BY r.arrived_at DESC, b.id, l.code", filters), page, size)
+                    stock.balance, l.frozen, gain_count.id AS count_id, gain_count.number AS count_number
+                """ + STOCK_ROWS + """
+                LEFT JOIN warehouse_count_extra gain ON gain.batch_id = b.id
+                LEFT JOIN warehouse_count gain_count ON gain_count.id = gain.count_id
+                """ + FILTER + " ORDER BY COALESCE(r.arrived_at, gain_count.finished_at) DESC, b.id, l.code", filters), page, size)
                 .query((row, index) -> new StockDetail(row.getString("id"), row.getString("receipt_id"),
-                        row.getString("contract_line_id"), row.getLong("source_version"), row.getString("delivery_no"),
+                        row.getString("contract_line_id"), row.getObject("source_version", Long.class), row.getString("delivery_no"),
+                        row.getString("count_id"), row.getString("count_number"),
                         row.getString("location_id"), row.getString("location_code"), row.getString("location_name"),
                         specification(row, "specification"),
                         quantity(row.getBigDecimal("balance")), quantity(row.getBoolean("frozen") ? BigDecimal.ZERO : row.getBigDecimal("balance")),
@@ -185,20 +220,27 @@ class WarehouseLedger {
                 """).param("ids", inboundIds).query(this::mapMovement).list();
     }
 
+    List<Movement> countAdjustments(String countId) {
+        return db.sql(movementSelect() + MOVEMENT_TABLES + """
+                WHERE stock.source_type = 'COUNT_ADJUSTMENT' AND stock.source_id = ? ORDER BY stock.occurred_at, stock.id
+                """).param(countId).query(this::mapMovement).list();
+    }
+
     private static String movementSelect() {
         return """
                 SELECT stock.*, b.receipt_id, b.contract_line_id, b.source_version, b.material_name, b.specification,
-                    r.delivery_no, l.code AS location_code, l.name AS location_name, actor.username
+                    r.delivery_no, l.code AS location_code, l.name AS location_name, actor.username,
+                    count_source.number AS count_number, adjustment.reason
                 """;
     }
 
     private Movement mapMovement(ResultSet row, int index) throws SQLException {
         return new Movement(row.getString("id"), row.getString("batch_id"), row.getString("receipt_id"),
-                row.getString("contract_line_id"), row.getLong("source_version"), row.getString("delivery_no"),
+                row.getString("contract_line_id"), row.getObject("source_version", Long.class), row.getString("delivery_no"),
                 row.getString("location_id"), row.getString("location_code"), row.getString("location_name"), specification(row, "specification"),
                 row.getString("source_type"), row.getString("source_id"), quantity(row.getBigDecimal("quantity")),
                 quantity(row.getBigDecimal("balance_after")), row.getString("actor_id"), row.getString("username"),
-                utc(row, "occurred_at"));
+                utc(row, "occurred_at"), row.getString("count_number"), row.getString("reason"));
     }
 
     private JdbcClient.StatementSpec movementQuery(String sql, Filters filter, String sourceType, String sourceId,
@@ -209,6 +251,10 @@ class WarehouseLedger {
 
     MaterialSpecification specification(ResultSet row, String column) throws SQLException {
         return new MaterialSpecification(row.getString("material_name"), read(row.getString(column), ContractAllocations.Specification.class));
+    }
+
+    String specificationJson(MaterialSpecification specification) {
+        return write(specification.identity());
     }
 
     private JdbcClient.StatementSpec stockQuery(String sql, Filters filter) {

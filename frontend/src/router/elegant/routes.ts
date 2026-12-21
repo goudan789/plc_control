@@ -143,7 +143,7 @@ export const generatedRoutes: GeneratedRoute[] = [
     meta: {
       title: 'warehouse-counts',
       i18nKey: 'route.warehouse-counts',
-      roles: ['WAREHOUSE_KEEPER'],
+      roles: ['WAREHOUSE_KEEPER', 'COUNT_REVIEWER'],
       icon: 'mdi:clipboard-list-outline',
       order: 11
     }

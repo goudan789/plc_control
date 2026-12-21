@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref, watch } from 'vue';
+import { RouterLink } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { fetchStockDetails, fetchStockMovements, fetchStockSummary, fetchWarehouseLocations, fetchWarehouseReceipt } from '@/service/api/warehouse';
@@ -66,8 +67,9 @@ const detailColumns: DataTableColumns<StockDetail> = [
     render: row => row.specification.materialName + ' · ' + row.specification.materialCode },
   { title: '规格', key: 'specification', minWidth: 165, render: row => specificationLabel(row.specification) },
   { title: '批次', key: 'batchId', minWidth: 125, render: row => row.batchId.slice(0, 8).toUpperCase() },
-  { title: '来源磅单', key: 'deliveryNo', minWidth: 160, render: row =>
-    h(NButton, { text: true, type: 'primary', onClick: () => sourceId.value = row.receiptId }, () => row.deliveryNo) },
+  { title: '批次来源', key: 'deliveryNo', minWidth: 170, render: row => row.countId
+    ? h(RouterLink, { class: 'text-primary', to: { path: '/warehouse-counts', query: { id: row.countId } } }, () => row.countNumber)
+    : h(NButton, { text: true, type: 'primary', disabled: !row.receiptId, onClick: () => sourceId.value = row.receiptId ?? undefined }, () => row.deliveryNo ?? '—') },
   { title: '库位', key: 'locationCode', minWidth: 145,
     render: row => h('div', [
       row.locationCode + ' · ' + row.locationName,
@@ -177,10 +179,10 @@ onMounted(async () => {
   </NCard>
   <NDrawer :show="Boolean(selected)" width="min(900px, 100vw)" @update:show="show => { if (!show) selected = undefined; }">
     <NDrawerContent title="库存流水" closable>
-      <p v-if="selected">{{ selected.deliveryNo }} · 批次 {{ selected.batchId }} · {{ selected.locationCode }}</p>
+      <p v-if="selected">{{ selected.deliveryNo ?? selected.countNumber }} · 批次 {{ selected.batchId }} · {{ selected.locationCode }}</p>
       <NAlert v-if="movementError" type="error">{{ movementError }}</NAlert>
       <NSpin :show="movementLoading">
-        <WarehouseMovements v-if="movements.length" :items="movements" inspect-receipt @receipt="id => sourceId = id" />
+        <WarehouseMovements v-if="movements.length" :items="movements" inspect-source @receipt="id => sourceId = id" />
         <NEmpty v-else-if="!movementLoading && !movementError" description="暂无流水" />
       </NSpin>
       <NPagination v-if="movementTotal > size" v-model:page="movementPage" class="mt-16px" :item-count="movementTotal" :page-size="size" />

@@ -96,10 +96,10 @@ export interface InboundInput {
 
 interface StockSource {
   batchId: string;
-  receiptId: string;
-  contractLineId: string;
-  sourceVersion: number;
-  deliveryNo: string;
+  receiptId: string | null;
+  contractLineId: string | null;
+  sourceVersion: number | null;
+  deliveryNo: string | null;
   locationId: string;
   locationCode: string;
   locationName: string;
@@ -114,6 +114,8 @@ export interface StockSummary {
 }
 
 export interface StockDetail extends StockSource {
+  countId: string | null;
+  countNumber: string | null;
   onHandQuantity: string;
   availableQuantity: string;
   locationFrozen: boolean;
@@ -128,6 +130,8 @@ export interface StockMovement extends StockSource {
   actorId: string;
   actorName: string;
   occurredAt: string;
+  countNumber: string | null;
+  reason: string | null;
 }
 
 export interface InboundDetail {
@@ -137,7 +141,8 @@ export interface InboundDetail {
   receiptLines: PendingReceiptLine[];
 }
 
-export type CountStatus = 'COUNTING' | 'COMPLETED' | 'CANCELLED';
+export type CountStatus = 'COUNTING' | 'PENDING_REVIEW' | 'COMPLETED' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
+export type CountDecision = 'APPROVE' | 'REJECT';
 
 export interface CountHeader {
   countId: string;
@@ -156,6 +161,9 @@ export interface CountHeader {
   finishedByName: string | null;
   finishedAt: string | null;
   cancelReason: string | null;
+  submittedBy: string | null;
+  submittedByName: string | null;
+  submittedAt: string | null;
   lineCount: number;
   recordedCount: number;
 }
@@ -168,7 +176,8 @@ export interface CountLineInput {
 
 export interface CountLine extends CountLineInput {
   batchId: string;
-  deliveryNo: string;
+  deliveryNo: string | null;
+  originCountNumber: string | null;
   specification: MaterialSpecification;
   bookQuantity: string;
 }
@@ -186,10 +195,32 @@ export interface PendingReceiptNote extends PendingReceiptNoteInput {
   unit: string;
 }
 
+export interface CountExtraInput {
+  specification: MaterialSpecification;
+  actualQuantity: string;
+  reason: string;
+}
+
+export interface CountExtraLine extends CountExtraInput {
+  extraLineId: string;
+  batchId: string | null;
+}
+
+export interface CountReview {
+  reviewerId: string;
+  reviewerName: string;
+  decision: CountDecision;
+  reason: string | null;
+  reviewedAt: string;
+}
+
 export interface CountDetail {
   count: CountHeader;
   lines: CountLine[];
   pendingReceiptNotes: PendingReceiptNote[];
+  extraLines: CountExtraLine[];
+  review: CountReview | null;
+  adjustments: StockMovement[];
 }
 
 interface PageParams {
@@ -272,6 +303,7 @@ export function startCount(data: { locationId: string; note: string; requestId: 
 
 export function saveCount(id: string, data: {
   version: number; requestId: string; countedLines: CountLineInput[]; pendingReceiptNotes?: PendingReceiptNoteInput[];
+  extraLines?: CountExtraInput[];
 }) {
   return request<CountDetail>({ url: counts + '/' + id, method: 'put', data });
 }
@@ -282,4 +314,8 @@ export function submitCount(id: string, data: { version: number; requestId: stri
 
 export function cancelCount(id: string, data: { version: number; requestId: string; reason: string }) {
   return request<CountDetail>({ url: counts + '/' + id + '/cancel', method: 'post', data });
+}
+
+export function reviewCount(id: string, data: { version: number; requestId: string; decision: CountDecision; reason: string }) {
+  return request<CountDetail>({ url: counts + '/' + id + '/review', method: 'post', data });
 }

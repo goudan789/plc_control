@@ -1269,7 +1269,8 @@ class HostApiTest {
         var signedIn = request(HttpMethod.POST, "/auth/login", null,
                 Map.of("username", "admin", "password", "integration-password"), 200);
         assertThat(signedIn.path("roles").valueStream().map(JsonNode::asText).toList())
-                .containsExactly("ADMIN", "DUTY", "REPAIR", "PURCHASE_BUYER", "PURCHASE_REVIEWER", "PURCHASE_RECEIVER", "WAREHOUSE_KEEPER");
+                .containsExactly("ADMIN", "DUTY", "REPAIR", "PURCHASE_BUYER", "PURCHASE_REVIEWER", "PURCHASE_RECEIVER",
+                        "WAREHOUSE_KEEPER", "COUNT_REVIEWER");
         String admin = signedIn.path("accessToken").asText();
         String actorId = signedIn.path("userId").asText();
         var host = connectHost();
@@ -2391,6 +2392,146 @@ class HostApiTest {
     }
 
     @Test
+    void warehouseCountApprovalPostsOnlyTheDifferenceAndSeparatelyAddsOneGainBatch() {
+        var keeper = login("keeper");
+        var bin = warehouseLocation(keeper, "COUNT-APPROVE");
+        var receipt = warehouseCountReceipt("20");
+        request(HttpMethod.POST, warehouseInboundPath(keeper, receipt, bin, "20") + "/confirm", keeper, receiptAction(1), 200);
+        var draft = request(HttpMethod.POST, "/warehouse/counts", keeper,
+                Map.of("locationId", bin.path("locationId").asText(), "requestId", UUID.randomUUID()), 201);
+        String id = draft.at("/count/countId").asText();
+        String path = "/warehouse/counts/" + id;
+        request(HttpMethod.PUT, path, keeper, Map.of("version", 1, "requestId", UUID.randomUUID(), "countedLines",
+                List.of(Map.of("countLineId", draft.at("/lines/0/countLineId").asText(), "actualQuantity", "19.8", "reason", "现场短少")),
+                "extraLines", List.of(Map.of("specification", Map.of("materialCode", "GAIN-COLD", "materialName", "盘盈冷轧卷", "unit", "T"),
+                        "actualQuantity", "0.4", "reason", "现场有卷，暂无来源"))), 200);
+        var pending = request(HttpMethod.POST, path + "/submit", keeper, receiptAction(2), 200);
+        assertThat(pending.at("/count/status").asText()).isEqualTo("PENDING_REVIEW");
+        assertThat(pending.at("/count/submittedByName").asText()).isEqualTo("keeper");
+        assertThat(pending.at("/count/locationFrozen").asBoolean()).isTrue();
+        var approved = request(HttpMethod.POST, path + "/review", login("admin"),
+                Map.of("version", 3, "requestId", UUID.randomUUID(), "decision", "APPROVE", "reason", "现场复核一致"), 200);
+        assertThat(approved.at("/count/status").asText()).isEqualTo("APPROVED");
+        assertThat(approved.at("/count/locationFrozen").asBoolean()).isFalse();
+        assertThat(approved.at("/review/reviewerName").asText()).isEqualTo("admin");
+        assertThat(approved.path("adjustments").findValuesAsText("quantity")).containsExactlyInAnyOrder("-0.200", "0.400");
+        assertThat(approved.path("adjustments").findValuesAsText("reason")).containsExactlyInAnyOrder("现场短少", "现场有卷，暂无来源");
+        var stock = request(HttpMethod.GET, "/warehouse/stocks/details?locationId=" + bin.path("locationId").asText(), keeper, null, 200);
+        assertThat(stock.path("items").findValuesAsText("onHandQuantity")).containsExactlyInAnyOrder("19.800", "0.400");
+        var gain = stock.path("items").valueStream().filter(item -> item.path("countId").asText().equals(id)).findFirst().orElseThrow();
+        assertThat(gain.path("deliveryNo").isNull()).isTrue();
+        assertThat(gain.path("batchId")).isEqualTo(approved.at("/extraLines/0/batchId"));
+        var next = request(HttpMethod.POST, "/warehouse/counts", keeper,
+                Map.of("locationId", bin.path("locationId").asText(), "requestId", UUID.randomUUID()), 201);
+        assertThat(next.path("lines").findValuesAsText("bookQuantity")).containsExactlyInAnyOrder("19.800", "0.400");
+        request(HttpMethod.POST, "/warehouse/counts/" + next.at("/count/countId").asText() + "/cancel", keeper,
+                closeAction(1, "结束复盘验收"), 200);
+    }
+
+    @Test
+    void warehouseCountRejectsSelfReviewAndKeepsBalancesWhenAnotherReviewerRejects() {
+        var admin = login("admin");
+        var reviewer = login("count-reviewer");
+        var keeper = login("keeper");
+        var bin = warehouseLocation(keeper, "COUNT-REJECT");
+        String locationId = bin.path("locationId").asText();
+        var pending = warehouseVariance(admin, bin, false);
+        String path = "/warehouse/counts/" + pending.at("/count/countId").asText();
+        assertThat(request(HttpMethod.GET, "/warehouse/counts?status=PENDING_REVIEW&locationId=" + locationId, reviewer, null, 200)
+                .path("total").asInt()).isEqualTo(1);
+        request(HttpMethod.GET, path, login("reviewer"), null, 403);
+        request(HttpMethod.POST, path + "/review", keeper, countReview(3, "APPROVE", null), 403);
+        assertThat(request(HttpMethod.POST, path + "/review", admin, countReview(3, "APPROVE", null), 403)
+                .path("code").asText()).isEqualTo("COUNT_SELF_REVIEW");
+        request(HttpMethod.POST, path + "/cancel", admin, closeAction(3, "已提审"), 409);
+        request(HttpMethod.POST, path + "/review", reviewer, countReview(3, "REJECT", null), 400);
+        var rejected = request(HttpMethod.POST, path + "/review", reviewer, countReview(3, "REJECT", "需要重新过磅"), 200);
+        assertThat(rejected.at("/count/status").asText()).isEqualTo("REJECTED");
+        assertThat(rejected.at("/count/locationFrozen").asBoolean()).isFalse();
+        assertThat(rejected.at("/review/reason").asText()).isEqualTo("需要重新过磅");
+        assertThat(rejected.path("adjustments").size()).isZero();
+        var next = request(HttpMethod.POST, "/warehouse/counts", keeper, Map.of("locationId", locationId, "requestId", UUID.randomUUID()), 201);
+        assertThat(next.at("/lines/0/bookQuantity").asText()).isEqualTo("20.000");
+        assertThat(next.at("/lines/0/actualQuantity").isNull()).isTrue();
+        request(HttpMethod.POST, "/warehouse/counts/" + next.at("/count/countId").asText() + "/cancel", keeper,
+                closeAction(1, "结束驳回复盘验收"), 200);
+    }
+
+    @Test
+    void warehouseCountConcurrentReviewsAndReplayOnlyPostOneAdjustment() throws Exception {
+        var keeper = login("keeper");
+        var actors = List.of(login("admin"), login("count-reviewer"));
+        var pending = warehouseVariance(keeper, warehouseLocation(keeper, "COUNT-REVIEW-RACE"), false);
+        String id = pending.at("/count/countId").asText();
+        String path = "/warehouse/counts/" + id + "/review";
+        var commands = List.of(countReview(3, "APPROVE", "复核一"), countReview(3, "APPROVE", "复核二"));
+        var start = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var attempts = java.util.stream.IntStream.range(0, 2).mapToObj(index -> workers.submit(() ->
+                    postTogether("/api/v1" + path, actors.get(index), commands.get(index), start))).toList();
+            var results = List.of(attempts.get(0).get(20, TimeUnit.SECONDS), attempts.get(1).get(20, TimeUnit.SECONDS));
+            assertThat(results.stream().map(item -> item.getStatusCode().value()).toList()).containsExactlyInAnyOrder(200, 409);
+            int winner = results.get(0).getStatusCode().value() == 200 ? 0 : 1;
+            assertThat(request(HttpMethod.POST, path, actors.get(winner), commands.get(winner), 200)).isEqualTo(results.get(winner).getBody());
+            var altered = new java.util.HashMap<>(commands.get(winner));
+            altered.put("reason", "修改意见后重试");
+            assertThat(request(HttpMethod.POST, path, actors.get(winner), altered, 409).path("code").asText()).isEqualTo("REQUEST_ID_CONFLICT");
+            assertThat(request(HttpMethod.GET, "/warehouse/stock-movements?sourceType=COUNT_ADJUSTMENT&sourceId=" + id, keeper,
+                    null, 200).path("total").asInt()).isEqualTo(1);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void warehouseCountReviewFailureRollsBackStockGainAuditAndUnfreeze() {
+        var keeper = login("keeper");
+        var reviewer = login("count-reviewer");
+        var bin = warehouseLocation(keeper, "COUNT-ROLLBACK");
+        var pending = warehouseVariance(keeper, bin, true);
+        String id = UUID.fromString(pending.at("/count/countId").asText()).toString();
+        String path = "/warehouse/counts/" + id;
+        var command = countReview(3, "APPROVE", null);
+        jdbc.sql("ALTER TABLE warehouse_action ADD CONSTRAINT test_count_review_posting CHECK (action <> 'REVIEW_COUNT' OR target_id <> '" + id + "')").update();
+        try {
+            request(HttpMethod.POST, path + "/review", reviewer, command, 500);
+            var unchanged = request(HttpMethod.GET, path, keeper, null, 200);
+            assertThat(unchanged.at("/count/status").asText()).isEqualTo("PENDING_REVIEW");
+            assertThat(unchanged.at("/count/locationFrozen").asBoolean()).isTrue();
+            assertThat(unchanged.path("review").isNull()).isTrue();
+            assertThat(unchanged.at("/extraLines/0/batchId").isNull()).isTrue();
+            var stock = request(HttpMethod.GET, "/warehouse/stocks/details?locationId=" + bin.path("locationId").asText(), keeper, null, 200);
+            assertThat(stock.path("items").findValuesAsText("onHandQuantity")).containsExactly("20.000");
+            assertThat(request(HttpMethod.GET, "/warehouse/stock-movements?sourceId=" + id, keeper, null, 200).path("total").asInt()).isZero();
+        } finally {
+            jdbc.sql("ALTER TABLE warehouse_action DROP CHECK test_count_review_posting").update();
+        }
+        assertThat(request(HttpMethod.POST, path + "/review", reviewer, command, 200).path("adjustments").size()).isEqualTo(2);
+    }
+
+    private JsonNode warehouseVariance(String actor, JsonNode bin, boolean gain) {
+        var receipt = warehouseCountReceipt("20");
+        request(HttpMethod.POST, warehouseInboundPath(actor, receipt, bin, "20") + "/confirm", actor, receiptAction(1), 200);
+        var count = request(HttpMethod.POST, "/warehouse/counts", actor,
+                Map.of("locationId", bin.path("locationId").asText(), "requestId", UUID.randomUUID()), 201);
+        String path = "/warehouse/counts/" + count.at("/count/countId").asText();
+        var body = new java.util.HashMap<String, Object>(receiptAction(1));
+        body.put("countedLines", List.of(Map.of("countLineId", count.at("/lines/0/countLineId").asText(),
+                "actualQuantity", "19.8", "reason", "现场短少")));
+        if (gain) body.put("extraLines", List.of(Map.of("specification", Map.of("materialCode", "ROLLBACK-GAIN", "materialName", "盘盈卷", "unit", "T"),
+                "actualQuantity", "0.4", "reason", "现场有卷，暂无来源")));
+        request(HttpMethod.PUT, path, actor, body, 200);
+        return request(HttpMethod.POST, path + "/submit", actor, receiptAction(2), 200);
+    }
+
+    private Map<String, Object> countReview(int version, String decision, String reason) {
+        var body = new java.util.HashMap<>(closeAction(version, reason));
+        body.put("decision", decision);
+        return body;
+    }
+
+    @Test
     void warehouseCountAllowsOneActiveCountAndOnlyItsStarterCanCancel() throws Exception {
         var keeper = login("keeper");
         var admin = login("admin");
@@ -2421,8 +2562,6 @@ class HostApiTest {
                     "countedLines", List.of(Map.of("countLineId", line, "actualQuantity", "0"))), 400);
             request(HttpMethod.PUT, path, starter, Map.of("version", 1, "requestId", UUID.randomUUID(),
                     "countedLines", List.of(Map.of("countLineId", line, "actualQuantity", "0", "reason", "现场尚未找到实物"))), 200);
-            assertThat(request(HttpMethod.POST, path + "/submit", starter, receiptAction(2), 409).path("code").asText())
-                    .isEqualTo("COUNT_HAS_DIFFERENCES");
             var cancel = closeAction(2, "交班后重新核点");
             request(HttpMethod.POST, path + "/cancel", other, cancel, 403);
             request(HttpMethod.POST, path + "/cancel", starter, receiptAction(2), 400);

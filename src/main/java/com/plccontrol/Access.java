@@ -21,8 +21,9 @@ class Access {
     static final String PURCHASE_REVIEWER = "PURCHASE_REVIEWER";
     static final String PURCHASE_RECEIVER = "PURCHASE_RECEIVER";
     static final String WAREHOUSE_KEEPER = "WAREHOUSE_KEEPER";
+    static final String WAREHOUSE_COUNT_REVIEWER = "COUNT_REVIEWER";
     private static final List<String> ADMIN_ROLES = List.of("ADMIN", "DUTY", "REPAIR", PURCHASE_BUYER,
-            PURCHASE_REVIEWER, PURCHASE_RECEIVER, WAREHOUSE_KEEPER);
+            PURCHASE_REVIEWER, PURCHASE_RECEIVER, WAREHOUSE_KEEPER, WAREHOUSE_COUNT_REVIEWER);
     private static final Set<String> WORKSHOP_ROLES = Set.of("ADMIN", "DUTY", "REPAIR");
     private static final SecureRandom RANDOM = new SecureRandom();
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
@@ -48,7 +49,8 @@ class Access {
                         existing, purchasePassword, "WORKSHOP_PURCHASE_INITIAL_PASSWORD");
             }
             if (!warehousePassword.isBlank()) {
-                seedUsers(Map.of("keeper", WAREHOUSE_KEEPER), existing, warehousePassword, "WORKSHOP_WAREHOUSE_INITIAL_PASSWORD");
+                seedUsers(Map.of("keeper", WAREHOUSE_KEEPER, "count-reviewer", WAREHOUSE_COUNT_REVIEWER),
+                        existing, warehousePassword, "WORKSHOP_WAREHOUSE_INITIAL_PASSWORD");
             }
         });
     }

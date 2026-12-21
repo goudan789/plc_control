@@ -266,15 +266,24 @@ CREATE TABLE IF NOT EXISTS warehouse_inbound_line (
 
 CREATE TABLE IF NOT EXISTS warehouse_batch (
     id CHAR(36) PRIMARY KEY,
-    receipt_id CHAR(36) NOT NULL,
-    contract_line_id CHAR(36) NOT NULL,
-    source_version BIGINT NOT NULL,
+    receipt_id CHAR(36),
+    contract_line_id CHAR(36),
+    source_version BIGINT,
     material_name VARCHAR(120) NOT NULL,
     specification JSON NOT NULL,
     UNIQUE (receipt_id, contract_line_id, source_version),
     FOREIGN KEY (receipt_id) REFERENCES purchase_receipt(id),
     FOREIGN KEY (contract_line_id) REFERENCES purchase_contract_line(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Existing installations had purchase-only batches. A count gain has no purchase source.
+SET @warehouse_batch_upgrade = IF(EXISTS(
+    SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'warehouse_batch'
+        AND column_name IN ('receipt_id', 'contract_line_id', 'source_version') AND is_nullable = 'NO'
+), 'ALTER TABLE warehouse_batch MODIFY receipt_id CHAR(36) NULL, MODIFY contract_line_id CHAR(36) NULL, MODIFY source_version BIGINT NULL', 'DO 0');
+PREPARE warehouse_batch_upgrade FROM @warehouse_batch_upgrade;
+EXECUTE warehouse_batch_upgrade;
+DEALLOCATE PREPARE warehouse_batch_upgrade;
 
 CREATE TABLE IF NOT EXISTS warehouse_stock_movement (
     id CHAR(36) PRIMARY KEY,
@@ -347,6 +356,44 @@ CREATE TABLE IF NOT EXISTS warehouse_count_receipt_note (
     note VARCHAR(200) NOT NULL,
     PRIMARY KEY (count_id, receipt_id, contract_line_id),
     FOREIGN KEY (count_id) REFERENCES warehouse_count(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_count_extra (
+    id CHAR(36) PRIMARY KEY,
+    count_id CHAR(36) NOT NULL,
+    position INT NOT NULL,
+    material_name VARCHAR(120) NOT NULL,
+    specification JSON NOT NULL,
+    actual_quantity DECIMAL(15,3) NOT NULL,
+    reason VARCHAR(200) NOT NULL,
+    batch_id CHAR(36) UNIQUE,
+    UNIQUE (count_id, position),
+    FOREIGN KEY (count_id) REFERENCES warehouse_count(id),
+    FOREIGN KEY (batch_id) REFERENCES warehouse_batch(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_count_submission (
+    count_id CHAR(36) PRIMARY KEY,
+    actor_id CHAR(36) NOT NULL,
+    submitted_at DATETIME(6) NOT NULL,
+    FOREIGN KEY (count_id) REFERENCES warehouse_count(id),
+    FOREIGN KEY (actor_id) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_count_review (
+    count_id CHAR(36) PRIMARY KEY,
+    reviewer_id CHAR(36) NOT NULL,
+    decision VARCHAR(12) NOT NULL,
+    reason VARCHAR(200),
+    reviewed_at DATETIME(6) NOT NULL,
+    FOREIGN KEY (count_id) REFERENCES warehouse_count(id),
+    FOREIGN KEY (reviewer_id) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_count_adjustment (
+    movement_id CHAR(36) PRIMARY KEY,
+    reason VARCHAR(200) NOT NULL,
+    FOREIGN KEY (movement_id) REFERENCES warehouse_stock_movement(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ingest_session (
