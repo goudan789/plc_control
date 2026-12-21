@@ -5,7 +5,7 @@ import { RouterLink } from 'vue-router';
 import { warehouseTime } from '@/views/warehouse-shared';
 
 const props = defineProps<{ items: StockMovement[]; inspectSource?: boolean }>();
-const emit = defineEmits<{ receipt: [receiptId: string]; transfer: [transferId: string] }>();
+const emit = defineEmits<{ receipt: [receiptId: string]; transfer: [transferId: string]; opening: [openingId: string] }>();
 const hasAdjustments = computed(() => props.items.some(item => item.reason));
 </script>
 
@@ -37,6 +37,7 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
                 :to="{ path: '/warehouse-counts', query: { id: movement.originCountId } }">
                 {{ movement.originCountNumber }}
               </RouterLink>
+              <span v-else-if="movement.openingId">期初 · {{ movement.sourceNote }}</span>
               <span v-else>{{ movement.deliveryNo ?? '—' }}</span>
             </template>
             <RouterLink v-else-if="inspectSource && movement.countNumber" class="text-primary" :to="{ path: '/warehouse-counts', query: { id: movement.sourceId } }">
@@ -45,6 +46,10 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
             <NButton v-else-if="inspectSource && movement.receiptId" text type="primary" @click="emit('receipt', movement.receiptId)">
               {{ movement.deliveryNo }}
             </NButton>
+            <NButton v-else-if="inspectSource && movement.openingId" text type="primary" @click="emit('opening', movement.openingId)">
+              期初 · {{ movement.openingId.slice(0, 8).toUpperCase() }}
+            </NButton>
+            <span v-else-if="movement.openingId">期初 · {{ movement.sourceNote }}</span>
             <template v-else>{{ movement.countNumber ?? movement.deliveryNo ?? '—' }}</template>
           </td>
           <td class="whitespace-nowrap">{{ movement.locationCode }} · {{ movement.locationName }}</td>

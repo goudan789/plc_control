@@ -270,7 +270,7 @@ class WarehouseCounts {
                     new BigDecimal(line.actualQuantity()), actor, line.reason());
         }
         for (var extra : extras(count.countId())) {
-            String batch = ledger.createCountGainBatch(extra.specification());
+            String batch = ledger.createNonPurchaseBatch(extra.specification());
             ledger.postCountAdjustment(count.countId(), batch, count.locationId(), BigDecimal.ZERO, new BigDecimal(extra.actualQuantity()),
                     actor, extra.reason());
             db.sql("UPDATE warehouse_count_extra SET batch_id = ? WHERE id = ?").params(batch, extra.extraLineId()).update();
@@ -392,26 +392,11 @@ class WarehouseCounts {
             if (specificationId != null && !specification.isMissingNode() && !specification.isNull()) {
                 throw ApiError.field(prefix + "specificationId", "请选择已有规格或填写新规格");
             }
-            result.add(new ExtraInput(specificationId == null ? readSpecification(specification, prefix + "specification.") : null, specificationId,
+            result.add(new ExtraInput(specificationId == null ? MaterialSpecification.read(specification, prefix + "specification.") : null, specificationId,
                     PlanDraft.decimal(row, "actualQuantity", prefix, true, true).setScale(3),
                     PlanDraft.text(row, "reason", prefix, 200, true)));
         }
         return List.copyOf(result);
-    }
-
-    private static MaterialSpecification readSpecification(JsonNode spec, String prefix) {
-        PlanDraft.requireObject(spec, Set.of("materialName", "materialCode", "material", "grade", "unit", "widthMm", "thicknessMm",
-                "widthToleranceMm", "thicknessToleranceMm"), prefix);
-        return new MaterialSpecification(PlanDraft.text(spec, "materialName", prefix, 120, true),
-                PlanDraft.text(spec, "materialCode", prefix, 64, true), PlanDraft.text(spec, "material", prefix, 80, false),
-                PlanDraft.text(spec, "grade", prefix, 80, false), PlanDraft.text(spec, "unit", prefix, 20, true),
-                dimension(spec, "widthMm", prefix, true), dimension(spec, "thicknessMm", prefix, true),
-                dimension(spec, "widthToleranceMm", prefix, false), dimension(spec, "thicknessToleranceMm", prefix, false));
-    }
-
-    private static String dimension(JsonNode spec, String field, String prefix, boolean positive) {
-        var value = PlanDraft.decimal(spec, field, prefix, false, positive);
-        return value == null ? null : quantity(value);
     }
 
     private static String id(JsonNode node, String name, String prefix) {

@@ -69,4 +69,7 @@ if (-not (Test-WorkshopPort)) {
     }
 }
 if (-not (Test-WorkshopDatabase)) { throw 'Unexpected MySQL instance on port 13316.' }
+$openingTestSetup = "CREATE DATABASE IF NOT EXISTS plc_control_opening_test CHARACTER SET utf8mb4; GRANT ALL ON plc_control_opening_test.* TO 'plc_control'@'localhost';"
+& (Join-Path $mysqlBin 'mysql.exe') "--defaults-file=$adminFile" --connect-timeout=2 -e $openingTestSetup
+if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the isolated opening-stock test database.' }
 Write-Host "Local MySQL configured on 127.0.0.1:$env:MYSQL_PORT"

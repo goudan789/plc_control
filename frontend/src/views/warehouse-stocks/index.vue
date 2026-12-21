@@ -8,6 +8,7 @@ import type { StockDetail, StockMovement, StockSummary, TransferDetail, Warehous
 import WarehouseMovements from '@/components/business/warehouse-movements.vue';
 import { specificationLabel, warehouseTime } from '../warehouse-shared';
 import TransferDialog from './transfer-dialog.vue';
+import OpeningStocks from './opening-stocks.vue';
 
 const locations = ref<WarehouseLocation[]>([]);
 const search = ref({ materialCode: '', deliveryNo: '', locationId: null as string | null });
@@ -37,6 +38,8 @@ const transferId = ref<string>();
 const transferDetail = ref<TransferDetail>();
 const transferLoading = ref(false);
 const transferError = ref('');
+const openingShown = ref(false);
+const openingId = ref<string>();
 const refresh = ref(0);
 const options = computed(() => locations.value.map(row => ({ label: row.code + ' · ' + row.name, value: row.locationId })));
 
@@ -62,6 +65,11 @@ function showTransfer(id: string) {
   transferId.value = id;
 }
 
+function showOpenings(id?: string) {
+  openingId.value = id;
+  openingShown.value = true;
+}
+
 function transferSaved(transfer: TransferDetail) {
   transferStock.value = undefined;
   refresh.value++;
@@ -75,6 +83,7 @@ const summaryColumns: DataTableColumns<StockSummary> = [
   { title: '单位', key: 'unit', width: 78, render: row => row.specification.unit },
   { title: '账面量', key: 'onHandQuantity', minWidth: 110 },
   { title: '可发量', key: 'availableQuantity', minWidth: 110 },
+  { title: '期初批次现存', key: 'openingQuantity', minWidth: 120 },
   { title: '操作', key: 'show', width: 110, render: row =>
     h(NButton, { text: true, type: 'primary', onClick: () => drill(row) }, () => '查看明细') }
 ];
@@ -84,9 +93,17 @@ const detailColumns: DataTableColumns<StockDetail> = [
     render: row => row.specification.materialName + ' · ' + row.specification.materialCode },
   { title: '规格', key: 'specification', minWidth: 165, render: row => specificationLabel(row.specification) },
   { title: '批次', key: 'batchId', minWidth: 125, render: row => row.batchId.slice(0, 8).toUpperCase() },
-  { title: '批次来源', key: 'deliveryNo', minWidth: 170, render: row => row.countId
-    ? h(RouterLink, { class: 'text-primary', to: { path: '/warehouse-counts', query: { id: row.countId } } }, () => row.countNumber)
-    : h(NButton, { text: true, type: 'primary', disabled: !row.receiptId, onClick: () => sourceId.value = row.receiptId ?? undefined }, () => row.deliveryNo ?? '—') },
+  { title: '批次来源', key: 'source', minWidth: 170, render: row => {
+    if (row.openingId) {
+      return h(NButton, { text: true, type: 'primary', onClick: () => showOpenings(row.openingId ?? undefined) },
+        () => '期初 · ' + row.openingId?.slice(0, 8).toUpperCase());
+    }
+    if (row.countId) {
+      return h(RouterLink, { class: 'text-primary', to: { path: '/warehouse-counts', query: { id: row.countId } } }, () => row.countNumber);
+    }
+    return h(NButton, { text: true, type: 'primary', disabled: !row.receiptId,
+      onClick: () => sourceId.value = row.receiptId ?? undefined }, () => row.deliveryNo ?? '—');
+  } },
   { title: '库位', key: 'locationCode', minWidth: 145,
     render: row => h('div', [
       row.locationCode + ' · ' + row.locationName,
@@ -189,6 +206,9 @@ onMounted(async () => {
 
 <template>
   <NCard title="库存查询">
+    <template #header-extra>
+      <NButton secondary type="primary" @click="showOpenings()">期初库存</NButton>
+    </template>
     <NTabs type="line" :value="tab" @update:value="switchTab">
       <NTab name="summary">规格汇总</NTab>
       <NTab name="details">批次与库位</NTab>
@@ -205,7 +225,7 @@ onMounted(async () => {
     <NTag v-if="tab === 'details' && specification" class="mt-12px" closable @close="switchTab('details')">
       {{ specification.specification.materialName }} · {{ specification.specification.materialCode }} · {{ specificationLabel(specification.specification) }}
     </NTag>
-    <NDataTable v-if="tab === 'summary'" class="mt-16px" :columns="summaryColumns" :data="summaries" :loading="busy" :scroll-x="790" />
+    <NDataTable v-if="tab === 'summary'" class="mt-16px" :columns="summaryColumns" :data="summaries" :loading="busy" :scroll-x="910" />
     <NDataTable v-else class="mt-16px" :columns="detailColumns" :data="details" :loading="busy" :scroll-x="1170" />
     <div class="mt-16px flex items-center justify-between gap-8px">
       <span class="text-sm">共 {{ total }} 条</span>
@@ -214,16 +234,20 @@ onMounted(async () => {
   </NCard>
   <NDrawer :show="Boolean(selected)" width="min(900px, 100vw)" @update:show="show => { if (!show) selected = undefined; }">
     <NDrawerContent title="库存流水" closable>
-      <p v-if="selected">{{ selected.deliveryNo ?? selected.countNumber }} · 批次 {{ selected.batchId }} · {{ selected.locationCode }}</p>
+      <p v-if="selected">
+        {{ selected.deliveryNo ?? selected.countNumber ?? '期初库存' }} · 批次 {{ selected.batchId }} · {{ selected.locationCode }}
+      </p>
       <NAlert v-if="movementError" type="error">{{ movementError }}</NAlert>
       <NSpin :show="movementLoading">
         <WarehouseMovements v-if="movements.length" :items="movements" inspect-source
-          @receipt="id => sourceId = id" @transfer="showTransfer" />
+          @receipt="id => sourceId = id" @transfer="showTransfer" @opening="showOpenings" />
         <NEmpty v-else-if="!movementLoading && !movementError" description="暂无流水" />
       </NSpin>
       <NPagination v-if="movementTotal > size" v-model:page="movementPage" class="mt-16px" :item-count="movementTotal" :page-size="size" />
     </NDrawerContent>
   </NDrawer>
+  <OpeningStocks :show="openingShown" :opening-id="openingId" :locations="locations"
+    @close="openingShown = false" @confirmed="refresh++" />
   <TransferDialog :stock="transferStock" @close="transferStock = undefined" @saved="transferSaved" />
   <NModal :show="Boolean(transferId)" preset="card" title="移库记录" class="max-w-[min(860px,calc(100vw-32px))]"
     @update:show="show => { if (!show) transferId = undefined; }">

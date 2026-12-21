@@ -111,11 +111,14 @@ export interface StockSummary {
   specificationKey: string;
   onHandQuantity: string;
   availableQuantity: string;
+  openingQuantity: string;
 }
 
 export interface StockDetail extends StockSource {
   countId: string | null;
   countNumber: string | null;
+  openingId: string | null;
+  sourceNote: string | null;
   onHandQuantity: string;
   availableQuantity: string;
   locationFrozen: boolean;
@@ -133,7 +136,38 @@ export interface StockMovement extends StockSource {
   countNumber: string | null;
   originCountId: string | null;
   originCountNumber: string | null;
+  openingId: string | null;
+  sourceNote: string | null;
   reason: string | null;
+}
+
+export type OpeningDraft = {
+  locationId: string;
+  quantity: string;
+  sourceNote: string;
+} & ({ specification: MaterialSpecification } | { specificationId: string });
+
+export interface OpeningStock {
+  openingId: string;
+  status: 'DRAFT' | 'CONFIRMED';
+  version: number;
+  batchId: string | null;
+  specification: MaterialSpecification;
+  locationId: string;
+  locationCode: string;
+  locationName: string;
+  locationFrozen: boolean;
+  quantity: string;
+  sourceNote: string;
+  createdByName: string;
+  createdAt: string;
+  confirmedByName: string | null;
+  confirmedAt: string | null;
+}
+
+export interface OpeningDetail {
+  opening: OpeningStock;
+  movements: StockMovement[];
 }
 
 export interface TransferInput {
@@ -266,6 +300,7 @@ const locations = prefix + '/locations';
 const pending = prefix + '/pending-receipts';
 const counts = prefix + '/counts';
 const transfers = prefix + '/transfers';
+const openings = prefix + '/opening-stocks';
 
 export function fetchWarehouseLocations(signal?: AbortSignal) {
   return request<WarehouseLocation[]>({ url: locations, signal });
@@ -321,6 +356,22 @@ export function createTransfer(data: TransferInput) {
 
 export function fetchTransfer(id: string, signal: AbortSignal) {
   return request<TransferDetail>({ url: transfers + '/' + id, signal });
+}
+
+export function fetchOpeningStocks(params: PageParams, signal: AbortSignal) {
+  return request<WarehousePage<OpeningStock> & { acceptingOpeningStock: boolean }>({ url: openings, params, signal });
+}
+
+export function fetchOpeningStock(id: string, signal: AbortSignal) {
+  return request<OpeningDetail>({ url: openings + '/' + id, signal });
+}
+
+export function createOpeningStock(data: OpeningDraft & { requestId: string }) {
+  return request<OpeningDetail>({ url: openings, method: 'post', data });
+}
+
+export function confirmOpeningStock(id: string, data: { version: number; requestId: string }) {
+  return request<OpeningDetail>({ url: openings + '/' + id + '/confirm', method: 'post', data });
 }
 
 export function fetchCounts(params: PageParams & { locationId?: string; status?: CountStatus }, signal: AbortSignal) {

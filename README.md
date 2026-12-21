@@ -31,7 +31,7 @@ mvn.cmd clean package
 
 Spring Boot 把 `frontend/dist` 打包为静态页面。开发前端时，也可在 Spring Boot 运行于 8080 端口后，在 `frontend` 目录执行 `pnpm.cmd dev`，从 9527 端口访问开发页面。开发请求通过 Vite 转发到现有的 `/api/v1`。
 
-脚本在本机回环地址的 13316 端口启动单独的 MySQL 实例，数据和随机凭据保存在已忽略的 `.local` 目录。应用使用 `plc_control`，HTTP 集成测试使用 `plc_control_test`。每次打开新的 PowerShell 运行平台或测试前，先执行上面的点调用以载入连接信息。使用自备数据库时，可预建同名的两个空库，设置 `MYSQL_PORT`、`MYSQL_USER` 和 `MYSQL_PASSWORD` 后直接打包。
+脚本在本机回环地址的 13316 端口启动单独的 MySQL 实例，数据和随机凭据保存在已忽略的 `.local` 目录。应用使用 `plc_control`，HTTP 集成测试使用 `plc_control_test` 和 `plc_control_opening_test`。期初库存测试使用独立的账本，可重复验证首次日常记账。每次打开新的 PowerShell 运行平台或测试前，先执行上面的点调用以载入连接信息。使用自备数据库时，可预建这三个空库，设置 `MYSQL_PORT`、`MYSQL_USER` 和 `MYSQL_PASSWORD` 后直接打包。
 
 ### 2. 登录并登记
 

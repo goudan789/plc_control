@@ -1,0 +1,247 @@
+package com.plccontrol;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.http.HttpMethod.GET;
+import static org.springframework.http.HttpMethod.POST;
+import static org.springframework.http.HttpMethod.PUT;
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"workshop.initial-password=integration-password", "workshop.count-reviewer-initial-password=integration-password",
+                "workshop.scan.enabled=false", "spring.datasource.url=jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/plc_control_opening_test?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"})
+class WarehouseOpeningApiTest {
+    private static final String OPENINGS = "/warehouse/opening-stocks";
+    @Autowired TestRestTemplate client;
+    @Autowired JdbcClient db;
+    private String keeper;
+
+    @BeforeEach
+    void startWithAnEmptyLedger() {
+        assertThat(db.sql("SELECT DATABASE()").query(String.class).single()).isEqualTo("plc_control_opening_test");
+        db.sql("DELETE FROM warehouse_count_adjustment").update();
+        db.sql("DELETE FROM warehouse_stock_movement").update();
+        keeper = login("keeper");
+    }
+
+    @Test
+    void confirmsTwoOpeningBatchesAndKeepsTheOriginalSourceAndOperator() {
+        String bin = location();
+        String code = "OPEN-" + UUID.randomUUID();
+        var draft = opening(bin, code);
+        String path = OPENINGS + "/" + draft.at("/opening/openingId").asText();
+        assertThat(draft.at("/opening/status").asText()).isEqualTo("DRAFT");
+        assertThat(draft.at("/opening/batchId").isNull()).isTrue();
+        assertThat(api(GET, "/warehouse/stocks/details?materialCode=" + code, keeper, null, 200).path("total").asInt()).isZero();
+        assertThat(api(GET, "/warehouse/material-specs?keyword=" + code, keeper, null, 200).path("total").asInt()).isZero();
+
+        var action = action(1);
+        var first = api(POST, path + "/confirm", keeper, action, 200);
+        assertThat(first.at("/opening/status").asText()).isEqualTo("CONFIRMED");
+        assertThat(first.at("/opening/confirmedByName").asText()).isEqualTo("keeper");
+        assertThat(first.at("/opening/confirmedAt").asText()).isNotBlank();
+        assertThat(first.at("/movements/0/sourceType").asText()).isEqualTo("OPENING_STOCK");
+        assertThat(api(POST, path + "/confirm", keeper, action, 200)).isEqualTo(first);
+
+        String specId = api(GET, "/warehouse/material-specs?keyword=" + code, keeper, null, 200).at("/items/0/specificationId").asText();
+        var secondDraft = api(POST, OPENINGS, keeper, Map.of("specificationId", specId, "locationId", bin, "quantity", "2",
+                "sourceNote", "旧台账第二批", "requestId", UUID.randomUUID()), 201);
+        var second = api(POST, OPENINGS + "/" + secondDraft.at("/opening/openingId").asText() + "/confirm", keeper, action(1), 200);
+        assertThat(second.at("/opening/batchId")).isNotEqualTo(first.at("/opening/batchId"));
+        var stock = api(GET, "/warehouse/stocks/details?materialCode=" + code, keeper, null, 200);
+        assertThat(stock.path("items").findValuesAsText("sourceNote")).containsExactlyInAnyOrder("上线前台账", "旧台账第二批");
+        var summary = api(GET, "/warehouse/stocks/summary?materialCode=" + code, keeper, null, 200);
+        assertThat(summary.at("/items/0/onHandQuantity").asText()).isEqualTo("5.000");
+        assertThat(summary.at("/items/0/openingQuantity").asText()).isEqualTo("5.000");
+        assertThat(api(GET, path, keeper, null, 200)).isEqualTo(first);
+    }
+
+    @Test
+    void frozenBinBlocksConfirmingButAnUnrelatedBinCanPostOpeningStock() {
+        String bin = location();
+        var count = api(POST, "/warehouse/counts", keeper, Map.of("locationId", bin, "requestId", UUID.randomUUID()), 201);
+        String path = openingPath(opening(bin, "FROZEN-" + UUID.randomUUID()));
+        api(POST, path + "/confirm", login("buyer"), action(1), 403);
+        var attempt = action(1);
+        var frozen = api(POST, path + "/confirm", keeper, attempt, 409);
+        assertThat(frozen.path("code").asText()).isEqualTo("LOCATION_FROZEN");
+        assertThat(frozen.path("locationId").asText()).isEqualTo(bin);
+        assertThat(api(GET, path, keeper, null, 200).path("movements").size()).isZero();
+
+        var other = opening(location(), "OTHER-" + UUID.randomUUID());
+        api(POST, openingPath(other) + "/confirm", keeper, action(1), 200);
+        api(POST, "/warehouse/counts/" + count.at("/count/countId").asText() + "/cancel", keeper,
+                Map.of("version", 1, "reason", "完成冻结验收", "requestId", UUID.randomUUID()), 200);
+        api(POST, path + "/confirm", keeper, attempt, 200);
+    }
+
+    @Test
+    void openingPeriodClosesOnlyOnceTheCountAdjustmentIsPosted() {
+        String bin = location();
+        String openingPath = openingPath(opening(bin, "BEFORE-COUNT-" + UUID.randomUUID()));
+        String countId = api(POST, "/warehouse/counts", keeper, Map.of("locationId", bin, "requestId", UUID.randomUUID()), 201)
+                .at("/count/countId").asText();
+        String count = "/warehouse/counts/" + countId;
+        api(PUT, count, keeper, Map.of("version", 1, "requestId", UUID.randomUUID(), "extraLines",
+                List.of(Map.of("specification", Map.of("materialCode", "GAIN-" + UUID.randomUUID(), "materialName", "盘盈钢卷", "unit", "T"),
+                        "actualQuantity", "1.25", "reason", "核对账外实物"))), 200);
+        api(POST, count + "/submit", keeper, action(2), 200);
+        assertThat(api(GET, OPENINGS, keeper, null, 200).path("acceptingOpeningStock").asBoolean()).isTrue();
+        api(POST, count + "/review", login("count-reviewer"),
+                Map.of("version", 3, "requestId", UUID.randomUUID(), "decision", "APPROVE"), 200);
+        assertClosed(openingPath, bin);
+    }
+
+    @Test
+    void firstTransferCompetesWithAnOpeningConfirmationUnderTheWarehouseLock() throws Exception {
+        String from = location();
+        String to = location();
+        var existing = openingPath(opening(from, "TRANSFER-BASE-" + UUID.randomUUID()));
+        var originalAction = action(1);
+        var posted = api(POST, existing + "/confirm", keeper, originalAction, 200);
+        String racePath = openingPath(opening(to, "TRANSFER-RACE-" + UUID.randomUUID()));
+        String unused = openingPath(opening(to, "TRANSFER-WAIT-" + UUID.randomUUID()));
+        raceWithFirstDayPosting(racePath, "/warehouse/transfers", Map.of("batchId", posted.at("/opening/batchId").asText(),
+                "fromLocationId", from, "toLocationId", to, "quantity", "1", "requestId", UUID.randomUUID()), 201);
+        assertClosed(unused, to);
+        assertThat(api(POST, existing + "/confirm", keeper, originalAction, 200)).isEqualTo(posted);
+        var source = api(GET, "/warehouse/stock-movements?batchId=" + posted.at("/opening/batchId").asText()
+                + "&sourceType=TRANSFER", keeper, null, 200);
+        assertThat(source.path("items").findValuesAsText("sourceNote")).containsExactly("上线前台账", "上线前台账");
+    }
+
+    @Test
+    void firstPurchaseInboundCompetesWithAnOpeningConfirmationUnderTheWarehouseLock() throws Exception {
+        String bin = location();
+        String receipt = pendingInboundConfirmation(bin);
+        String racePath = openingPath(opening(bin, "INBOUND-RACE-" + UUID.randomUUID()));
+        String unused = openingPath(opening(bin, "INBOUND-WAIT-" + UUID.randomUUID()));
+        raceWithFirstDayPosting(racePath, receipt, action(1), 200);
+        assertClosed(unused, bin);
+    }
+
+    private void assertClosed(String draft, String bin) {
+        assertThat(api(GET, OPENINGS, keeper, null, 200).path("acceptingOpeningStock").asBoolean()).isFalse();
+        var blocked = api(POST, draft + "/confirm", keeper, action(1), 409);
+        assertThat(blocked.path("code").asText()).isEqualTo("OPENING_STOCK_CLOSED");
+        assertThat(api(GET, draft, keeper, null, 200).at("/opening/status").asText()).isEqualTo("DRAFT");
+        assertThat(api(GET, draft, keeper, null, 200).path("movements").size()).isZero();
+        assertThat(api(POST, OPENINGS, keeper, openingInput(bin, "LATE-" + UUID.randomUUID()), 409).path("code").asText())
+                .isEqualTo("OPENING_STOCK_CLOSED");
+    }
+
+    private void raceWithFirstDayPosting(String opening, String daily, Map<String, Object> dailyInput, int dailyStatus) throws Exception {
+        var gate = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        var command = action(1);
+        try {
+            var first = pool.submit(() -> {
+                gate.await(10, TimeUnit.SECONDS);
+                return exchange(POST, opening + "/confirm", keeper, command);
+            });
+            var second = pool.submit(() -> {
+                gate.await(10, TimeUnit.SECONDS);
+                return exchange(POST, daily, keeper, dailyInput);
+            });
+            var result = first.get(15, TimeUnit.SECONDS);
+            var dailyResult = second.get(15, TimeUnit.SECONDS);
+            assertThat(dailyResult.getStatusCode().value()).isEqualTo(dailyStatus);
+            if (result.getStatusCode().value() == 200) {
+                var openedAt = Instant.parse(result.getBody().at("/movements/0/occurredAt").asText());
+                var dailyAt = Instant.parse(dailyResult.getBody().at("/movements/0/occurredAt").asText());
+                assertThat(openedAt).isBeforeOrEqualTo(dailyAt);
+                assertThat(api(POST, opening + "/confirm", keeper, command, 200)).isEqualTo(result.getBody());
+                assertThat(api(GET, opening, keeper, null, 200).path("movements").size()).isOne();
+            } else {
+                assertThat(result.getStatusCode().value()).isEqualTo(409);
+                assertThat(result.getBody().path("code").asText()).isEqualTo("OPENING_STOCK_CLOSED");
+                assertThat(api(GET, opening, keeper, null, 200).path("movements").size()).isZero();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private String pendingInboundConfirmation(String bin) {
+        String buyer = login("buyer");
+        String receiver = login("receiver");
+        String code = "IN-" + UUID.randomUUID().toString().substring(0, 20);
+        var supplier = api(POST, "/purchase/suppliers", buyer, Map.of("code", code, "name", "首批供应商", "type", "原料"), 201);
+        var plan = api(POST, "/purchase/plans", buyer, Map.of("department", "冲压车间", "purpose", "首笔入库验收", "neededOn", "2090-01-20",
+                "lines", List.of(Map.of("materialCode", code, "materialName", "首批冷轧卷", "unit", "T", "quantity", "4"))), 201);
+        String planPath = "/purchase/plans/" + plan.path("planId").asText();
+        api(POST, planPath + "/submit", buyer, action(1), 200);
+        api(POST, planPath + "/review", login("reviewer"), Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "APPROVE"), 200);
+        var allocations = List.of(Map.of("planLineId", plan.at("/lines/0/planLineId").asText(), "quantity", "4"));
+        var contract = api(POST, "/purchase/contracts", buyer, Map.of("number", code, "supplierId", supplier.path("supplierId").asText(),
+                "signedOn", "2090-01-18", "lines", List.of(Map.of("quantity", "4", "allocations", allocations))), 201);
+        String contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        api(POST, contractPath + "/activate", buyer, action(1), 200);
+        String lineId = contract.at("/lines/0/contractLineId").asText();
+        var receipt = api(POST, contractPath + "/receipts", receiver, Map.of("deliveryNo", code, "arrivedAt", "2090-01-19T14:05:00+08:00",
+                "lines", List.of(Map.of("contractLineId", lineId, "weighedQuantity", "4", "acceptedQuantity", "4", "returnedQuantity", "0",
+                        "allocations", allocations))), 201);
+        var formal = api(POST, "/purchase/receipts/" + receipt.path("receiptId").asText() + "/submit", receiver, action(1), 200);
+        var inbound = api(POST, "/warehouse/inbounds", keeper, Map.of("receiptId", formal.path("receiptId").asText(),
+                "sourceVersion", formal.path("version").asLong(), "requestId", UUID.randomUUID(),
+                "lines", List.of(Map.of("contractLineId", lineId, "locationId", bin, "quantity", "4"))), 201);
+        return "/warehouse/inbounds/" + inbound.at("/inbound/inboundId").asText() + "/confirm";
+    }
+
+    private static String openingPath(JsonNode draft) {
+        return OPENINGS + "/" + draft.at("/opening/openingId").asText();
+    }
+
+    private JsonNode opening(String bin, String code) {
+        return api(POST, OPENINGS, keeper, openingInput(bin, code), 201);
+    }
+
+    private static Map<String, Object> openingInput(String bin, String code) {
+        return Map.of("specification", Map.of("materialCode", code, "materialName", "期初冷轧卷", "unit", "T"),
+                "locationId", bin, "quantity", "3", "sourceNote", "上线前台账", "requestId", UUID.randomUUID());
+    }
+
+    private String location() {
+        return api(POST, "/warehouse/locations", keeper, Map.of("code", "OP-" + UUID.randomUUID().toString().substring(0, 12),
+                "name", "期初验收库位", "requestId", UUID.randomUUID()), 201).path("locationId").asText();
+    }
+
+    private static Map<String, Object> action(int version) {
+        return Map.of("version", version, "requestId", UUID.randomUUID());
+    }
+
+    private String login(String username) {
+        return api(POST, "/auth/login", null, Map.of("username", username, "password", "integration-password"), 200)
+                .path("accessToken").asText();
+    }
+
+    private JsonNode api(HttpMethod method, String path, String token, Object input, int status) {
+        var response = exchange(method, path, token, input);
+        assertThat(response.getStatusCode().value()).as("%s %s %s", method, path, response.getBody()).isEqualTo(status);
+        return response.getBody();
+    }
+
+    private ResponseEntity<JsonNode> exchange(HttpMethod method, String path, String token, Object input) {
+        var headers = new HttpHeaders();
+        if (token != null) headers.setBearerAuth(token);
+        return client.exchange("/api/v1" + path, method, new HttpEntity<>(input, headers), JsonNode.class);
+    }
+}

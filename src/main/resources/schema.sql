@@ -285,6 +285,26 @@ PREPARE warehouse_batch_upgrade FROM @warehouse_batch_upgrade;
 EXECUTE warehouse_batch_upgrade;
 DEALLOCATE PREPARE warehouse_batch_upgrade;
 
+CREATE TABLE IF NOT EXISTS warehouse_opening_stock (
+    id CHAR(36) PRIMARY KEY,
+    batch_id CHAR(36) UNIQUE,
+    location_id CHAR(36) NOT NULL,
+    material_name VARCHAR(120) NOT NULL,
+    specification JSON NOT NULL,
+    quantity DECIMAL(15,3) NOT NULL,
+    source_note VARCHAR(500) NOT NULL,
+    version BIGINT NOT NULL,
+    created_by CHAR(36) NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    confirmed_by CHAR(36),
+    confirmed_at DATETIME(6),
+    INDEX (created_at, id),
+    FOREIGN KEY (batch_id) REFERENCES warehouse_batch(id),
+    FOREIGN KEY (location_id) REFERENCES warehouse_location(id),
+    FOREIGN KEY (created_by) REFERENCES workshop_user(id),
+    FOREIGN KEY (confirmed_by) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS warehouse_transfer (
     id CHAR(36) PRIMARY KEY,
     batch_id CHAR(36) NOT NULL,
