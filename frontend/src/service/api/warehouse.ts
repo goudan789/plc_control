@@ -116,6 +116,7 @@ export interface StockSummary {
 export interface StockDetail extends StockSource {
   onHandQuantity: string;
   availableQuantity: string;
+  locationFrozen: boolean;
 }
 
 export interface StockMovement extends StockSource {
@@ -136,6 +137,61 @@ export interface InboundDetail {
   receiptLines: PendingReceiptLine[];
 }
 
+export type CountStatus = 'COUNTING' | 'COMPLETED' | 'CANCELLED';
+
+export interface CountHeader {
+  countId: string;
+  number: string;
+  locationId: string;
+  locationCode: string;
+  locationName: string;
+  locationFrozen: boolean;
+  status: CountStatus;
+  version: number;
+  note: string | null;
+  startedBy: string;
+  startedByName: string;
+  startedAt: string;
+  finishedBy: string | null;
+  finishedByName: string | null;
+  finishedAt: string | null;
+  cancelReason: string | null;
+  lineCount: number;
+  recordedCount: number;
+}
+
+export interface CountLineInput {
+  countLineId: string;
+  actualQuantity: string | null;
+  reason: string | null;
+}
+
+export interface CountLine extends CountLineInput {
+  batchId: string;
+  deliveryNo: string;
+  specification: MaterialSpecification;
+  bookQuantity: string;
+}
+
+export interface PendingReceiptNoteInput {
+  receiptId: string;
+  contractLineId: string;
+  quantity: string;
+  note: string;
+}
+
+export interface PendingReceiptNote extends PendingReceiptNoteInput {
+  deliveryNo: string;
+  materialName: string;
+  unit: string;
+}
+
+export interface CountDetail {
+  count: CountHeader;
+  lines: CountLine[];
+  pendingReceiptNotes: PendingReceiptNote[];
+}
+
 interface PageParams {
   page: number;
   size: number;
@@ -152,6 +208,7 @@ const prefix = '/warehouse';
 const inbounds = prefix + '/inbounds';
 const locations = prefix + '/locations';
 const pending = prefix + '/pending-receipts';
+const counts = prefix + '/counts';
 
 export function fetchWarehouseLocations(signal?: AbortSignal) {
   return request<WarehouseLocation[]>({ url: locations, signal });
@@ -199,4 +256,30 @@ export function fetchStockDetails(params: StockParams, signal: AbortSignal) {
 }
 export function fetchStockMovements(params: PageParams & { batchId: string; locationId: string }, signal: AbortSignal) {
   return request<WarehousePage<StockMovement>>({ url: prefix + '/stock-movements', params, signal });
+}
+
+export function fetchCounts(params: PageParams & { locationId?: string; status?: CountStatus }, signal: AbortSignal) {
+  return request<WarehousePage<CountHeader>>({ url: counts, params, signal });
+}
+
+export function fetchCount(id: string, signal: AbortSignal) {
+  return request<CountDetail>({ url: counts + '/' + id, signal });
+}
+
+export function startCount(data: { locationId: string; note: string; requestId: string }) {
+  return request<CountDetail>({ url: counts, method: 'post', data });
+}
+
+export function saveCount(id: string, data: {
+  version: number; requestId: string; countedLines: CountLineInput[]; pendingReceiptNotes?: PendingReceiptNoteInput[];
+}) {
+  return request<CountDetail>({ url: counts + '/' + id, method: 'put', data });
+}
+
+export function submitCount(id: string, data: { version: number; requestId: string }) {
+  return request<CountDetail>({ url: counts + '/' + id + '/submit', method: 'post', data });
+}
+
+export function cancelCount(id: string, data: { version: number; requestId: string; reason: string }) {
+  return request<CountDetail>({ url: counts + '/' + id + '/cancel', method: 'post', data });
 }

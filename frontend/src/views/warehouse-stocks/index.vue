@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref, watch } from 'vue';
-import { NButton } from 'naive-ui';
+import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { fetchStockDetails, fetchStockMovements, fetchStockSummary, fetchWarehouseLocations, fetchWarehouseReceipt } from '@/service/api/warehouse';
 import type { StockDetail, StockMovement, StockSummary, WarehouseLocation, WarehouseReceiptSource } from '@/service/api/warehouse';
@@ -69,7 +69,10 @@ const detailColumns: DataTableColumns<StockDetail> = [
   { title: '来源磅单', key: 'deliveryNo', minWidth: 160, render: row =>
     h(NButton, { text: true, type: 'primary', onClick: () => sourceId.value = row.receiptId }, () => row.deliveryNo) },
   { title: '库位', key: 'locationCode', minWidth: 145,
-    render: row => row.locationCode + ' · ' + row.locationName },
+    render: row => h('div', [
+      row.locationCode + ' · ' + row.locationName,
+      row.locationFrozen ? h(NTag, { size: 'small', type: 'warning', class: 'ml-8px' }, () => '盘点冻结') : null
+    ]) },
   { title: '账面量', key: 'onHandQuantity', minWidth: 115,
     render: row => row.onHandQuantity + ' ' + row.specification.unit },
   { title: '可发量', key: 'availableQuantity', minWidth: 115,

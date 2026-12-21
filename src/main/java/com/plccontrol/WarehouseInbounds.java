@@ -309,8 +309,7 @@ class WarehouseInbounds {
             if (!source.containsKey(line.contractLineId())) {
                 throw ApiError.field("lines[" + index + "].contractLineId", "此明细不属于该版本的正式接收范围");
             }
-            var location = ledger.location(line.locationId());
-            if (location.frozen()) throw new ApiError(409, "LOCATION_FROZEN", "库位正在盘点").with("locationId", line.locationId());
+            ledger.requireOpenLocation(line.locationId());
         }
     }
 

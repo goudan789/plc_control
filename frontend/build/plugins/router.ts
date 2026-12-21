@@ -87,6 +87,11 @@ export function setupElegantRouter() {
         meta.icon = 'mdi:map-marker-outline';
         meta.order = 10;
       }
+      if (routeName === 'warehouse-counts') {
+        meta.roles = [warehouseKeeper];
+        meta.icon = 'mdi:clipboard-list-outline';
+        meta.order = 11;
+      }
       return meta;
     }
   });

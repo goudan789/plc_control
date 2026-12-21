@@ -235,7 +235,8 @@
     "warehouse": "仓库",
     "warehouse-inbounds": "采购入库",
     "warehouse-stocks": "库存查询",
-    "warehouse-locations": "库位管理"
+    "warehouse-locations": "库位管理",
+    "warehouse-counts": "库位盘点"
   },
   "page": {
     "login": {

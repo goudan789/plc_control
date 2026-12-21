@@ -70,7 +70,7 @@ class WarehouseLedger {
                         String onHandQuantity, String availableQuantity) {}
     record StockDetail(String batchId, String receiptId, String contractLineId, long sourceVersion, String deliveryNo,
                        String locationId, String locationCode, String locationName, MaterialSpecification specification,
-                       String onHandQuantity, String availableQuantity) {}
+                       String onHandQuantity, String availableQuantity, boolean locationFrozen) {}
     record Movement(String movementId, String batchId, String receiptId, String contractLineId, long sourceVersion,
                     String deliveryNo, String locationId, String locationCode, String locationName,
                     MaterialSpecification specification, String sourceType, String sourceId, String quantity,
@@ -109,6 +109,14 @@ class WarehouseLedger {
         return db.sql("SELECT id AS location_id, code, name, version, frozen FROM warehouse_location WHERE id = ?")
                 .param(id).query(Location.class).optional()
                 .orElseThrow(() -> new ApiError(404, "LOCATION_NOT_FOUND", "找不到库位"));
+    }
+
+    void requireOpenLocation(String id) {
+        if (location(id).frozen()) throw new ApiError(409, "LOCATION_FROZEN", "库位正在盘点").with("locationId", id);
+    }
+
+    void setLocationFrozen(String id, boolean frozen) {
+        db.sql("UPDATE warehouse_location SET frozen = ?, version = version + 1 WHERE id = ?").params(frozen, id).update();
     }
 
     String findOrCreateBatch(String receiptId, String contractLineId, long sourceVersion, MaterialSpecification specification) {
@@ -154,7 +162,8 @@ class WarehouseLedger {
                         row.getString("contract_line_id"), row.getLong("source_version"), row.getString("delivery_no"),
                         row.getString("location_id"), row.getString("location_code"), row.getString("location_name"),
                         specification(row, "specification"),
-                        quantity(row.getBigDecimal("balance")), quantity(row.getBoolean("frozen") ? BigDecimal.ZERO : row.getBigDecimal("balance"))))
+                        quantity(row.getBigDecimal("balance")), quantity(row.getBoolean("frozen") ? BigDecimal.ZERO : row.getBigDecimal("balance")),
+                        row.getBoolean("frozen")))
                 .list();
         return new Page<>(items, page, size, total);
     }

@@ -304,6 +304,51 @@ CREATE TABLE IF NOT EXISTS warehouse_action (
     FOREIGN KEY (actor_id) REFERENCES workshop_user(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS warehouse_count (
+    id CHAR(36) PRIMARY KEY,
+    number VARCHAR(40) NOT NULL UNIQUE,
+    location_id CHAR(36) NOT NULL,
+    status VARCHAR(24) NOT NULL,
+    version BIGINT NOT NULL,
+    note VARCHAR(200),
+    started_by CHAR(36) NOT NULL,
+    started_at DATETIME(6) NOT NULL,
+    finished_by CHAR(36),
+    finished_at DATETIME(6),
+    cancel_reason VARCHAR(200),
+    active_location_id CHAR(36) GENERATED ALWAYS AS (IF(finished_at IS NULL, location_id, NULL)) STORED,
+    UNIQUE (active_location_id),
+    INDEX (location_id, started_at, id),
+    FOREIGN KEY (location_id) REFERENCES warehouse_location(id),
+    FOREIGN KEY (started_by) REFERENCES workshop_user(id),
+    FOREIGN KEY (finished_by) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_count_line (
+    id CHAR(36) PRIMARY KEY,
+    count_id CHAR(36) NOT NULL,
+    batch_id CHAR(36) NOT NULL,
+    book_quantity DECIMAL(15,3) NOT NULL,
+    actual_quantity DECIMAL(15,3),
+    reason VARCHAR(200),
+    UNIQUE (count_id, batch_id),
+    FOREIGN KEY (count_id) REFERENCES warehouse_count(id),
+    FOREIGN KEY (batch_id) REFERENCES warehouse_batch(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_count_receipt_note (
+    count_id CHAR(36) NOT NULL,
+    receipt_id CHAR(36) NOT NULL,
+    contract_line_id CHAR(36) NOT NULL,
+    delivery_no VARCHAR(64) NOT NULL,
+    material_name VARCHAR(120) NOT NULL,
+    unit VARCHAR(20) NOT NULL,
+    quantity DECIMAL(15,3) NOT NULL,
+    note VARCHAR(200) NOT NULL,
+    PRIMARY KEY (count_id, receipt_id, contract_line_id),
+    FOREIGN KEY (count_id) REFERENCES warehouse_count(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS ingest_session (
     host_id CHAR(36) PRIMARY KEY,
     session_id CHAR(36) NOT NULL UNIQUE,

@@ -174,6 +174,7 @@ const routeMap: RouteMap = {
   "purchase-receipts": "/purchase-receipts",
   "purchase-reviews": "/purchase-reviews",
   "suppliers": "/suppliers",
+  "warehouse-counts": "/warehouse-counts",
   "warehouse-inbounds": "/warehouse-inbounds",
   "warehouse-locations": "/warehouse-locations",
   "warehouse-stocks": "/warehouse-stocks",

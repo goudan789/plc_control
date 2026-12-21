@@ -2390,6 +2390,164 @@ class HostApiTest {
         }
     }
 
+    @Test
+    void warehouseCountAllowsOneActiveCountAndOnlyItsStarterCanCancel() throws Exception {
+        var keeper = login("keeper");
+        var admin = login("admin");
+        var bin = warehouseLocation(keeper, "COUNT-OWNER");
+        var locationId = bin.path("locationId").asText();
+        var receipt = warehouseCountReceipt("5");
+        request(HttpMethod.POST, warehouseInboundPath(keeper, receipt, bin, "5") + "/confirm", keeper, receiptAction(1), 200);
+        var gate = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var a = pool.submit(() -> postTogether("/api/v1/warehouse/counts", keeper,
+                    Map.of("locationId", locationId, "requestId", UUID.randomUUID()), gate));
+            var b = pool.submit(() -> postTogether("/api/v1/warehouse/counts", admin,
+                    Map.of("locationId", locationId, "requestId", UUID.randomUUID()), gate));
+            var first = a.get(20, TimeUnit.SECONDS);
+            var second = b.get(20, TimeUnit.SECONDS);
+            assertThat(List.of(first.getStatusCode().value(), second.getStatusCode().value())).containsExactlyInAnyOrder(201, 409);
+            boolean keeperStarted = first.getStatusCode().value() == 201;
+            var started = (keeperStarted ? first : second).getBody();
+            var rejected = (keeperStarted ? second : first).getBody();
+            String starter = keeperStarted ? keeper : admin;
+            String other = keeperStarted ? admin : keeper;
+            var countId = started.at("/count/countId").asText();
+            assertThat(rejected.path("countId").asText()).isEqualTo(countId);
+            String path = "/warehouse/counts/" + countId;
+            var line = started.at("/lines/0/countLineId").asText();
+            request(HttpMethod.PUT, path, starter, Map.of("version", 1, "requestId", UUID.randomUUID(),
+                    "countedLines", List.of(Map.of("countLineId", line, "actualQuantity", "0"))), 400);
+            request(HttpMethod.PUT, path, starter, Map.of("version", 1, "requestId", UUID.randomUUID(),
+                    "countedLines", List.of(Map.of("countLineId", line, "actualQuantity", "0", "reason", "现场尚未找到实物"))), 200);
+            assertThat(request(HttpMethod.POST, path + "/submit", starter, receiptAction(2), 409).path("code").asText())
+                    .isEqualTo("COUNT_HAS_DIFFERENCES");
+            var cancel = closeAction(2, "交班后重新核点");
+            request(HttpMethod.POST, path + "/cancel", other, cancel, 403);
+            request(HttpMethod.POST, path + "/cancel", starter, receiptAction(2), 400);
+            var ended = request(HttpMethod.POST, path + "/cancel", starter, cancel, 200);
+            assertThat(ended.at("/count/status").asText()).isEqualTo("CANCELLED");
+            assertThat(ended.at("/count/locationFrozen").asBoolean()).isFalse();
+            assertThat(ended.at("/count/cancelReason").asText()).isEqualTo("交班后重新核点");
+
+            var next = request(HttpMethod.POST, "/warehouse/counts", other, Map.of("locationId", locationId, "requestId", UUID.randomUUID()), 201);
+            assertThat(next.at("/lines/0/bookQuantity").asText()).isEqualTo("5.000");
+            assertThat(next.at("/lines/0/actualQuantity").isNull()).isTrue();
+            assertThat(request(HttpMethod.POST, path + "/cancel", starter, cancel, 200)).isEqualTo(ended);
+            var active = request(HttpMethod.GET, "/warehouse/counts?status=COUNTING&locationId=" + locationId, keeper, null, 200);
+            assertThat(active.path("total").asInt()).isEqualTo(1);
+            assertThat(active.at("/items/0/locationFrozen").asBoolean()).isTrue();
+            request(HttpMethod.POST, "/warehouse/counts/" + next.at("/count/countId").asText() + "/cancel",
+                    other, closeAction(1, "结束测试盘点"), 200);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void warehouseCountAndInboundSerializeTheSnapshotAndPosting() throws Exception {
+        var keeper = login("keeper");
+        var bin = warehouseLocation(keeper, "COUNT-RACE");
+        var locationId = bin.path("locationId").asText();
+        var receipt = warehouseCountReceipt("8");
+        String path = warehouseInboundPath(keeper, receipt, bin, "8");
+        var gate = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var a = pool.submit(() -> postTogether("/api/v1/warehouse/counts", keeper,
+                    Map.of("locationId", locationId, "requestId", UUID.randomUUID()), gate));
+            var b = pool.submit(() -> postTogether("/api/v1" + path + "/confirm", keeper, receiptAction(1), gate));
+            var started = a.get(20, TimeUnit.SECONDS);
+            var confirmed = b.get(20, TimeUnit.SECONDS);
+            assertThat(started.getStatusCode().value()).isEqualTo(201);
+            var count = started.getBody();
+            var inbound = request(HttpMethod.GET, path, keeper, null, 200);
+            if (confirmed.getStatusCode().value() == 200) {
+                assertThat(count.at("/lines/0/bookQuantity").asText()).isEqualTo("8.000");
+                assertThat(inbound.path("movements").size()).isEqualTo(1);
+            } else {
+                assertThat(confirmed.getStatusCode().value()).isEqualTo(409);
+                assertThat(confirmed.getBody().path("code").asText()).isEqualTo("LOCATION_FROZEN");
+                assertThat(count.path("lines").isEmpty()).isTrue();
+                assertThat(inbound.path("movements").isEmpty()).isTrue();
+            }
+            request(HttpMethod.POST, "/warehouse/counts/" + count.at("/count/countId").asText() + "/cancel", keeper,
+                    closeAction(1, "结束并发验收"), 200);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void warehouseCountFreezesOnlyItsBinAndCompletesAfterEveryLineMatches() {
+        var keeper = login("keeper");
+        var a01 = warehouseLocation(keeper, "COUNT-A01");
+        var a02 = warehouseLocation(keeper, "COUNT-A02");
+        var a01Id = a01.path("locationId").asText();
+        var first = warehouseCountReceipt("10");
+        var second = warehouseCountReceipt("4");
+        String waiting = warehouseInboundPath(keeper, first, a01, "1");
+        request(HttpMethod.POST, warehouseInboundPath(keeper, first, a01, "5") + "/confirm", keeper, receiptAction(1), 200);
+        request(HttpMethod.POST, warehouseInboundPath(keeper, second, a01, "4") + "/confirm", keeper, receiptAction(1), 200);
+        var start = Map.of("locationId", a01Id, "requestId", UUID.randomUUID(), "note", "交班核对");
+        var count = request(HttpMethod.POST, "/warehouse/counts", keeper, start, 201);
+        assertThat(count.at("/count/locationFrozen").asBoolean()).isTrue();
+        assertThat(count.path("lines").size()).isEqualTo(2);
+        assertThat(count.path("lines").findValuesAsText("bookQuantity")).containsExactlyInAnyOrder("5.000", "4.000");
+        assertThat(request(HttpMethod.POST, "/warehouse/counts", keeper, start, 201)).isEqualTo(count);
+        String path = "/warehouse/counts/" + count.at("/count/countId").asText();
+        var stock = request(HttpMethod.GET, "/warehouse/stocks/details?locationId=" + a01Id, keeper, null, 200).at("/items/0");
+        assertThat(stock.path("locationFrozen").asBoolean()).isTrue();
+        assertThat(stock.path("availableQuantity").asText()).isEqualTo("0.000");
+        assertThat(request(HttpMethod.POST, waiting + "/confirm", keeper, receiptAction(1), 409).path("code").asText())
+                .isEqualTo("LOCATION_FROZEN");
+        request(HttpMethod.POST, warehouseInboundPath(keeper, first, a02, "2") + "/confirm", keeper, receiptAction(1), 200);
+
+        var firstLine = count.at("/lines/0");
+        var finalLine = count.at("/lines/1");
+        var notes = List.of(Map.of("receiptId", first.path("receiptId").asText(),
+                "contractLineId", first.at("/lines/0/contractLineId").asText(), "quantity", "2", "note", "现场已到，待办理入库"));
+        var saved = request(HttpMethod.PUT, path, keeper, Map.of("version", 1, "requestId", UUID.randomUUID(),
+                "countedLines", List.of(countLine(firstLine)), "pendingReceiptNotes", notes), 200);
+        assertThat(saved.at("/pendingReceiptNotes/0/deliveryNo")).isEqualTo(first.path("deliveryNo"));
+        assertThat(request(HttpMethod.POST, path + "/submit", keeper, receiptAction(2), 409).path("code").asText())
+                .isEqualTo("COUNT_INCOMPLETE");
+        assertThat(request(HttpMethod.GET, "/warehouse/pending-receipts/" + first.path("receiptId").asText(), keeper, null, 200)
+                .at("/lines/0/remainingQuantity").asText()).isEqualTo("3.000");
+        request(HttpMethod.POST, warehouseInboundPath(keeper, first, a02, "2") + "/confirm", keeper, receiptAction(1), 200);
+        request(HttpMethod.PUT, path, keeper, Map.of("version", 2, "requestId", UUID.randomUUID(),
+                "countedLines", List.of(countLine(finalLine)), "pendingReceiptNotes", notes), 200);
+        var submit = receiptAction(3);
+        var completed = request(HttpMethod.POST, path + "/submit", keeper, submit, 200);
+        assertThat(completed.at("/count/status").asText()).isEqualTo("COMPLETED");
+        assertThat(completed.at("/count/locationFrozen").asBoolean()).isFalse();
+        assertThat(request(HttpMethod.POST, path + "/submit", keeper, submit, 200)).isEqualTo(completed);
+        request(HttpMethod.POST, waiting + "/confirm", keeper, receiptAction(1), 200);
+        var history = request(HttpMethod.GET, "/warehouse/counts?status=COMPLETED&locationId=" + a01Id, keeper, null, 200);
+        assertThat(history.at("/items/0/countId")).isEqualTo(count.at("/count/countId"));
+        assertThat(request(HttpMethod.GET, path, keeper, null, 200).path("lines").findValuesAsText("bookQuantity"))
+                .containsExactlyInAnyOrder("5.000", "4.000");
+    }
+
+    private Map<String, String> countLine(JsonNode line) {
+        return Map.of("countLineId", line.path("countLineId").asText(), "actualQuantity", line.path("bookQuantity").asText());
+    }
+
+    private JsonNode warehouseCountReceipt(String quantity) {
+        var buyer = login("buyer");
+        var plan = approvedContractPlan(buyer, login("reviewer"), quantity);
+        String line = plan.at("/lines/0/planLineId").asText();
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), quantity, List.of(allocation(line, quantity))), 200);
+        return submitReceiptDraft("/purchase/contracts/" + contract.path("contractId").asText(), login("receiver"),
+                receiptInput(contract, "WH-COUNT-" + UUID.randomUUID(), quantity, quantity, "0", List.of(allocation(line, quantity))));
+    }
+
+    private String warehouseInboundPath(String keeper, JsonNode receipt, JsonNode bin, String quantity) {
+        var inbound = request(HttpMethod.POST, "/warehouse/inbounds", keeper, inboundDraft(receipt, bin, quantity), 201);
+        return "/warehouse/inbounds/" + inbound.at("/inbound/inboundId").asText();
+    }
+
     private JsonNode warehouseLocation(String keeper, String label) {
         return request(HttpMethod.POST, "/warehouse/locations", keeper, Map.of("requestId", UUID.randomUUID(),
                 "code", label + "-" + UUID.randomUUID().toString().substring(0, 8), "name", label), 201);

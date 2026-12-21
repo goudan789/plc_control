@@ -235,7 +235,8 @@
     "warehouse": "Warehouse",
     "warehouse-inbounds": "Purchase inbound",
     "warehouse-stocks": "Stock inquiry",
-    "warehouse-locations": "Storage locations"
+    "warehouse-locations": "Storage locations",
+    "warehouse-counts": "Location counts"
   },
   "page": {
     "login": {

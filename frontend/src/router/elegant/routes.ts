@@ -137,6 +137,18 @@ export const generatedRoutes: GeneratedRoute[] = [
     }
   },
   {
+    name: 'warehouse-counts',
+    path: '/warehouse-counts',
+    component: 'layout.base$view.warehouse-counts',
+    meta: {
+      title: 'warehouse-counts',
+      i18nKey: 'route.warehouse-counts',
+      roles: ['WAREHOUSE_KEEPER'],
+      icon: 'mdi:clipboard-list-outline',
+      order: 11
+    }
+  },
+  {
     name: 'warehouse-inbounds',
     path: '/warehouse-inbounds',
     component: 'layout.base$view.warehouse-inbounds',

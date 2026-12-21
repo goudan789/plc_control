@@ -5,7 +5,7 @@ import { $t } from '@/locales';
 import { useSvgIcon } from '@/hooks/common/icon';
 
 const purchaseMenuRoutes = new Set<RouteKey>(['suppliers', 'purchase-plans', 'purchase-reviews', 'purchase-contracts', 'purchase-receipts']);
-const warehouseMenuRoutes = new Set<RouteKey>(['warehouse-inbounds', 'warehouse-stocks', 'warehouse-locations']);
+const warehouseMenuRoutes = new Set<RouteKey>(['warehouse-inbounds', 'warehouse-stocks', 'warehouse-locations', 'warehouse-counts']);
 
 /**
  * Filter auth routes by roles
