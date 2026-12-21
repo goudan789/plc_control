@@ -218,7 +218,7 @@ class WarehouseCounts {
                 continue;
             }
             // These are observations, never reservations. Read current sources without taking purchase row locks.
-            var receipt = sourceReceipts.computeIfAbsent(note.receiptId(), key -> inbounds.pendingDetail(UUID.fromString(key)));
+            var receipt = sourceReceipts.computeIfAbsent(note.receiptId(), inbounds::readPendingReceipt);
             var line = receipt.lines().stream().filter(item -> item.contractLineId().equals(note.contractLineId())).findFirst();
             if (line.isEmpty() || note.quantity().compareTo(new BigDecimal(line.get().remainingQuantity())) > 0) {
                 throw ApiError.field("pendingReceiptNotes[" + index + "].quantity", "须引用正式到货明细，且数量不能超过待入库余量");

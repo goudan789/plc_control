@@ -132,7 +132,11 @@ class WarehouseInbounds {
     @GetMapping(API_PATH + "/pending-receipts/{receiptId}")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     PendingReceipt pendingDetail(@PathVariable UUID receiptId) {
-        var receipt = receipt(receiptId.toString());
+        return readPendingReceipt(receiptId.toString());
+    }
+
+    PendingReceipt readPendingReceipt(String receiptId) {
+        var receipt = receipt(receiptId);
         var lines = "POSTED".equals(receipt.status()) ? receiptLines(receipt.receiptId()) : List.<ReceiptLine>of();
         String reason = !"POSTED".equals(receipt.status()) ? "该磅单尚无有效的正式到货版本"
                 : lines.stream().noneMatch(line -> new BigDecimal(line.remainingQuantity()).signum() > 0) ? "该磅单已完成入库" : null;
