@@ -64,10 +64,16 @@ class WarehouseMaterialRequests {
         }
     }
     record Allocation(String allocationId, String requestLineId, String movementId, String batchId,
-                      String locationId, String locationCode, String quantity, String returnedQuantity, String returnableQuantity) {
+                      String locationId, String locationCode, String quantity, String returnedQuantity, String returnableQuantity,
+                      String balanceAfter) {
         Allocation {
             returnedQuantity = returnedQuantity == null ? "0.000" : returnedQuantity;
             returnableQuantity = returnableQuantity == null ? quantity : returnableQuantity;
+        }
+
+        Allocation restoredByCorrection() {
+            return new Allocation(allocationId, requestLineId, movementId, batchId, locationId, locationCode,
+                    quantity, returnedQuantity, "0.000", balanceAfter);
         }
     }
     record MaterialReturn(String returnId, String number, String actorName, String occurredAt, String reason, List<ReturnLine> lines) {}
@@ -189,13 +195,19 @@ class WarehouseMaterialRequests {
             var request = db.sql(SELECT + " WHERE r.id = ? AND " + CORRECTION_SCOPE.formatted(""))
                     .param(materialRequestId.toString()).query(this::mapRequest).optional()
                     .orElseThrow(() -> new ApiError(404, "MATERIAL_REQUEST_NOT_FOUND", "找不到待处理的领料单"));
-            return detail(request, principal.userId());
+            return correctionReviewDetail(detail(request, principal.userId()), principal);
         }
         return detail(find(materialRequestId.toString(), scope.department(principal)), principal.userId());
     }
 
     private static boolean reviewerOnly(Access.Principal principal) {
         return principal.hasRole(Access.ISSUE_CORRECTION_REVIEWER) && !principal.hasRole(Access.WAREHOUSE_KEEPER);
+    }
+
+    static Detail correctionReviewDetail(Detail detail, Access.Principal principal) {
+        if (!reviewerOnly(principal)) return detail;
+        return new Detail(detail.request(), detail.lines(), List.of(),
+                detail.issues().stream().filter(issue -> !issue.corrections().isEmpty()).toList(), false);
     }
 
     @PostMapping
@@ -262,7 +274,7 @@ class WarehouseMaterialRequests {
             if (order.status() != Status.PARTIALLY_ISSUED) {
                 throw new ApiError(409, "REQUEST_STOP_NOT_ALLOWED", "只有已发过料且仍有待发量的领料单可以申请停止");
             }
-            changeStopStatus(id, Status.STOP_PENDING, "STOP_REQUESTED", actor, input.reason());
+            changeRequestStatus(id, Status.STOP_PENDING, "STOP_REQUESTED", actor, input.reason());
             return ledger.remember(actor, "REQUEST_MATERIAL_STOP", id, input.requestId(), input, detail(find(id, department), actor));
         });
     }
@@ -285,15 +297,15 @@ class WarehouseMaterialRequests {
                         UPDATE warehouse_material_request_line
                         SET closed_quantity = requested_quantity - issued_quantity WHERE request_id = ?
                         """).param(id).update();
-                changeStopStatus(id, Status.REMAINDER_CLOSED, "STOP_APPROVED", actor, input.reason());
+                changeRequestStatus(id, Status.REMAINDER_CLOSED, "STOP_APPROVED", actor, input.reason());
             } else {
-                changeStopStatus(id, reopenedIssueStatus(order), "STOP_REJECTED", actor, input.reason());
+                changeRequestStatus(id, reopenedIssueStatus(order), "STOP_REJECTED", actor, input.reason());
             }
             return ledger.remember(actor, "REVIEW_MATERIAL_STOP", id, input.requestId(), input, detail(find(id, null), actor));
         });
     }
 
-    private void changeStopStatus(String id, Status status, String event, String actor, String reason) {
+    private void changeRequestStatus(String id, Status status, String event, String actor, String reason) {
         db.sql("UPDATE warehouse_material_request SET status = ?, version = version + 1 WHERE id = ?")
                 .params(status.name(), id).update();
         appendEvent(id, event, actor, reason);
@@ -332,7 +344,7 @@ class WarehouseMaterialRequests {
         String issueId = db.sql("SELECT issue_id FROM warehouse_issue_correction WHERE id = ?")
                 .param(correctionId.toString()).query(String.class).optional()
                 .orElseThrow(() -> new ApiError(404, "ISSUE_CORRECTION_NOT_FOUND", "找不到发料更正单"));
-        return detail(findRequestByIssueId(issueId), principal.userId());
+        return correctionReviewDetail(detail(findRequestByIssueId(issueId), principal.userId()), principal);
     }
 
     Request findRequestByIssueId(String issueId) {
@@ -378,7 +390,7 @@ class WarehouseMaterialRequests {
                 db.sql("UPDATE warehouse_material_request_line SET issued_quantity = issued_quantity - ? WHERE id = ? AND request_id = ?")
                         .params(amount, lineId, id).update());
         var status = reversedByLine.isEmpty() || request.status() == Status.STOP_PENDING ? request.status() : reopenedIssueStatus(request);
-        changeStopStatus(id, status, event, actor, reason);
+        changeRequestStatus(id, status, event, actor, reason);
         return detail(find(id, null), actor);
     }
 
@@ -505,7 +517,7 @@ class WarehouseMaterialRequests {
     private List<Issue> issues(String requestId) {
         var allocations = new HashMap<String, List<Allocation>>();
         var issuedRows = db.sql("""
-                SELECT a.*, m.batch_id, m.location_id, m.quantity, l.code, %s AS returned
+                SELECT a.*, m.batch_id, m.location_id, m.quantity, m.balance_after, l.code, %s AS returned
                 FROM warehouse_material_issue_allocation a JOIN warehouse_material_issue i ON i.id = a.issue_id
                 JOIN warehouse_stock_movement m ON m.id = a.movement_id JOIN warehouse_location l ON l.id = m.location_id
                 WHERE i.request_id = ? ORDER BY i.number, a.position
@@ -514,7 +526,8 @@ class WarehouseMaterialRequests {
                     var returned = row.getBigDecimal("returned");
                     return Map.entry(row.getString("issue_id"), new Allocation(
                             row.getString("id"), row.getString("request_line_id"), row.getString("movement_id"), row.getString("batch_id"),
-                            row.getString("location_id"), row.getString("code"), quantity(issued), quantity(returned), quantity(issued.subtract(returned))));
+                            row.getString("location_id"), row.getString("code"), quantity(issued), quantity(returned),
+                            quantity(issued.subtract(returned)), quantity(row.getBigDecimal("balance_after"))));
                 }).list();
         for (var row : issuedRows) allocations.computeIfAbsent(row.getKey(), key -> new ArrayList<>()).add(row.getValue());
         var returns = returnsByIssue(requestId);
@@ -526,8 +539,11 @@ class WarehouseMaterialRequests {
                     String id = row.getString("id");
                     var correctionsForIssue = corrections.getOrDefault(id, List.of());
                     boolean reversed = correctionsForIssue.stream().anyMatch(correction -> correction.status() == CorrectionStatus.APPROVED);
+                    var originalAllocations = allocations.getOrDefault(id, List.of());
+                    var displayedAllocations = reversed ? originalAllocations.stream().map(Allocation::restoredByCorrection).toList()
+                            : originalAllocations;
                     return new Issue(id, row.getString("number"), row.getString("username"), utc(row, "occurred_at"),
-                            allocations.getOrDefault(id, List.of()), returns.getOrDefault(id, List.of()), correctionsForIssue, reversed);
+                            displayedAllocations, returns.getOrDefault(id, List.of()), correctionsForIssue, reversed);
                 }).list();
     }
 

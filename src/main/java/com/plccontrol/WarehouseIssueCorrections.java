@@ -15,6 +15,7 @@ import java.util.UUID;
 
 import static com.plccontrol.WarehouseAccess.ACTOR;
 import static com.plccontrol.WarehouseAccess.ISSUE_CORRECTIONS;
+import static com.plccontrol.WarehouseAccess.PRINCIPAL;
 import static com.plccontrol.WarehouseMaterialRequests.*;
 
 @RestController
@@ -80,11 +81,13 @@ class WarehouseIssueCorrections {
 
     @PostMapping("/{correctionId}/review")
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    Detail review(@PathVariable UUID issueId, @PathVariable UUID correctionId, @RequestAttribute(ACTOR) String actor, @RequestBody JsonNode body) {
+    Detail review(@PathVariable UUID issueId, @PathVariable UUID correctionId, @RequestAttribute(PRINCIPAL) Access.Principal principal,
+                  @RequestBody JsonNode body) {
         var input = Review.read(body);
         String action = "REVIEW_ISSUE_CORRECTION";
         String id = correctionId.toString();
         String issueKey = issueId.toString();
+        String actor = principal.userId();
         ledger.lock();
         var request = requests.findRequestByIssueId(issueKey);
         var issue = requests.issueForCorrection(request, issueKey);
@@ -93,7 +96,7 @@ class WarehouseIssueCorrections {
         if (correction.requestedBy().equals(actor)) {
             throw new ApiError(403, "ISSUE_CORRECTION_SELF_REVIEW", "更正申请须由另一账号审核");
         }
-        return ledger.replay(actor, action, id, input.requestId(), input, Detail.class).orElseGet(() -> {
+        var result = ledger.replay(actor, action, id, input.requestId(), input, Detail.class).orElseGet(() -> {
             if (correction.status() != CorrectionStatus.PENDING) {
                 throw new ApiError(409, "ISSUE_CORRECTION_NOT_PENDING", "本次更正已处理").with("status", correction.status());
             }
@@ -108,6 +111,7 @@ class WarehouseIssueCorrections {
                     actor, input.reason());
             return ledger.remember(actor, action, id, input.requestId(), input, detail);
         });
+        return correctionReviewDetail(result, principal);
     }
 
     private Map<String, BigDecimal> reverse(Request request, Issue issue, String correctionId, String actor) {

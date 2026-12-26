@@ -519,10 +519,15 @@ class WarehouseOpeningApiTest {
         var reviewer = login("issue-reviewer");
         assertThat(api(GET, "/warehouse/material-requests?pendingCorrection=true", reviewer, null, 200)
                 .path("items").findValuesAsText("materialRequestId")).contains(request.at("/request/materialRequestId").asText());
+        var reviewerDetail = api(GET, flow.path(), reviewer, null, 200);
+        assertThat(reviewerDetail.path("issues").findValuesAsText("issueId")).containsExactly(issue.path("issueId").asText());
+        assertThat(reviewerDetail.at("/issues/0/allocations/0/balanceAfter").asText()).isEqualTo("2.000");
         api(POST, path, reviewer, stopRequest(4, "审核角色不能提交"), 403);
         var approved = api(POST, review, reviewer, approve, 200);
         assertThat(approved.at("/issues/0/corrections/0/status").asText()).isEqualTo("APPROVED");
         assertThat(approved.at("/issues/0/reversed").asBoolean()).isTrue();
+        assertThat(approved.at("/issues/0/allocations/0/quantity").asText()).isEqualTo("8.000");
+        assertThat(approved.at("/issues/0/allocations/0/returnableQuantity").asText()).isEqualTo("0.000");
         assertThat(approved.at("/lines/0/issuedQuantity").asText()).isEqualTo("2.000");
         assertThat(approved.at("/lines/0/pendingQuantity").asText()).isEqualTo("8.000");
         assertThat(approved.at("/issues/0/corrections/0/movements/0/batchId")).isEqualTo(issue.at("/allocations/0/batchId"));

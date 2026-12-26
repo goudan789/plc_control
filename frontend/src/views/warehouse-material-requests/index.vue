@@ -39,7 +39,9 @@ const reasonActions = {
   approveCorrection: { title: '通过发料更正并整笔冲销', label: '审核意见', button: '通过并冲销', type: 'error' },
   rejectCorrection: { title: '驳回发料更正', label: '驳回原因', button: '驳回更正', type: 'error' }
 } as const;
-type ReasonAction = keyof typeof reasonActions;
+type ReasonTarget = { action: 'cancel' | 'stop' | 'approve' | 'reject' }
+  | { action: 'correct'; issueId: string }
+  | { action: 'approveCorrection' | 'rejectCorrection'; issueId: string; correctionId: string };
 const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({ value, label }));
 const departments = ref<string[]>([]);
 const canSubmit = ref(false);
@@ -67,7 +69,7 @@ const selectedId = ref<string>();
 const detail = ref<MaterialRequestDetail>();
 const detailLoading = ref(false);
 const detailError = ref('');
-const reasonAction = ref<{ order: MaterialRequest; action: ReasonAction; issueId?: string; correctionId?: string }>();
+const reasonAction = ref<ReasonTarget & { order: MaterialRequest }>();
 const reasonDialog = computed(() => reasonAction.value ? reasonActions[reasonAction.value.action] : undefined);
 const reasonBusy = ref(false);
 const reason = ref('');
@@ -277,9 +279,9 @@ async function submit(draft: MaterialRequestDraft) {
   }
 }
 
-function openReasonDialog(action: ReasonAction, issueId?: string, correctionId?: string) {
+function openReasonDialog(target: ReasonTarget) {
   if (!detail.value) return;
-  reasonAction.value = { order: detail.value.request, action, issueId, correctionId };
+  reasonAction.value = { ...target, order: detail.value.request };
   detailError.value = '';
   reason.value = '';
   reasonError.value = '';
@@ -295,7 +297,8 @@ async function confirmReasonAction() {
     return;
   }
   const input = { version, reason: explanation };
-  const actionKey = current.action + '-' + (current.correctionId ?? current.issueId ?? id);
+  const target = 'correctionId' in current ? current.correctionId : 'issueId' in current ? current.issueId : id;
+  const actionKey = current.action + '-' + target;
   const command = { ...input, requestId: ids.for(actionKey, input) };
   reasonError.value = '';
   reasonBusy.value = true;
@@ -306,9 +309,9 @@ async function confirmReasonAction() {
         case 'stop': return stopMaterialRequest(id, command);
         case 'approve': return reviewMaterialStop(id, { ...command, decision: 'APPROVE' });
         case 'reject': return reviewMaterialStop(id, { ...command, decision: 'REJECT' });
-        case 'correct': return requestIssueCorrection(current.issueId!, command);
-        case 'approveCorrection': return reviewIssueCorrection(current.issueId!, current.correctionId!, { ...command, decision: 'APPROVE' });
-        case 'rejectCorrection': return reviewIssueCorrection(current.issueId!, current.correctionId!, { ...command, decision: 'REJECT' });
+        case 'correct': return requestIssueCorrection(current.issueId, command);
+        case 'approveCorrection': return reviewIssueCorrection(current.issueId, current.correctionId, { ...command, decision: 'APPROVE' });
+        case 'rejectCorrection': return reviewIssueCorrection(current.issueId, current.correctionId, { ...command, decision: 'REJECT' });
       }
     })();
     if (result.data) {
@@ -444,13 +447,14 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
               :title="issue.number + ' · ' + issue.actorName + ' · ' + warehouseTime(issue.occurredAt)">
               <div class="overflow-x-auto">
                 <NTable size="small" class="min-w-500px">
-                  <thead><tr><th>物料</th><th>批次</th><th>库位</th><th>发料量</th><th>已退量</th><th>流水号</th></tr></thead>
+                  <thead><tr><th>物料</th><th>批次</th><th>库位</th><th>发料量</th><th>已退量</th><th>发料后余额</th><th>流水号</th></tr></thead>
                   <tbody><tr v-for="item in issue.allocations" :key="item.allocationId"
                     :class="{ 'font-semibold': route.query.movement === item.movementId }">
                     <td>{{ detail.lines.find(line => line.requestLineId === item.requestLineId)?.specification.materialCode }}</td>
                     <td>{{ item.batchId.slice(0, 8).toUpperCase() }}</td><td>{{ item.locationCode }}</td>
                     <td>{{ item.quantity }} {{ detail.lines.find(line => line.requestLineId === item.requestLineId)?.specification.unit }}</td>
                     <td>{{ item.returnedQuantity }}</td>
+                    <td>{{ item.balanceAfter ?? '—' }}</td>
                     <td>
                       <RouterLink v-if="canIssue" class="text-primary" :to="{ path: '/warehouse-stocks',
                         query: { batch: item.batchId, location: item.locationId, issue: issue.issueId, movement: item.movementId } }">
@@ -465,7 +469,7 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
               <div v-if="canIssue && !issue.reversed" class="mt-12px flex flex-wrap justify-end gap-8px">
                 <NButton v-if="!issue.returns.length && detail.request.status !== 'REMAINDER_CLOSED'
                   && !issue.corrections.some(item => item.status === 'PENDING')"
-                  secondary @click="openReasonDialog('correct', issue.issueId)">申请发料更正</NButton>
+                  secondary @click="openReasonDialog({ action: 'correct', issueId: issue.issueId })">申请发料更正</NButton>
                 <NButton v-if="issue.allocations.some(item => Number(item.returnableQuantity) > 0)"
                   secondary type="primary" @click="openReturn(issue)">登记退料</NButton>
               </div>
@@ -500,8 +504,10 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
                 <div v-if="canReviewCorrection && correction.status === 'PENDING'" class="flex flex-wrap justify-end gap-8px">
                   <span v-if="correction.requestedBy === auth.userInfo.userId" class="text-sm">须由另一账号审核</span>
                   <template v-else>
-                    <NButton secondary @click="openReasonDialog('rejectCorrection', issue.issueId, correction.correctionId)">驳回</NButton>
-                    <NButton secondary type="error" @click="openReasonDialog('approveCorrection', issue.issueId, correction.correctionId)">审核通过</NButton>
+                    <NButton secondary @click="openReasonDialog({ action: 'rejectCorrection', issueId: issue.issueId,
+                      correctionId: correction.correctionId })">驳回</NButton>
+                    <NButton secondary type="error" @click="openReasonDialog({ action: 'approveCorrection', issueId: issue.issueId,
+                      correctionId: correction.correctionId })">审核通过</NButton>
                   </template>
                 </div>
               </section>
@@ -535,21 +541,21 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
               </section>
             </NCollapseItem>
           </NCollapse>
-          <h3 class="mb-12px mt-20px text-base font-medium">操作记录</h3>
-          <NTimeline>
+          <h3 v-if="detail.history.length" class="mb-12px mt-20px text-base font-medium">操作记录</h3>
+          <NTimeline v-if="detail.history.length">
             <NTimelineItem v-for="record in detail.history" :key="record.action + record.occurredAt"
               :title="historyLabels[record.action]" :time="warehouseTime(record.occurredAt)"
               :content="record.actorName + (record.reason ? ' · ' + record.reason : '')" />
           </NTimeline>
           <div class="mt-16px flex flex-wrap justify-end gap-8px">
-            <NButton v-if="detail.canCancel" secondary type="error" @click="openReasonDialog('cancel')">撤销申请</NButton>
+            <NButton v-if="detail.canCancel" secondary type="error" @click="openReasonDialog({ action: 'cancel' })">撤销申请</NButton>
             <NButton v-if="canSubmit && detail.request.status === 'PARTIALLY_ISSUED'" secondary type="warning"
-              @click="openReasonDialog('stop')">申请停止待发</NButton>
+              @click="openReasonDialog({ action: 'stop' })">申请停止待发</NButton>
             <NButton v-if="canIssue && ['PENDING_ISSUE', 'PARTIALLY_ISSUED'].includes(detail.request.status)" type="primary"
               @click="issueError = ''; issuing = detail">登记实际发料</NButton>
             <template v-if="canIssue && detail.request.status === 'STOP_PENDING'">
-              <NButton secondary type="error" @click="openReasonDialog('reject')">驳回停止申请</NButton>
-              <NButton type="primary" @click="openReasonDialog('approve')">结清待发余量</NButton>
+              <NButton secondary type="error" @click="openReasonDialog({ action: 'reject' })">驳回停止申请</NButton>
+              <NButton type="primary" @click="openReasonDialog({ action: 'approve' })">结清待发余量</NButton>
             </template>
           </div>
         </template>

@@ -95,7 +95,7 @@ export interface PostedMaterialIssue {
   reversed: boolean;
   corrections: IssueCorrection[];
   allocations: Array<IssueAllocation & { allocationId: string; movementId: string; locationCode: string;
-    returnedQuantity: string; returnableQuantity: string }>;
+    returnedQuantity: string; returnableQuantity: string; balanceAfter: string | null }>;
   returns: Array<{ returnId: string; number: string; actorName: string; occurredAt: string; reason: string;
     lines: Array<MaterialReturnInput & { returnLineId: string; originalMovementId: string; movementId: string;
       batchId: string; locationId: string; locationCode: string; unit: string }> }>;
