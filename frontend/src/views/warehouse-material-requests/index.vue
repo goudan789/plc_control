@@ -420,7 +420,7 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
             </NTable>
           </div>
           <h3 v-if="detail.issues.length" class="mb-12px mt-20px text-base font-medium">发料记录</h3>
-          <NCollapse v-if="detail.issues.length" v-model:expanded-names="expandedIssues">
+          <NCollapse v-if="detail.issues.length" :key="detail.request.version" v-model:expanded-names="expandedIssues">
             <NCollapseItem v-for="issue in detail.issues" :key="issue.issueId" :name="issue.issueId"
               :title="issue.number + ' · ' + issue.actorName + ' · ' + warehouseTime(issue.occurredAt)">
               <div class="overflow-x-auto">
@@ -450,11 +450,18 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
                 <p class="my-8px text-sm">{{ record.reason }}</p>
                 <div class="overflow-x-auto">
                   <NTable size="small" class="min-w-480px">
-                    <thead><tr><th>原批次</th><th>原库位</th><th>退料量</th><th>退料流水号</th></tr></thead>
+                    <thead><tr><th>原批次</th><th>原库位</th><th>退料量</th><th>原发料流水</th><th>退料流水号</th></tr></thead>
                     <tbody><tr v-for="line in record.lines" :key="line.returnLineId"
                       :class="{ 'font-semibold': route.query.movement === line.movementId }">
                       <td>{{ line.batchId.slice(0, 8).toUpperCase() }}</td><td>{{ line.locationCode }}</td>
                       <td>{{ line.quantity }} {{ line.unit }}</td>
+                      <td>
+                        <RouterLink v-if="canIssue" class="text-primary" :title="line.originalMovementId" :to="{ path: '/warehouse-stocks',
+                          query: { batch: line.batchId, location: line.locationId, issue: issue.issueId, movement: line.originalMovementId } }">
+                          {{ line.originalMovementId.slice(0, 8).toUpperCase() }}
+                        </RouterLink>
+                        <span v-else :title="line.originalMovementId">{{ line.originalMovementId.slice(0, 8).toUpperCase() }}</span>
+                      </td>
                       <td>
                         <RouterLink v-if="canIssue" class="text-primary" :to="{ path: '/warehouse-stocks', query: {
                           batch: line.batchId, location: line.locationId, materialReturn: record.returnId, movement: line.movementId } }">

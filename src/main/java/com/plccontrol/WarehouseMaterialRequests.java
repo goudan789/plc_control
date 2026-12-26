@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -32,6 +33,11 @@ class WarehouseMaterialRequests {
             WHERE (:department IS NULL OR r.department = :department) AND (:status IS NULL OR r.status = :status)
               AND (:keyword IS NULL OR LOCATE(:keyword, CONCAT('LL-', r.number)) > 0 OR LOCATE(:keyword, r.purpose) > 0
                 OR LOCATE(:keyword, r.production_order_no) > 0)
+            """;
+    private static final String RETURNED_FOR_ALLOCATION = """
+            COALESCE((SELECT SUM(returned.quantity) FROM warehouse_material_return_line rl
+                JOIN warehouse_stock_movement returned ON returned.id = rl.movement_id
+                WHERE rl.issue_allocation_id = a.id), 0)
             """;
     private final JdbcClient db;
     private final WarehouseLedger ledger;
@@ -61,6 +67,7 @@ class WarehouseMaterialRequests {
     record MaterialReturn(String returnId, String number, String actorName, String occurredAt, String reason, List<ReturnLine> lines) {}
     record ReturnLine(String returnLineId, String issueAllocationId, String originalMovementId, String movementId, String batchId,
                       String locationId, String locationCode, String unit, String quantity) {}
+    record OriginalIssueAllocation(String requestLineId, String batchId, String locationId, BigDecimal returnableQuantity) {}
     private record AllocationInput(String requestLineId, UUID batchId, String locationId, BigDecimal quantity) {}
     private record IssueInput(long version, UUID requestId, List<AllocationInput> allocations) {
         static IssueInput read(JsonNode body) {
@@ -278,7 +285,7 @@ class WarehouseMaterialRequests {
     @GetMapping("/issue/{issueId}")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Detail findByIssue(@PathVariable UUID issueId, @RequestAttribute(PRINCIPAL) Access.Principal principal) {
-        return detail(orderByIssue(issueId.toString()), principal.userId());
+        return detail(findRequestByIssueId(issueId.toString()), principal.userId());
     }
 
     @GetMapping("/return/{returnId}")
@@ -287,14 +294,33 @@ class WarehouseMaterialRequests {
         String issueId = db.sql("SELECT issue_id FROM warehouse_material_return WHERE id = ?")
                 .param(returnId.toString()).query(String.class).optional()
                 .orElseThrow(() -> new ApiError(404, "MATERIAL_RETURN_NOT_FOUND", "找不到退料单"));
-        return detail(orderByIssue(issueId), principal.userId());
+        return detail(findRequestByIssueId(issueId), principal.userId());
     }
 
-    Request orderByIssue(String issueId) {
+    Request findRequestByIssueId(String issueId) {
         String requestId = db.sql("SELECT request_id FROM warehouse_material_issue WHERE id = ?")
                 .param(issueId).query(String.class).optional()
                 .orElseThrow(() -> new ApiError(404, "MATERIAL_ISSUE_NOT_FOUND", "找不到发料单"));
         return find(requestId, null);
+    }
+
+    Optional<OriginalIssueAllocation> findOriginalIssueAllocation(String issueId, String allocationId) {
+        return db.sql("""
+                SELECT a.request_line_id, issued.batch_id, issued.location_id, -issued.quantity - %s AS remaining
+                FROM warehouse_material_issue_allocation a JOIN warehouse_stock_movement issued ON issued.id = a.movement_id
+                WHERE a.id = ? AND a.issue_id = ?
+                """.formatted(RETURNED_FOR_ALLOCATION)).params(allocationId, issueId).query((row, index) -> new OriginalIssueAllocation(
+                row.getString("request_line_id"), row.getString("batch_id"), row.getString("location_id"), row.getBigDecimal("remaining"))).optional();
+    }
+
+    Detail recordReturn(Request request, Map<String, BigDecimal> returnedByRequestLine, String actor, String reason) {
+        var id = request.materialRequestId();
+        returnedByRequestLine.forEach((lineId, amount) ->
+                db.sql("UPDATE warehouse_material_request_line SET returned_quantity = returned_quantity + ? WHERE id = ? AND request_id = ?")
+                        .params(amount, lineId, id).update());
+        db.sql("UPDATE warehouse_material_request SET version = version + 1 WHERE id = ?").param(id).update();
+        appendEvent(id, "RETURNED", actor, reason);
+        return detail(find(id, null), actor);
     }
 
     @PostMapping("/{materialRequestId}/issues")
@@ -402,7 +428,7 @@ class WarehouseMaterialRequests {
                 }).list();
     }
 
-    Detail detail(Request request, String actor) {
+    private Detail detail(Request request, String actor) {
         var history = db.sql("""
                 SELECT e.action, e.actor_id, u.username, e.reason, e.occurred_at
                 FROM warehouse_material_request_event e JOIN workshop_user u ON u.id = e.actor_id
@@ -419,7 +445,7 @@ class WarehouseMaterialRequests {
                 FROM warehouse_material_issue_allocation a JOIN warehouse_material_issue i ON i.id = a.issue_id
                 JOIN warehouse_stock_movement m ON m.id = a.movement_id JOIN warehouse_location l ON l.id = m.location_id
                 WHERE i.request_id = ? ORDER BY i.number, a.position
-                """.formatted(WarehouseMaterialReturns.RETURNED_FOR_ALLOCATION)).param(requestId).query((row, index) -> {
+                """.formatted(RETURNED_FOR_ALLOCATION)).param(requestId).query((row, index) -> {
                     var issued = row.getBigDecimal("quantity").negate();
                     var returned = row.getBigDecimal("returned");
                     return Map.entry(row.getString("issue_id"), new Allocation(
@@ -464,7 +490,7 @@ class WarehouseMaterialRequests {
         return byIssue;
     }
 
-    void appendEvent(String id, String action, String actor, String reason) {
+    private void appendEvent(String id, String action, String actor, String reason) {
         db.sql("""
                 INSERT INTO warehouse_material_request_event(request_id, action, actor_id, reason, occurred_at)
                 VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))

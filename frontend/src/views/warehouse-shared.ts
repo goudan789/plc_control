@@ -6,6 +6,10 @@ export function warehouseTime(value: string | null) {
   return value ? timeFormatter.format(new Date(value)) : '—';
 }
 
+export function isPositiveWarehouseQuantity(value: string) {
+  return /^\d{1,12}(\.\d{1,3})?$/.test(value) && Number(value) > 0;
+}
+
 export function specificationLabel(spec: MaterialSpecification) {
   const dimensions = [
     spec.widthMm ? '宽 ' + spec.widthMm + ' mm' : null,

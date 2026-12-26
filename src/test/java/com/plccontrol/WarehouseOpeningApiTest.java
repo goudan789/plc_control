@@ -404,6 +404,7 @@ class WarehouseOpeningApiTest {
         String path = "/warehouse/issues/" + issueId + "/returns";
         var command = returnCommand(3, originalAllocation.path("allocationId").asText(), "2");
         api(POST, path, flow.requester(), command, 403);
+        api(POST, path, keeper, returnCommand(3, completed.at("/issues/1/allocations/0/allocationId").asText(), "1"), 400);
         var returned = api(POST, path, keeper, command, 201);
         assertThat(returned.at("/request/status").asText()).isEqualTo("COMPLETED");
         assertThat(returned.at("/lines/0/issuedQuantity").asText()).isEqualTo("10.000");
@@ -415,15 +416,22 @@ class WarehouseOpeningApiTest {
         var returnRecord = returned.at("/issues/0/returns/0");
         var line = returnRecord.at("/lines/0");
         assertThat(line.path("issueAllocationId")).isEqualTo(originalAllocation.path("allocationId"));
+        assertThat(line.path("originalMovementId")).isEqualTo(originalAllocation.path("movementId"));
         assertThat(line.path("batchId")).isEqualTo(originalAllocation.path("batchId"));
         assertThat(line.path("locationId")).isEqualTo(originalAllocation.path("locationId"));
         assertThat(line.path("quantity").asText()).isEqualTo("2.000");
         assertThat(api(POST, path, keeper, command, 201)).isEqualTo(returned);
+        var changed = new java.util.HashMap<>(command);
+        changed.put("reason", "复用请求号时更改原因");
+        assertThat(api(POST, path, keeper, changed, 409).path("code").asText()).isEqualTo("REQUEST_ID_CONFLICT");
         var ledger = api(GET, "/warehouse/stock-movements?sourceType=MATERIAL_RETURN&sourceId=" + returnRecord.path("returnId").asText(), keeper, null, 200);
         assertThat(ledger.path("total").asInt()).isOne();
         assertThat(ledger.at("/items/0/movementId")).isEqualTo(line.path("movementId"));
         assertThat(ledger.at("/items/0/sourceNote").asText()).isEqualTo("发料验收期初");
         assertThat(ledger.at("/items/0/balanceAfter").asText()).isEqualTo("2.000");
+        String returnSource = "/warehouse/material-requests/return/" + returnRecord.path("returnId").asText();
+        assertThat(api(GET, returnSource, keeper, null, 200)).isEqualTo(returned);
+        api(GET, returnSource, flow.requester(), null, 403);
         assertThat(api(GET, flow.path(), flow.requester(), null, 200)).isEqualTo(returned);
     }
 
@@ -446,6 +454,10 @@ class WarehouseOpeningApiTest {
         var excess = api(POST, path, keeper, returnCommand(4, allocation, "6"), 409);
         assertThat(excess.path("code").asText()).isEqualTo("RETURN_EXCEEDS_ISSUED");
         assertThat(excess.path("remainingQuantity").asText()).isEqualTo("5.000");
+        var duplicate = Map.of("version", 4, "requestId", UUID.randomUUID(), "reason", "同一分配需要合为一行",
+                "lines", List.of(Map.of("issueAllocationId", allocation, "quantity", "3"),
+                        Map.of("issueAllocationId", allocation, "quantity", "3")));
+        api(POST, path, keeper, duplicate, 400);
         var invalid = Map.of("version", 4, "requestId", UUID.randomUUID(), "reason", "第二行分配不存在",
                 "lines", List.of(Map.of("issueAllocationId", allocation, "quantity", "1"),
                         Map.of("issueAllocationId", UUID.randomUUID(), "quantity", "1")));

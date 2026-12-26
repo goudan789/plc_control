@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import { fetchIssueStock } from '@/service/api/warehouse';
 import type { IssueAllocation, IssueStock, MaterialRequestDetail } from '@/service/api/warehouse';
-import { specificationLabel, warehouseTime } from '../warehouse-shared';
+import { isPositiveWarehouseQuantity, specificationLabel, warehouseTime } from '../warehouse-shared';
 
 const props = defineProps<{ order: MaterialRequestDetail; busy: boolean }>();
 const emit = defineEmits<{ confirm: [allocations: IssueAllocation[]]; close: [] }>();
@@ -49,7 +49,7 @@ function add() {
   const current = line.value;
   const stock = choices.value.find(item => key(item) === selected.value);
   const amount = quantity.value.trim();
-  if (!current || !stock || !/^\d{1,12}(\.\d{1,3})?$/.test(amount) || Number(amount) <= 0) {
+  if (!current || !stock || !isPositiveWarehouseQuantity(amount)) {
     error.value = '请选择实际发料批次，并填写大于零且最多三位小数的数量。';
     return;
   }
