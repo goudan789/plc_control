@@ -3,7 +3,8 @@ import { computed, h, onMounted, ref, watch } from 'vue';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { RouterLink, useRoute } from 'vue-router';
-import { confirmMaterialIssue, fetchMaterialRequestByIssue, fetchMaterialRequestByReturn, registerMaterialReturn,
+import { confirmMaterialIssue, fetchMaterialRequestByCorrection, fetchMaterialRequestByIssue, fetchMaterialRequestByReturn, registerMaterialReturn,
+  requestIssueCorrection, reviewIssueCorrection,
   reviewMaterialStop, stopMaterialRequest } from '@/service/api/warehouse';
 import type { IssueAllocation, MaterialReturnInput, PostedMaterialIssue } from '@/service/api/warehouse';
 import { cancelMaterialRequest, fetchMaterialRequest, fetchMaterialRequests, fetchRequestDepartments, fetchRequestStock, submitMaterialRequest } from '@/service/api/warehouse';
@@ -17,19 +18,26 @@ import ReturnForm from './return-form.vue';
 const auth = useAuthStore();
 const route = useRoute();
 const canIssue = auth.userInfo.roles.includes('WAREHOUSE_KEEPER');
+const canReviewCorrection = auth.userInfo.roles.includes('ISSUE_REVIEWER');
+const correctionReviewerOnly = canReviewCorrection && !canIssue;
 const statusLabels: Record<MaterialRequestStatus, string> = {
   PENDING_ISSUE: '待发料', PARTIALLY_ISSUED: '部分已发', STOP_PENDING: '停止待审核', REMAINDER_CLOSED: '余量已结清',
   COMPLETED: '全部完成', CANCELLED: '已撤销'
 };
 const historyLabels = {
   SUBMITTED: '提交申请', ISSUED: '确认发料', CANCELLED: '撤销申请',
-  STOP_REQUESTED: '申请停止待发', STOP_APPROVED: '确认结清余量', STOP_REJECTED: '驳回停止申请', RETURNED: '登记退料'
+  STOP_REQUESTED: '申请停止待发', STOP_APPROVED: '确认结清余量', STOP_REJECTED: '驳回停止申请', RETURNED: '登记退料',
+  CORRECTION_REQUESTED: '申请发料更正', CORRECTION_APPROVED: '审核通过并冲销发料', CORRECTION_REJECTED: '驳回发料更正'
 } as const;
+const correctionStatuses = { PENDING: '待独立审核', APPROVED: '审核通过，已整笔冲销', REJECTED: '审核驳回' } as const;
 const reasonActions = {
   cancel: { title: '撤销领料申请', label: '撤销原因', button: '确认撤单', type: 'error' },
   stop: { title: '申请停止待发余量', label: '停止原因', button: '提交停止申请', type: 'primary' },
   approve: { title: '确认结清待发余量', label: '结清原因', button: '确认结清', type: 'primary' },
-  reject: { title: '驳回停止申请', label: '驳回原因', button: '确认驳回', type: 'error' }
+  reject: { title: '驳回停止申请', label: '驳回原因', button: '确认驳回', type: 'error' },
+  correct: { title: '申请发料更正', label: '更正原因', button: '提交更正申请', type: 'primary' },
+  approveCorrection: { title: '通过发料更正并整笔冲销', label: '审核意见', button: '通过并冲销', type: 'error' },
+  rejectCorrection: { title: '驳回发料更正', label: '驳回原因', button: '驳回更正', type: 'error' }
 } as const;
 type ReasonAction = keyof typeof reasonActions;
 const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({ value, label }));
@@ -38,7 +46,8 @@ const canSubmit = ref(false);
 const departmentChoices = computed(() => departments.value.map(value => ({ label: value, value })));
 const scopeError = ref('');
 const tab = ref<'requests' | 'stock'>('requests');
-const search = ref({ keyword: '', department: null as string | null, status: null as MaterialRequestStatus | null });
+const search = ref({ keyword: '', department: null as string | null, status: null as MaterialRequestStatus | null,
+  pendingCorrection: correctionReviewerOnly });
 const filters = ref({ ...search.value });
 const stockKeyword = ref('');
 const appliedStockKeyword = ref('');
@@ -58,7 +67,7 @@ const selectedId = ref<string>();
 const detail = ref<MaterialRequestDetail>();
 const detailLoading = ref(false);
 const detailError = ref('');
-const reasonAction = ref<{ order: MaterialRequest; action: ReasonAction }>();
+const reasonAction = ref<{ order: MaterialRequest; action: ReasonAction; issueId?: string; correctionId?: string }>();
 const reasonDialog = computed(() => reasonAction.value ? reasonActions[reasonAction.value.action] : undefined);
 const reasonBusy = ref(false);
 const reason = ref('');
@@ -80,21 +89,23 @@ async function refreshSelectedDetail(id: string) {
   return result.data;
 }
 
-watch([() => route.query.issue, () => route.query.materialReturn], async ([issueId, returnId], _previous, onCleanup) => {
-  const id = typeof returnId === 'string' ? returnId : issueId;
-  if (!canIssue || typeof id !== 'string') return;
+watch([() => route.query.issue, () => route.query.materialReturn, () => route.query.correction], async ([issueId, returnId, correctionId], _previous, onCleanup) => {
+  if (route.path !== '/warehouse-material-requests') return;
+  const id = correctionId ?? returnId ?? issueId;
+  if ((!canIssue && !(canReviewCorrection && correctionId)) || typeof id !== 'string') return;
   const abort = new AbortController();
   onCleanup(() => abort.abort());
-  const result = typeof returnId === 'string'
-    ? await fetchMaterialRequestByReturn(id, abort.signal)
-    : await fetchMaterialRequestByIssue(id, abort.signal);
+  const result = typeof correctionId === 'string' ? await fetchMaterialRequestByCorrection(id, abort.signal)
+    : typeof returnId === 'string' ? await fetchMaterialRequestByReturn(id, abort.signal) : await fetchMaterialRequestByIssue(id, abort.signal);
   if (abort.signal.aborted) return;
   if (result.data) selectedId.value = result.data.request.materialRequestId;
   else scopeError.value = result.error?.response?.data?.message || '读取库存流水关联的单据失败。';
 }, { immediate: true });
 
-watch([detail, () => route.query.issue, () => route.query.materialReturn], ([current, issueId, returnId]) => {
-  const linked = current?.issues.find(issue => issue.issueId === issueId || issue.returns.some(item => item.returnId === returnId));
+watch([detail, () => route.query.issue, () => route.query.materialReturn, () => route.query.correction], ([current, issueId, returnId, correctionId]) => {
+  const linked = current?.issues.find(issue => issue.issueId === issueId || issue.returns.some(item => item.returnId === returnId)
+    || issue.corrections.some(item => item.correctionId === correctionId))
+    ?? current?.issues.find(issue => canReviewCorrection && issue.corrections.some(item => item.status === 'PENDING'));
   if (linked && !expandedIssues.value.includes(linked.issueId)) expandedIssues.value = [linked.issueId];
 });
 
@@ -209,7 +220,8 @@ watch([tab, page, filters, appliedStockKeyword, refresh], async ([mode, currentP
   listError.value = '';
   if (mode === 'requests') {
     const result = await fetchMaterialRequests({ page: currentPage, size, keyword: current.keyword.trim() || undefined,
-      department: current.department ?? undefined, status: current.status ?? undefined }, controller.signal);
+      department: current.department ?? undefined, status: current.status ?? undefined,
+      pendingCorrection: current.pendingCorrection || undefined }, controller.signal);
     if (controller.signal.aborted) return;
     requests.value = result.data?.items ?? [];
     total.value = result.data?.total ?? 0;
@@ -265,9 +277,9 @@ async function submit(draft: MaterialRequestDraft) {
   }
 }
 
-function openReasonDialog(action: ReasonAction) {
+function openReasonDialog(action: ReasonAction, issueId?: string, correctionId?: string) {
   if (!detail.value) return;
-  reasonAction.value = { order: detail.value.request, action };
+  reasonAction.value = { order: detail.value.request, action, issueId, correctionId };
   detailError.value = '';
   reason.value = '';
   reasonError.value = '';
@@ -283,7 +295,7 @@ async function confirmReasonAction() {
     return;
   }
   const input = { version, reason: explanation };
-  const actionKey = current.action + '-' + id;
+  const actionKey = current.action + '-' + (current.correctionId ?? current.issueId ?? id);
   const command = { ...input, requestId: ids.for(actionKey, input) };
   reasonError.value = '';
   reasonBusy.value = true;
@@ -294,6 +306,9 @@ async function confirmReasonAction() {
         case 'stop': return stopMaterialRequest(id, command);
         case 'approve': return reviewMaterialStop(id, { ...command, decision: 'APPROVE' });
         case 'reject': return reviewMaterialStop(id, { ...command, decision: 'REJECT' });
+        case 'correct': return requestIssueCorrection(current.issueId!, command);
+        case 'approveCorrection': return reviewIssueCorrection(current.issueId!, current.correctionId!, { ...command, decision: 'APPROVE' });
+        case 'rejectCorrection': return reviewIssueCorrection(current.issueId!, current.correctionId!, { ...command, decision: 'REJECT' });
       }
     })();
     if (result.data) {
@@ -305,10 +320,11 @@ async function confirmReasonAction() {
     } else {
       const failure = result.error?.response?.data;
       reasonError.value = failure?.message || '未收到操作结果，可按原内容重试。';
-      if (failure?.code === 'VERSION_CONFLICT') {
+      if (failure?.locationCode) reasonError.value += '。原库位 ' + failure.locationCode;
+      if (failure?.code === 'VERSION_CONFLICT' || failure?.code === 'ISSUE_CORRECTION_NOT_PENDING') {
         if (await refreshSelectedDetail(id)) {
           refresh.value++;
-          detailError.value = '领料单已更新，请核对最新状态后操作。';
+          detailError.value = reasonError.value + '。请核对最新状态后操作。';
           reasonAction.value = undefined;
         }
       }
@@ -346,7 +362,7 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
     </template>
     <NTabs type="line" :value="tab" @update:value="changeTab">
       <NTab name="requests">领料单</NTab>
-      <NTab name="stock">可发库存</NTab>
+      <NTab v-if="!correctionReviewerOnly" name="stock">可发库存</NTab>
     </NTabs>
     <NAlert v-if="scopeError || listError" type="error" class="mt-16px">{{ scopeError || listError }}</NAlert>
     <template v-if="tab === 'requests'">
@@ -358,6 +374,9 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
           <NSelect v-model:value="search.department" class="min-w-150px" clearable :options="departmentChoices" />
         </NFormItem>
         <NFormItem label="状态"><NSelect v-model:value="search.status" class="min-w-130px" clearable :options="statusOptions" /></NFormItem>
+        <NFormItem v-if="canReviewCorrection || canIssue">
+          <NCheckbox v-model:checked="search.pendingCorrection" @update:checked="applyRequests">仅待审发料更正</NCheckbox>
+        </NFormItem>
         <NFormItem><NButton type="primary" attr-type="submit">查询</NButton></NFormItem>
         <NFormItem v-if="canIssue">
           <NButton secondary @click="search.status = 'STOP_PENDING'; applyRequests()">待处理停止申请</NButton>
@@ -442,9 +461,50 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
                   </tr></tbody>
                 </NTable>
               </div>
-              <div v-if="canIssue && issue.allocations.some(item => Number(item.returnableQuantity) > 0)" class="mt-12px flex justify-end">
-                <NButton secondary type="primary" @click="openReturn(issue)">登记退料</NButton>
+              <p v-if="issue.reversed" class="my-8px text-sm font-semibold">原发料已冲销</p>
+              <div v-if="canIssue && !issue.reversed" class="mt-12px flex flex-wrap justify-end gap-8px">
+                <NButton v-if="!issue.returns.length && detail.request.status !== 'REMAINDER_CLOSED'
+                  && !issue.corrections.some(item => item.status === 'PENDING')"
+                  secondary @click="openReasonDialog('correct', issue.issueId)">申请发料更正</NButton>
+                <NButton v-if="issue.allocations.some(item => Number(item.returnableQuantity) > 0)"
+                  secondary type="primary" @click="openReturn(issue)">登记退料</NButton>
               </div>
+              <section v-for="correction in issue.corrections" :key="correction.correctionId"
+                class="mt-12px space-y-8px rounded-4px border border-solid border-[#e8eaf0] p-12px">
+                <NTag size="small" :type="correction.status === 'PENDING' ? 'warning' : correction.status === 'APPROVED' ? 'success' : 'default'">
+                  {{ correctionStatuses[correction.status] }}
+                </NTag>
+                <p class="m-0 text-sm">{{ correction.requesterName }} · {{ warehouseTime(correction.requestedAt) }} · {{ correction.reason }}</p>
+                <p v-if="correction.reviewReason" class="m-0 text-sm">
+                  {{ correction.reviewerName }} · {{ warehouseTime(correction.reviewedAt) }} · {{ correction.reviewReason }}
+                </p>
+                <div v-if="correction.movements.length" class="overflow-x-auto">
+                  <NTable size="small" class="min-w-520px">
+                    <thead><tr><th>原批次</th><th>原库位</th><th>冲销量</th><th>原发料流水</th><th>冲销流水</th></tr></thead>
+                    <tbody>
+                      <tr v-for="item in correction.movements" :key="item.movementId"
+                        :class="{ 'font-semibold': route.query.movement === item.movementId }">
+                        <td>{{ item.batchId.slice(0, 8).toUpperCase() }}</td><td>{{ item.locationCode }}</td><td>+{{ item.quantity }} {{ item.unit }}</td>
+                        <td :title="item.originalMovementId">{{ item.originalMovementId.slice(0, 8).toUpperCase() }}</td>
+                        <td>
+                          <RouterLink v-if="canIssue" class="text-primary" :to="{ path: '/warehouse-stocks', query: {
+                            batch: item.batchId, location: item.locationId, correction: correction.correctionId, movement: item.movementId } }">
+                            {{ item.movementId }}
+                          </RouterLink>
+                          <span v-else>{{ item.movementId }}</span>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </NTable>
+                </div>
+                <div v-if="canReviewCorrection && correction.status === 'PENDING'" class="flex flex-wrap justify-end gap-8px">
+                  <span v-if="correction.requestedBy === auth.userInfo.userId" class="text-sm">须由另一账号审核</span>
+                  <template v-else>
+                    <NButton secondary @click="openReasonDialog('rejectCorrection', issue.issueId, correction.correctionId)">驳回</NButton>
+                    <NButton secondary type="error" @click="openReasonDialog('approveCorrection', issue.issueId, correction.correctionId)">审核通过</NButton>
+                  </template>
+                </div>
+              </section>
               <section v-for="record in issue.returns" :key="record.returnId" class="mt-12px rounded-4px border border-solid border-[#e8eaf0] p-12px">
                 <div class="text-sm font-medium">{{ record.number }} · {{ record.actorName }} · {{ warehouseTime(record.occurredAt) }}</div>
                 <p class="my-8px text-sm">{{ record.reason }}</p>

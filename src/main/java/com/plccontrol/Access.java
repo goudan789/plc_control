@@ -22,11 +22,12 @@ class Access {
     static final String PURCHASE_RECEIVER = "PURCHASE_RECEIVER";
     static final String WAREHOUSE_KEEPER = "WAREHOUSE_KEEPER";
     static final String WAREHOUSE_COUNT_REVIEWER = "COUNT_REVIEWER";
+    static final String ISSUE_CORRECTION_REVIEWER = "ISSUE_REVIEWER";
     static final String WAREHOUSE_REQUESTER = "WAREHOUSE_REQUESTER";
     private static final Map<String, String> REQUESTER_DEPARTMENTS = Map.of(
             "press1", "冲压车间", "press2", "冲压车间", "machining1", "机加工车间");
     private static final List<String> ADMIN_ROLES = List.of("ADMIN", "DUTY", "REPAIR", PURCHASE_BUYER,
-            PURCHASE_REVIEWER, PURCHASE_RECEIVER, WAREHOUSE_KEEPER, WAREHOUSE_COUNT_REVIEWER);
+            PURCHASE_REVIEWER, PURCHASE_RECEIVER, WAREHOUSE_KEEPER, WAREHOUSE_COUNT_REVIEWER, ISSUE_CORRECTION_REVIEWER);
     private static final Set<String> WORKSHOP_ROLES = Set.of("ADMIN", "DUTY", "REPAIR");
     private static final SecureRandom RANDOM = new SecureRandom();
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
@@ -41,6 +42,7 @@ class Access {
                                      @Value("${workshop.purchase-initial-password}") String purchasePassword,
                                      @Value("${workshop.warehouse-initial-password}") String warehousePassword,
                                      @Value("${workshop.count-reviewer-initial-password}") String countReviewerPassword,
+                                     @Value("${workshop.issue-correction-reviewer-initial-password}") String issueCorrectionReviewerPassword,
                                      @Value("${workshop.material-requester-initial-password}") String materialRequesterPassword,
                                      TransactionTemplate tx) {
         return args -> tx.executeWithoutResult(status -> {
@@ -59,6 +61,10 @@ class Access {
             if (!countReviewerPassword.isBlank()) {
                 seedUsers(Map.of("count-reviewer", WAREHOUSE_COUNT_REVIEWER), existing, countReviewerPassword,
                         "WORKSHOP_COUNT_REVIEWER_INITIAL_PASSWORD");
+            }
+            if (!issueCorrectionReviewerPassword.isBlank()) {
+                seedUsers(Map.of("issue-reviewer", ISSUE_CORRECTION_REVIEWER), existing, issueCorrectionReviewerPassword,
+                        "WORKSHOP_ISSUE_CORRECTION_REVIEWER_INITIAL_PASSWORD");
             }
             if (!materialRequesterPassword.isBlank()) {
                 var roles = new HashMap<String, String>();

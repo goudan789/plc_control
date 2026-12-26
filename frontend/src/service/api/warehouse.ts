@@ -80,7 +80,8 @@ export interface MaterialRequestLine {
 export interface MaterialRequestDetail {
   request: MaterialRequest;
   lines: MaterialRequestLine[];
-  history: Array<{ action: 'SUBMITTED' | 'CANCELLED' | 'ISSUED' | 'STOP_REQUESTED' | 'STOP_APPROVED' | 'STOP_REJECTED' | 'RETURNED';
+  history: Array<{ action: 'SUBMITTED' | 'CANCELLED' | 'ISSUED' | 'STOP_REQUESTED' | 'STOP_APPROVED' | 'STOP_REJECTED' | 'RETURNED'
+    | 'CORRECTION_REQUESTED' | 'CORRECTION_APPROVED' | 'CORRECTION_REJECTED';
     actorName: string; reason: string | null; occurredAt: string }>;
   issues: PostedMaterialIssue[];
   canCancel: boolean;
@@ -91,11 +92,27 @@ export interface PostedMaterialIssue {
   number: string;
   actorName: string;
   occurredAt: string;
+  reversed: boolean;
+  corrections: IssueCorrection[];
   allocations: Array<IssueAllocation & { allocationId: string; movementId: string; locationCode: string;
     returnedQuantity: string; returnableQuantity: string }>;
   returns: Array<{ returnId: string; number: string; actorName: string; occurredAt: string; reason: string;
     lines: Array<MaterialReturnInput & { returnLineId: string; originalMovementId: string; movementId: string;
       batchId: string; locationId: string; locationCode: string; unit: string }> }>;
+}
+
+export interface IssueCorrection {
+  correctionId: string;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  reason: string;
+  requestedBy: string;
+  requesterName: string;
+  requestedAt: string;
+  reviewReason: string | null;
+  reviewerName: string | null;
+  reviewedAt: string | null;
+  movements: Array<MaterialReturnInput & { originalMovementId: string; movementId: string; batchId: string;
+    locationId: string; locationCode: string; unit: string }>;
 }
 
 export interface MaterialReturnInput {
@@ -506,7 +523,8 @@ export function fetchRequestDepartments() {
   return request<{ departments: string[]; canSubmit: boolean }>({ url: materialRequests + '/departments' });
 }
 
-export function fetchMaterialRequests(params: PageParams & { keyword?: string; department?: string; status?: MaterialRequestStatus }, signal: AbortSignal) {
+export function fetchMaterialRequests(params: PageParams & { keyword?: string; department?: string; status?: MaterialRequestStatus;
+  pendingCorrection?: boolean }, signal: AbortSignal) {
   return request<WarehousePage<MaterialRequest>>({ url: materialRequests, params, signal });
 }
 
@@ -544,6 +562,20 @@ export function fetchMaterialRequestByIssue(id: string, signal: AbortSignal) {
 
 export function fetchMaterialRequestByReturn(id: string, signal: AbortSignal) {
   return request<MaterialRequestDetail>({ url: materialRequests + '/return/' + id, signal });
+}
+
+export function fetchMaterialRequestByCorrection(id: string, signal: AbortSignal) {
+  return request<MaterialRequestDetail>({ url: materialRequests + '/correction/' + id, signal });
+}
+
+type CorrectionCommand = { version: number; requestId: string; reason: string };
+
+export function requestIssueCorrection(issueId: string, data: CorrectionCommand) {
+  return request<MaterialRequestDetail>({ url: prefix + '/issues/' + issueId + '/corrections', method: 'post', data });
+}
+
+export function reviewIssueCorrection(issueId: string, correctionId: string, data: CorrectionCommand & { decision: 'APPROVE' | 'REJECT' }) {
+  return request<MaterialRequestDetail>({ url: prefix + '/issues/' + issueId + '/corrections/' + correctionId + '/review', method: 'post', data });
 }
 
 export function registerMaterialReturn(issueId: string, data: { version: number; requestId: string; reason: string; lines: MaterialReturnInput[] }) {

@@ -25,6 +25,7 @@ class WarehouseLedger {
     static final String OPENING_STOCK = "OPENING_STOCK";
     static final String MATERIAL_ISSUE = "MATERIAL_ISSUE";
     static final String MATERIAL_RETURN = "MATERIAL_RETURN";
+    static final String MATERIAL_ISSUE_REVERSAL = "MATERIAL_ISSUE_REVERSAL";
     private static final String STOCK_JOINS = """
             JOIN warehouse_batch b ON b.id = stock.batch_id LEFT JOIN purchase_receipt r ON r.id = b.receipt_id
                 JOIN warehouse_location l ON l.id = stock.location_id
@@ -185,8 +186,8 @@ class WarehouseLedger {
         var shortage = amount.subtract(available).max(BigDecimal.ZERO);
         var issuedOut = db.sql("""
                 SELECT COALESCE(-SUM(quantity), 0) FROM warehouse_stock_movement
-                WHERE batch_id = ? AND source_type IN (?, ?)
-                """).params(original.batchId(), MATERIAL_ISSUE, MATERIAL_RETURN).query(BigDecimal.class).single();
+                WHERE batch_id = ? AND source_type IN (?, ?, ?)
+                """).params(original.batchId(), MATERIAL_ISSUE, MATERIAL_RETURN, MATERIAL_ISSUE_REVERSAL).query(BigDecimal.class).single();
         ApiError blocked = null;
         if (location(original.locationId()).frozen()) {
             blocked = new ApiError(409, "LOCATION_FROZEN", "原库位正在盘点，解冻后才能冲销");
@@ -281,12 +282,20 @@ class WarehouseLedger {
     }
 
     String postMaterialReturn(String returnId, String batchId, String locationId, BigDecimal amount, String actor) {
+        return restoreIssuedStock(MATERIAL_RETURN, returnId, batchId, locationId, amount, actor);
+    }
+
+    String reverseMaterialIssue(String correctionId, String batchId, String locationId, BigDecimal amount, String actor) {
+        return restoreIssuedStock(MATERIAL_ISSUE_REVERSAL, correctionId, batchId, locationId, amount, actor);
+    }
+
+    private String restoreIssuedStock(String sourceType, String sourceId, String batchId, String locationId, BigDecimal amount, String actor) {
         requireOpenLocation(locationId);
         var updated = balance(batchId, locationId).add(amount);
         if (updated.precision() - updated.scale() > 12) {
             throw new ApiError(409, "RETURN_BALANCE_LIMIT", "原库位余额超出可记账范围").with("locationId", locationId);
         }
-        return appendMovement(MATERIAL_RETURN, returnId, batchId, locationId, amount, updated, actor);
+        return appendMovement(sourceType, sourceId, batchId, locationId, amount, updated, actor);
     }
 
     private BigDecimal balance(String batchId, String locationId) {

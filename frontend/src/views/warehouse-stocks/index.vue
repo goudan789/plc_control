@@ -66,8 +66,8 @@ function openMovement(row: StockDetail, sourceId?: string, movement?: string) {
   selected.value = row;
 }
 
-watch(() => route.query, async ({ batch, location, issue, materialReturn, movement }, _previous, onCleanup) => {
-  const source = typeof materialReturn === 'string' ? materialReturn : issue;
+watch(() => route.query, async ({ batch, location, issue, materialReturn, correction, movement }, _previous, onCleanup) => {
+  const source = correction ?? materialReturn ?? issue;
   if (typeof batch !== 'string' || typeof location !== 'string' || typeof source !== 'string') return;
   const abort = new AbortController();
   onCleanup(() => abort.abort());

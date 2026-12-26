@@ -179,7 +179,7 @@ export const generatedRoutes: GeneratedRoute[] = [
     meta: {
       title: 'warehouse-material-requests',
       i18nKey: 'route.warehouse-material-requests',
-      roles: ['WAREHOUSE_KEEPER', 'WAREHOUSE_REQUESTER'],
+      roles: ['WAREHOUSE_KEEPER', 'WAREHOUSE_REQUESTER', 'ISSUE_REVIEWER'],
       icon: 'mdi:clipboard-text-outline',
       order: 12
     }

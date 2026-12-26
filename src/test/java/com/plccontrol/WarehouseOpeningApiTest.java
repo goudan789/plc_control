@@ -32,6 +32,7 @@ import static org.springframework.http.HttpMethod.PUT;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {"workshop.initial-password=integration-password", "workshop.count-reviewer-initial-password=integration-password",
                 "workshop.material-requester-initial-password=integration-password",
+                "workshop.issue-correction-reviewer-initial-password=integration-password",
                 "workshop.scan.enabled=false", "spring.datasource.url=jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/plc_control_opening_test?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"})
 class WarehouseOpeningApiTest {
     private static final String OPENINGS = "/warehouse/opening-stocks";
@@ -47,6 +48,8 @@ class WarehouseOpeningApiTest {
     @BeforeEach
     void startWithAnEmptyLedger() {
         assertThat(db.sql("SELECT DATABASE()").query(String.class).single()).isEqualTo("plc_control_opening_test");
+        db.sql("DELETE FROM warehouse_issue_correction_movement").update();
+        db.sql("DELETE FROM warehouse_issue_correction").update();
         db.sql("DELETE FROM warehouse_material_return_line").update();
         db.sql("DELETE FROM warehouse_material_return").update();
         db.sql("DELETE FROM warehouse_material_issue_allocation").update();
@@ -495,6 +498,134 @@ class WarehouseOpeningApiTest {
             assertThat(last.at("/issues/0/returns").size()).isEqualTo(2);
         } finally {
             workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void warehouseCorrectsAnIssueThroughIndependentReviewAndReissuesActualQuantity() {
+        var flow = partiallyIssued();
+        var completed = api(POST, flow.path() + "/issues", keeper, remainingIssue(flow, 2), 201);
+        var issue = completed.at("/issues/0");
+        var path = "/warehouse/issues/" + issue.path("issueId").asText() + "/corrections";
+        var request = api(POST, path, keeper, stopRequest(3, "首笔发料误记八吨，实际只发六吨"), 201);
+        var correction = request.at("/issues/0/corrections/0");
+        assertThat(correction.path("status").asText()).isEqualTo("PENDING");
+        assertThat(request.at("/lines/0/issuedQuantity").asText()).isEqualTo("10.000");
+        var review = path + "/" + correction.path("correctionId").asText() + "/review";
+        var approve = stopReview(4, "APPROVE", "复核完毕，同意按实重发");
+        api(POST, review, keeper, approve, 403);
+        var reviewer = login("issue-reviewer");
+        assertThat(api(GET, "/warehouse/material-requests?pendingCorrection=true", reviewer, null, 200)
+                .path("items").findValuesAsText("materialRequestId")).contains(request.at("/request/materialRequestId").asText());
+        api(POST, path, reviewer, stopRequest(4, "审核角色不能提交"), 403);
+        var approved = api(POST, review, reviewer, approve, 200);
+        assertThat(approved.at("/issues/0/corrections/0/status").asText()).isEqualTo("APPROVED");
+        assertThat(approved.at("/issues/0/reversed").asBoolean()).isTrue();
+        assertThat(approved.at("/lines/0/issuedQuantity").asText()).isEqualTo("2.000");
+        assertThat(approved.at("/lines/0/pendingQuantity").asText()).isEqualTo("8.000");
+        assertThat(approved.at("/issues/0/corrections/0/movements/0/batchId")).isEqualTo(issue.at("/allocations/0/batchId"));
+        assertThat(approved.at("/issues/0/corrections/0/movements/0/locationId").asText()).isEqualTo(flow.bin());
+        api(POST, "/warehouse/issues/" + issue.path("issueId").asText() + "/returns", keeper,
+                returnCommand(5, issue.at("/allocations/0/allocationId").asText(), "1"), 409);
+        var reposted = api(POST, flow.path() + "/issues", keeper, Map.of("version", 5, "requestId", UUID.randomUUID(),
+                "allocations", List.of(allocate(flow.line(), flow.opening(), flow.bin(), "6"))), 201);
+        assertThat(reposted.at("/lines/0/issuedQuantity").asText()).isEqualTo("8.000");
+        assertThat(reposted.at("/lines/0/pendingQuantity").asText()).isEqualTo("2.000");
+        assertThat(reposted.at("/lines/0/returnedQuantity").asText()).isEqualTo("0.000");
+        assertThat(api(POST, review, reviewer, approve, 200)).isEqualTo(approved);
+        String correctionId = correction.path("correctionId").asText();
+        assertThat(api(GET, "/warehouse/material-requests/correction/" + correctionId, keeper, null, 200)).isEqualTo(reposted);
+        var history = api(GET, "/warehouse/stock-movements?sourceType=MATERIAL_ISSUE_REVERSAL&sourceId=" + correctionId, keeper, null, 200);
+        assertThat(history.path("total").asInt()).isOne();
+        assertThat(history.at("/items/0/quantity").asText()).isEqualTo("8.000");
+        assertThat(api(GET, "/warehouse/stocks/details?materialCode=" + flow.code() + "&locationId=" + flow.bin(), keeper, null, 200)
+                .at("/items/0/onHandQuantity").asText()).isEqualTo("2.000");
+    }
+
+    @Test
+    void warehouseCorrectionRollsBackAllOriginalBinsAndAllowsRejection() {
+        var first = location();
+        var second = location();
+        String code = "ISSUE-CORRECTION-" + UUID.randomUUID();
+        var fromFirst = issueStock(first, code, "6");
+        var fromSecond = issueStock(second, code, "4");
+        var requester = login("press1");
+        var reviewer = login("issue-reviewer");
+        var admin = login("admin");
+        String order = requestMaterial(requester, fromFirst, "10");
+        String line = api(GET, order, requester, null, 200).at("/lines/0/requestLineId").asText();
+        api(GET, order, reviewer, null, 404);
+        var issued = api(POST, order + "/issues", keeper, Map.of("version", 1, "requestId", UUID.randomUUID(), "allocations", List.of(
+                allocate(line, fromFirst, first, "6"), allocate(line, fromSecond, second, "4"))), 201);
+        String path = "/warehouse/issues/" + issued.at("/issues/0/issueId").asText() + "/corrections";
+        var pending = api(POST, path, admin, stopRequest(2, "两行均需核对"), 201);
+        String correction = pending.at("/issues/0/corrections/0/correctionId").asText();
+        String review = path + "/" + correction + "/review";
+        var self = api(POST, review, admin, stopReview(3, "APPROVE", "同一账号"), 403);
+        assertThat(self.path("code").asText()).isEqualTo("ISSUE_CORRECTION_SELF_REVIEW");
+        api(POST, "/warehouse/counts", keeper, Map.of("locationId", second, "requestId", UUID.randomUUID()), 201);
+        var frozen = api(POST, review, reviewer, stopReview(3, "APPROVE", "确认更正"), 409);
+        assertThat(frozen.path("code").asText()).isEqualTo("LOCATION_FROZEN");
+        assertThat(frozen.path("locationId").asText()).isEqualTo(second);
+        assertThat(api(GET, order, requester, null, 200)).isEqualTo(pending);
+        assertThat(api(GET, "/warehouse/stock-movements?sourceId=" + correction, keeper, null, 200).path("total").asInt()).isZero();
+        var rejected = api(POST, review, reviewer, stopReview(3, "REJECT", "库位盘点后再核对"), 200);
+        assertThat(rejected.at("/issues/0/corrections/0/reviewReason").asText()).isEqualTo("库位盘点后再核对");
+        assertThat(rejected.at("/lines/0/issuedQuantity").asText()).isEqualTo("10.000");
+        assertThat(rejected.at("/request/status").asText()).isEqualTo("COMPLETED");
+        assertThat(api(POST, path, keeper, stopRequest(4, "补齐凭证后重新申请"), 201).at("/issues/0/corrections").size()).isEqualTo(2);
+    }
+
+    @Test
+    void warehouseCorrectionCompetesWithActualReturnAndRemainderClosure() throws Exception {
+        var reviewer = login("issue-reviewer");
+        for (boolean closing : List.of(false, true)) {
+            var flow = partiallyIssued();
+            var initial = api(GET, flow.path(), keeper, null, 200);
+            String original = "/warehouse/issues/" + initial.at("/issues/0/issueId").asText();
+            String path = original + "/corrections";
+            var pending = api(POST, path, keeper, stopRequest(2, "发料记录需更正"), 201);
+            String review = path + "/" + pending.at("/issues/0/corrections/0/correctionId").asText() + "/review";
+            if (closing) api(POST, flow.path() + "/stop", flow.requester(), stopRequest(3, "剩余停止"), 200);
+            int version = closing ? 4 : 3;
+            String competing = closing ? flow.path() + "/stop/review" : original + "/returns";
+            var otherInput = closing ? stopReview(version, "APPROVE", "结清") :
+                    returnCommand(version, initial.at("/issues/0/allocations/0/allocationId").asText(), "1");
+            var gate = new CyclicBarrier(2);
+            var workers = Executors.newFixedThreadPool(2);
+            try {
+                var approval = workers.submit(() -> {
+                    gate.await(10, TimeUnit.SECONDS);
+                    return exchange(POST, review, reviewer, stopReview(version, "APPROVE", "核对通过"));
+                });
+                var other = workers.submit(() -> {
+                    gate.await(10, TimeUnit.SECONDS);
+                    return exchange(POST, competing, keeper, otherInput);
+                });
+                int approved = approval.get(15, TimeUnit.SECONDS).getStatusCode().value();
+                int competed = other.get(15, TimeUnit.SECONDS).getStatusCode().value();
+                assertThat(List.of(approved, competed).stream().filter(code -> code == 409).count()).isEqualTo(1);
+                var current = api(GET, flow.path(), keeper, null, 200);
+                int latest = current.at("/request/version").asInt();
+                if (approved == 200) {
+                    assertThat(competed).isEqualTo(409);
+                    assertThat(current.at("/lines/0/issuedQuantity").asText()).isEqualTo("0.000");
+                    if (closing) {
+                        var resumed = api(POST, competing, keeper, stopReview(latest, "REJECT", "恢复发料"), 200);
+                        assertThat(resumed.at("/request/status").asText()).isEqualTo("PENDING_ISSUE");
+                    } else {
+                        assertThat(api(POST, competing, keeper, returnCommand(latest, initial.at("/issues/0/allocations/0/allocationId").asText(), "1"), 409)
+                                .path("code").asText()).isEqualTo("MATERIAL_ISSUE_REVERSED");
+                    }
+                } else {
+                    assertThat(competed).isEqualTo(closing ? 200 : 201);
+                    assertThat(api(POST, review, reviewer, stopReview(latest, "APPROVE", "重新核对"), 409)
+                            .path("code").asText()).isEqualTo(closing ? "ISSUE_REQUEST_REMAINDER_CLOSED" : "ISSUE_ALREADY_RETURNED");
+                    assertThat(current.at("/lines/0/issuedQuantity").asText()).isEqualTo("8.000");
+                }
+            } finally {
+                workers.shutdownNow();
+            }
         }
     }
 

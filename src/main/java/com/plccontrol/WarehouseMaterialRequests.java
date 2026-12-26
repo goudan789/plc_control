@@ -39,6 +39,10 @@ class WarehouseMaterialRequests {
                 JOIN warehouse_stock_movement returned ON returned.id = rl.movement_id
                 WHERE rl.issue_allocation_id = a.id), 0)
             """;
+    private static final String CORRECTION_SCOPE = """
+            EXISTS(SELECT 1 FROM warehouse_material_issue i JOIN warehouse_issue_correction c ON c.issue_id = i.id
+                WHERE i.request_id = r.id %s)
+            """;
     private final JdbcClient db;
     private final WarehouseLedger ledger;
     private final WarehouseRequestScope scope;
@@ -51,10 +55,12 @@ class WarehouseMaterialRequests {
                 String issuedQuantity, String returnedQuantity, String netIssuedQuantity, String pendingQuantity, String closedQuantity) {}
     record History(String action, String actorId, String actorName, String reason, String occurredAt) {}
     record Detail(Request request, List<Line> lines, List<History> history, List<Issue> issues, boolean canCancel) {}
-    record Issue(String issueId, String number, String actorName, String occurredAt, List<Allocation> allocations, List<MaterialReturn> returns) {
+    record Issue(String issueId, String number, String actorName, String occurredAt, List<Allocation> allocations, List<MaterialReturn> returns,
+                 List<IssueCorrection> corrections, boolean reversed) {
         Issue {
             // Replay snapshots written before returns existed omit this collection.
             returns = returns == null ? List.of() : returns;
+            corrections = corrections == null ? List.of() : corrections;
         }
     }
     record Allocation(String allocationId, String requestLineId, String movementId, String batchId,
@@ -67,6 +73,12 @@ class WarehouseMaterialRequests {
     record MaterialReturn(String returnId, String number, String actorName, String occurredAt, String reason, List<ReturnLine> lines) {}
     record ReturnLine(String returnLineId, String issueAllocationId, String originalMovementId, String movementId, String batchId,
                       String locationId, String locationCode, String unit, String quantity) {}
+    enum CorrectionStatus { PENDING, APPROVED, REJECTED }
+    record IssueCorrection(String correctionId, CorrectionStatus status, String reason, String requestedBy, String requesterName,
+                           String requestedAt, String reviewReason, String reviewedBy, String reviewerName, String reviewedAt,
+                           List<CorrectionMovement> movements) {}
+    record CorrectionMovement(String issueAllocationId, String originalMovementId, String movementId, String batchId,
+                              String locationId, String locationCode, String unit, String quantity) {}
     record OriginalIssueAllocation(String requestLineId, String batchId, String locationId, BigDecimal returnableQuantity) {}
     private record AllocationInput(String requestLineId, UUID batchId, String locationId, BigDecimal quantity) {}
     private record IssueInput(long version, UUID requestId, List<AllocationInput> allocations) {
@@ -140,25 +152,32 @@ class WarehouseMaterialRequests {
 
     @GetMapping("/departments")
     DepartmentOptions departments(@RequestAttribute(PRINCIPAL) Access.Principal principal) {
-        return new DepartmentOptions(scope.departments(scope.department(principal)), maySubmit(principal));
+        return new DepartmentOptions(scope.departments(reviewerOnly(principal) ? null : scope.department(principal)), maySubmit(principal));
     }
 
     @GetMapping
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Page<Request> list(@RequestAttribute(PRINCIPAL) Access.Principal principal,
                        @RequestParam(required = false) String department, @RequestParam(required = false) Status status,
+                       @RequestParam(defaultValue = "false") boolean pendingCorrection,
                        @RequestParam(required = false) String keyword, @RequestParam(defaultValue = "1") int page,
                        @RequestParam(defaultValue = "20") int size) {
         validatePage(page, size);
-        String ownDepartment = scope.department(principal);
+        boolean reviewer = reviewerOnly(principal);
+        if (pendingCorrection && !principal.hasRole(Access.ISSUE_CORRECTION_REVIEWER) && !principal.hasRole(Access.WAREHOUSE_KEEPER)) {
+            throw new ApiError(403, "FORBIDDEN", "需要发料更正查询权限");
+        }
+        String ownDepartment = reviewer ? null : scope.department(principal);
         String filterDepartment = filterText("department", department, 120);
         if (ownDepartment != null && filterDepartment != null && !ownDepartment.equals(filterDepartment)) {
             throw new ApiError(403, "FORBIDDEN", "只能查询本人所属车间的领料单");
         }
         String effectiveDepartment = ownDepartment == null ? filterDepartment : ownDepartment;
         String search = filterText("keyword", keyword, 120);
-        long total = listQuery("SELECT COUNT(*) " + FROM_REQUEST + FILTER, effectiveDepartment, status, search).query(Long.class).single();
-        var items = paginate(listQuery(SELECT + FILTER + " ORDER BY r.requested_at DESC, r.id DESC", effectiveDepartment, status, search),
+        String filters = FILTER;
+        if (reviewer || pendingCorrection) filters += " AND " + CORRECTION_SCOPE.formatted(pendingCorrection ? "AND c.status = 'PENDING'" : "");
+        long total = listQuery("SELECT COUNT(*) " + FROM_REQUEST + filters, effectiveDepartment, status, search).query(Long.class).single();
+        var items = paginate(listQuery(SELECT + filters + " ORDER BY r.requested_at DESC, r.id DESC", effectiveDepartment, status, search),
                 page, size).query(this::mapRequest).list();
         return new Page<>(items, page, size, total);
     }
@@ -166,7 +185,17 @@ class WarehouseMaterialRequests {
     @GetMapping("/{materialRequestId}")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Detail get(@RequestAttribute(PRINCIPAL) Access.Principal principal, @PathVariable UUID materialRequestId) {
+        if (reviewerOnly(principal)) {
+            var request = db.sql(SELECT + " WHERE r.id = ? AND " + CORRECTION_SCOPE.formatted(""))
+                    .param(materialRequestId.toString()).query(this::mapRequest).optional()
+                    .orElseThrow(() -> new ApiError(404, "MATERIAL_REQUEST_NOT_FOUND", "找不到待处理的领料单"));
+            return detail(request, principal.userId());
+        }
         return detail(find(materialRequestId.toString(), scope.department(principal)), principal.userId());
+    }
+
+    private static boolean reviewerOnly(Access.Principal principal) {
+        return principal.hasRole(Access.ISSUE_CORRECTION_REVIEWER) && !principal.hasRole(Access.WAREHOUSE_KEEPER);
     }
 
     @PostMapping
@@ -258,7 +287,7 @@ class WarehouseMaterialRequests {
                         """).param(id).update();
                 changeStopStatus(id, Status.REMAINDER_CLOSED, "STOP_APPROVED", actor, input.reason());
             } else {
-                changeStopStatus(id, Status.PARTIALLY_ISSUED, "STOP_REJECTED", actor, input.reason());
+                changeStopStatus(id, reopenedIssueStatus(order), "STOP_REJECTED", actor, input.reason());
             }
             return ledger.remember(actor, "REVIEW_MATERIAL_STOP", id, input.requestId(), input, detail(find(id, null), actor));
         });
@@ -297,6 +326,15 @@ class WarehouseMaterialRequests {
         return detail(findRequestByIssueId(issueId), principal.userId());
     }
 
+    @GetMapping("/correction/{correctionId}")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Detail findByCorrection(@PathVariable UUID correctionId, @RequestAttribute(PRINCIPAL) Access.Principal principal) {
+        String issueId = db.sql("SELECT issue_id FROM warehouse_issue_correction WHERE id = ?")
+                .param(correctionId.toString()).query(String.class).optional()
+                .orElseThrow(() -> new ApiError(404, "ISSUE_CORRECTION_NOT_FOUND", "找不到发料更正单"));
+        return detail(findRequestByIssueId(issueId), principal.userId());
+    }
+
     Request findRequestByIssueId(String issueId) {
         String requestId = db.sql("SELECT request_id FROM warehouse_material_issue WHERE id = ?")
                 .param(issueId).query(String.class).optional()
@@ -321,6 +359,32 @@ class WarehouseMaterialRequests {
         db.sql("UPDATE warehouse_material_request SET version = version + 1 WHERE id = ?").param(id).update();
         appendEvent(id, "RETURNED", actor, reason);
         return detail(find(id, null), actor);
+    }
+
+    Issue issueForCorrection(Request request, String issueId) {
+        return issues(request.materialRequestId()).stream().filter(issue -> issue.issueId().equals(issueId)).findFirst().orElseThrow();
+    }
+
+    void requireActiveIssue(String issueId) {
+        boolean reversed = db.sql("""
+                SELECT EXISTS(SELECT 1 FROM warehouse_issue_correction WHERE issue_id = ? AND status = 'APPROVED')
+                """).param(issueId).query(Boolean.class).single();
+        if (reversed) throw new ApiError(409, "MATERIAL_ISSUE_REVERSED", "原发料已冲销，不能再办理退料或更正");
+    }
+
+    Detail recordCorrection(Request request, Map<String, BigDecimal> reversedByLine, String event, String actor, String reason) {
+        String id = request.materialRequestId();
+        reversedByLine.forEach((lineId, amount) ->
+                db.sql("UPDATE warehouse_material_request_line SET issued_quantity = issued_quantity - ? WHERE id = ? AND request_id = ?")
+                        .params(amount, lineId, id).update());
+        var status = reversedByLine.isEmpty() || request.status() == Status.STOP_PENDING ? request.status() : reopenedIssueStatus(request);
+        changeStopStatus(id, status, event, actor, reason);
+        return detail(find(id, null), actor);
+    }
+
+    private Status reopenedIssueStatus(Request order) {
+        return lines(order).stream().anyMatch(line -> new BigDecimal(line.issuedQuantity()).signum() > 0)
+                ? Status.PARTIALLY_ISSUED : Status.PENDING_ISSUE;
     }
 
     @PostMapping("/{materialRequestId}/issues")
@@ -454,12 +518,49 @@ class WarehouseMaterialRequests {
                 }).list();
         for (var row : issuedRows) allocations.computeIfAbsent(row.getKey(), key -> new ArrayList<>()).add(row.getValue());
         var returns = returnsByIssue(requestId);
+        var corrections = correctionsByIssue(requestId);
         return db.sql("""
                 SELECT i.id, CONCAT('FL-', i.number) AS number, u.username, i.occurred_at
                 FROM warehouse_material_issue i JOIN workshop_user u ON u.id = i.actor_id WHERE i.request_id = ? ORDER BY i.number
-                """).param(requestId).query((row, index) -> new Issue(row.getString("id"), row.getString("number"),
-                row.getString("username"), utc(row, "occurred_at"), allocations.getOrDefault(row.getString("id"), List.of()),
-                returns.getOrDefault(row.getString("id"), List.of()))).list();
+                """).param(requestId).query((row, index) -> {
+                    String id = row.getString("id");
+                    var correctionsForIssue = corrections.getOrDefault(id, List.of());
+                    boolean reversed = correctionsForIssue.stream().anyMatch(correction -> correction.status() == CorrectionStatus.APPROVED);
+                    return new Issue(id, row.getString("number"), row.getString("username"), utc(row, "occurred_at"),
+                            allocations.getOrDefault(id, List.of()), returns.getOrDefault(id, List.of()), correctionsForIssue, reversed);
+                }).list();
+    }
+
+    private Map<String, List<IssueCorrection>> correctionsByIssue(String requestId) {
+        var movements = new HashMap<String, List<CorrectionMovement>>();
+        db.sql("""
+                SELECT cm.correction_id, cm.allocation_id, a.movement_id AS original_movement_id, m.id AS movement_id,
+                    m.batch_id, m.location_id, l.code, m.quantity, rl.specification->>'$.unit' AS unit
+                FROM warehouse_issue_correction_movement cm JOIN warehouse_issue_correction c ON c.id = cm.correction_id
+                JOIN warehouse_material_issue i ON i.id = c.issue_id
+                JOIN warehouse_material_issue_allocation a ON a.id = cm.allocation_id
+                JOIN warehouse_material_request_line rl ON rl.id = a.request_line_id
+                JOIN warehouse_stock_movement m ON m.id = cm.movement_id JOIN warehouse_location l ON l.id = m.location_id
+                WHERE i.request_id = ? ORDER BY a.position
+                """).param(requestId).query((row, index) -> Map.entry(row.getString("correction_id"), new CorrectionMovement(
+                row.getString("allocation_id"), row.getString("original_movement_id"), row.getString("movement_id"),
+                row.getString("batch_id"), row.getString("location_id"), row.getString("code"), row.getString("unit"),
+                quantity(row.getBigDecimal("quantity"))))).list().forEach(row ->
+                movements.computeIfAbsent(row.getKey(), key -> new ArrayList<>()).add(row.getValue()));
+        var result = new HashMap<String, List<IssueCorrection>>();
+        db.sql("""
+                SELECT c.*, requester.username AS requester_name, reviewer.username AS reviewer_name
+                FROM warehouse_issue_correction c JOIN warehouse_material_issue i ON i.id = c.issue_id
+                JOIN workshop_user requester ON requester.id = c.requested_by
+                LEFT JOIN workshop_user reviewer ON reviewer.id = c.reviewed_by
+                WHERE i.request_id = ? ORDER BY c.requested_at, c.id
+                """).param(requestId).query((row, index) -> Map.entry(row.getString("issue_id"), new IssueCorrection(
+                row.getString("id"), CorrectionStatus.valueOf(row.getString("status")), row.getString("reason"),
+                row.getString("requested_by"), row.getString("requester_name"), utc(row, "requested_at"), row.getString("review_reason"),
+                row.getString("reviewed_by"), row.getString("reviewer_name"), utc(row, "reviewed_at"),
+                movements.getOrDefault(row.getString("id"), List.of())))).list().forEach(row ->
+                result.computeIfAbsent(row.getKey(), key -> new ArrayList<>()).add(row.getValue()));
+        return result;
     }
 
     private Map<String, List<MaterialReturn>> returnsByIssue(String requestId) {

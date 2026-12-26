@@ -70,6 +70,7 @@ class WarehouseMaterialReturns {
         ledger.lock();
         return ledger.replay(actor, ACTION, id, input.requestId(), input, WarehouseMaterialRequests.Detail.class).orElseGet(() -> {
             var request = requests.findRequestByIssueId(id);
+            requests.requireActiveIssue(id);
             requests.requireVersion(request, input.version());
             String returnId = UUID.randomUUID().toString();
             db.sql("""

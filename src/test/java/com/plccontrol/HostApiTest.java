@@ -1271,7 +1271,7 @@ class HostApiTest {
                 Map.of("username", "admin", "password", "integration-password"), 200);
         assertThat(signedIn.path("roles").valueStream().map(JsonNode::asText).toList())
                 .containsExactly("ADMIN", "DUTY", "REPAIR", "PURCHASE_BUYER", "PURCHASE_REVIEWER", "PURCHASE_RECEIVER",
-                        "WAREHOUSE_KEEPER", "COUNT_REVIEWER");
+                        "WAREHOUSE_KEEPER", "COUNT_REVIEWER", "ISSUE_REVIEWER");
         String admin = signedIn.path("accessToken").asText();
         String actorId = signedIn.path("userId").asText();
         var host = connectHost();

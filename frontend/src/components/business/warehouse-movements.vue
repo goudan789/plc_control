@@ -50,6 +50,10 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
               :to="{ path: '/warehouse-material-requests', query: { materialReturn: movement.sourceId, movement: movement.movementId } }">
               退料记录
             </RouterLink>
+            <RouterLink v-else-if="movement.sourceType === 'MATERIAL_ISSUE_REVERSAL' && inspectSource" class="text-primary"
+              :to="{ path: '/warehouse-material-requests', query: { correction: movement.sourceId, movement: movement.movementId } }">
+              发料更正
+            </RouterLink>
             <template v-else-if="movement.sourceType === 'TRANSFER'">
               <NButton v-if="inspectSource" text type="primary" @click="emit('transfer', movement.sourceId)">
                 移库{{ Number(movement.quantity) < 0 ? '出库' : '入库' }} · {{ movement.sourceId.slice(0, 8).toUpperCase() }}

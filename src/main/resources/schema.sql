@@ -427,6 +427,34 @@ CREATE TABLE IF NOT EXISTS warehouse_material_issue_allocation (
     FOREIGN KEY (movement_id) REFERENCES warehouse_stock_movement(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS warehouse_issue_correction (
+    id CHAR(36) PRIMARY KEY,
+    issue_id CHAR(36) NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    reason VARCHAR(500) NOT NULL,
+    requested_by CHAR(36) NOT NULL,
+    requested_at DATETIME(6) NOT NULL,
+    review_reason VARCHAR(500),
+    reviewed_by CHAR(36),
+    reviewed_at DATETIME(6),
+    active_issue_id CHAR(36) GENERATED ALWAYS AS (CASE WHEN status IN ('PENDING', 'APPROVED') THEN issue_id END) STORED,
+    UNIQUE (active_issue_id),
+    INDEX (issue_id, requested_at),
+    FOREIGN KEY (issue_id) REFERENCES warehouse_material_issue(id),
+    FOREIGN KEY (requested_by) REFERENCES workshop_user(id),
+    FOREIGN KEY (reviewed_by) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_issue_correction_movement (
+    correction_id CHAR(36) NOT NULL,
+    allocation_id CHAR(36) NOT NULL,
+    movement_id CHAR(36) NOT NULL UNIQUE,
+    PRIMARY KEY (correction_id, allocation_id),
+    FOREIGN KEY (correction_id) REFERENCES warehouse_issue_correction(id),
+    FOREIGN KEY (allocation_id) REFERENCES warehouse_material_issue_allocation(id),
+    FOREIGN KEY (movement_id) REFERENCES warehouse_stock_movement(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS warehouse_material_return (
     id CHAR(36) PRIMARY KEY,
     number BIGINT AUTO_INCREMENT NOT NULL UNIQUE,
