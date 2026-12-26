@@ -173,6 +173,18 @@ export const generatedRoutes: GeneratedRoute[] = [
     }
   },
   {
+    name: 'warehouse-material-requests',
+    path: '/warehouse-material-requests',
+    component: 'layout.base$view.warehouse-material-requests',
+    meta: {
+      title: 'warehouse-material-requests',
+      i18nKey: 'route.warehouse-material-requests',
+      roles: ['WAREHOUSE_KEEPER', 'WAREHOUSE_REQUESTER'],
+      icon: 'mdi:clipboard-text-outline',
+      order: 12
+    }
+  },
+  {
     name: 'warehouse-stocks',
     path: '/warehouse-stocks',
     component: 'layout.base$view.warehouse-stocks',

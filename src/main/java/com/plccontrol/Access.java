@@ -22,6 +22,9 @@ class Access {
     static final String PURCHASE_RECEIVER = "PURCHASE_RECEIVER";
     static final String WAREHOUSE_KEEPER = "WAREHOUSE_KEEPER";
     static final String WAREHOUSE_COUNT_REVIEWER = "COUNT_REVIEWER";
+    static final String WAREHOUSE_REQUESTER = "WAREHOUSE_REQUESTER";
+    private static final Map<String, String> REQUESTER_DEPARTMENTS = Map.of(
+            "press1", "冲压车间", "press2", "冲压车间", "machining1", "机加工车间");
     private static final List<String> ADMIN_ROLES = List.of("ADMIN", "DUTY", "REPAIR", PURCHASE_BUYER,
             PURCHASE_REVIEWER, PURCHASE_RECEIVER, WAREHOUSE_KEEPER, WAREHOUSE_COUNT_REVIEWER);
     private static final Set<String> WORKSHOP_ROLES = Set.of("ADMIN", "DUTY", "REPAIR");
@@ -38,6 +41,7 @@ class Access {
                                      @Value("${workshop.purchase-initial-password}") String purchasePassword,
                                      @Value("${workshop.warehouse-initial-password}") String warehousePassword,
                                      @Value("${workshop.count-reviewer-initial-password}") String countReviewerPassword,
+                                     @Value("${workshop.material-requester-initial-password}") String materialRequesterPassword,
                                      TransactionTemplate tx) {
         return args -> tx.executeWithoutResult(status -> {
             Set<String> existing = db.sql("SELECT username FROM workshop_user").query(String.class).set();
@@ -55,6 +59,15 @@ class Access {
             if (!countReviewerPassword.isBlank()) {
                 seedUsers(Map.of("count-reviewer", WAREHOUSE_COUNT_REVIEWER), existing, countReviewerPassword,
                         "WORKSHOP_COUNT_REVIEWER_INITIAL_PASSWORD");
+            }
+            if (!materialRequesterPassword.isBlank()) {
+                var roles = new HashMap<String, String>();
+                REQUESTER_DEPARTMENTS.keySet().forEach(name -> roles.put(name, WAREHOUSE_REQUESTER));
+                seedUsers(roles, existing, materialRequesterPassword, "WORKSHOP_MATERIAL_REQUESTER_INITIAL_PASSWORD");
+                REQUESTER_DEPARTMENTS.forEach((name, department) -> db.sql("""
+                        INSERT IGNORE INTO warehouse_requester_department(user_id, department)
+                        SELECT id, ? FROM workshop_user WHERE username = ? AND user_role = ?
+                        """).params(department, name, WAREHOUSE_REQUESTER).update());
             }
         });
     }

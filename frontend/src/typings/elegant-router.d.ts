@@ -31,6 +31,7 @@ declare module "@elegant-router/types" {
     "warehouse-counts": "/warehouse-counts";
     "warehouse-inbounds": "/warehouse-inbounds";
     "warehouse-locations": "/warehouse-locations";
+    "warehouse-material-requests": "/warehouse-material-requests";
     "warehouse-stocks": "/warehouse-stocks";
     "work-orders": "/work-orders";
   };
@@ -78,6 +79,7 @@ declare module "@elegant-router/types" {
     | "warehouse-counts"
     | "warehouse-inbounds"
     | "warehouse-locations"
+    | "warehouse-material-requests"
     | "warehouse-stocks"
     | "work-orders"
   >;
@@ -110,6 +112,7 @@ declare module "@elegant-router/types" {
     | "warehouse-counts"
     | "warehouse-inbounds"
     | "warehouse-locations"
+    | "warehouse-material-requests"
     | "warehouse-stocks"
     | "work-orders"
   >;

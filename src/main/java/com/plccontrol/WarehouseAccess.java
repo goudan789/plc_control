@@ -16,12 +16,15 @@ class WarehouseAccess implements WebMvcConfigurer, HandlerInterceptor {
     static final String API_PATH = "/api/v1/warehouse";
     static final String RECEIPT_TRACE = API_PATH + "/receipts/{receiptId}/inbounds";
     static final String COUNTS = API_PATH + "/counts";
+    static final String MATERIAL_REQUESTS = API_PATH + "/material-requests";
     static final String ACTOR = "warehouseActor";
     static final String PRINCIPAL = "warehousePrincipal";
     private final Access access;
+    private final WarehouseRequestScope requestScope;
 
-    WarehouseAccess(Access access) {
+    WarehouseAccess(Access access, WarehouseRequestScope requestScope) {
         this.access = access;
+        this.requestScope = requestScope;
     }
 
     @Override
@@ -36,16 +39,31 @@ class WarehouseAccess implements WebMvcConfigurer, HandlerInterceptor {
         var pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
         boolean read = HttpMethod.GET.matches(request.getMethod()) || HttpMethod.HEAD.matches(request.getMethod());
         boolean reviewer = principal.hasRole(Access.WAREHOUSE_COUNT_REVIEWER);
+        boolean requester = principal.hasRole(Access.WAREHOUSE_REQUESTER) && requesterEndpoint(pattern, read);
         if ((COUNTS + "/{countId}/review").equals(pattern)) {
             if (!reviewer) throw new ApiError(403, "FORBIDDEN", "需要盘点审核权限");
         } else if (!principal.hasRole(Access.WAREHOUSE_KEEPER)
                 && !(read && RECEIPT_TRACE.equals(pattern) && principal.hasRole(Access.PURCHASE_BUYER))
                 && !(read && reviewer && (COUNTS.equals(pattern) || (COUNTS + "/{countId}").equals(pattern)
-                    || (API_PATH + "/locations").equals(pattern)))) {
+                    || (API_PATH + "/locations").equals(pattern)))
+                && !requester) {
             throw new ApiError(403, "FORBIDDEN", "需要仓管权限");
+        }
+        if (requester && ((API_PATH + "/material-specs").equals(pattern) || (API_PATH + "/stocks/summary").equals(pattern))) {
+            requestScope.department(principal);
         }
         request.setAttribute(ACTOR, principal.userId());
         request.setAttribute(PRINCIPAL, principal);
         return true;
+    }
+
+    private static boolean requesterEndpoint(Object pattern, boolean read) {
+        if (MATERIAL_REQUESTS.equals(pattern)) return true;
+        if (read) {
+            return (MATERIAL_REQUESTS + "/{materialRequestId}").equals(pattern)
+                    || (MATERIAL_REQUESTS + "/departments").equals(pattern)
+                    || (API_PATH + "/material-specs").equals(pattern) || (API_PATH + "/stocks/summary").equals(pattern);
+        }
+        return (MATERIAL_REQUESTS + "/{materialRequestId}/cancel").equals(pattern);
     }
 }

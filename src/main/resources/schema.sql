@@ -285,6 +285,64 @@ PREPARE warehouse_batch_upgrade FROM @warehouse_batch_upgrade;
 EXECUTE warehouse_batch_upgrade;
 DEALLOCATE PREPARE warehouse_batch_upgrade;
 
+CREATE TABLE IF NOT EXISTS warehouse_department (
+    name VARCHAR(120) PRIMARY KEY
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT IGNORE INTO warehouse_department(name) VALUES ('冲压车间'), ('机加工车间');
+
+CREATE TABLE IF NOT EXISTS warehouse_requester_department (
+    user_id CHAR(36) PRIMARY KEY,
+    department VARCHAR(120) NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES workshop_user(id),
+    FOREIGN KEY (department) REFERENCES warehouse_department(name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_material_request (
+    id CHAR(36) PRIMARY KEY,
+    number BIGINT AUTO_INCREMENT NOT NULL UNIQUE,
+    department VARCHAR(120) NOT NULL,
+    purpose VARCHAR(500) NOT NULL,
+    production_order_no VARCHAR(64),
+    status VARCHAR(24) NOT NULL,
+    version BIGINT NOT NULL,
+    has_issued BOOLEAN NOT NULL DEFAULT FALSE,
+    requested_by CHAR(36) NOT NULL,
+    requested_at DATETIME(6) NOT NULL,
+    INDEX (department, status, requested_at, id),
+    INDEX (status, requested_at, id),
+    FOREIGN KEY (department) REFERENCES warehouse_department(name),
+    FOREIGN KEY (requested_by) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_material_request_line (
+    id CHAR(36) PRIMARY KEY,
+    request_id CHAR(36) NOT NULL,
+    position INT NOT NULL,
+    specification_id CHAR(36) NOT NULL,
+    material_name VARCHAR(120) NOT NULL,
+    specification JSON NOT NULL,
+    requested_quantity DECIMAL(15,3) NOT NULL,
+    issued_quantity DECIMAL(15,3) NOT NULL DEFAULT 0,
+    returned_quantity DECIMAL(15,3) NOT NULL DEFAULT 0,
+    closed_quantity DECIMAL(15,3) NOT NULL DEFAULT 0,
+    UNIQUE (request_id, position),
+    FOREIGN KEY (request_id) REFERENCES warehouse_material_request(id),
+    FOREIGN KEY (specification_id) REFERENCES warehouse_batch(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_material_request_event (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    request_id CHAR(36) NOT NULL,
+    action VARCHAR(24) NOT NULL,
+    reason VARCHAR(500),
+    actor_id CHAR(36) NOT NULL,
+    occurred_at DATETIME(6) NOT NULL,
+    INDEX (request_id, id),
+    FOREIGN KEY (request_id) REFERENCES warehouse_material_request(id),
+    FOREIGN KEY (actor_id) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS warehouse_opening_stock (
     id CHAR(36) PRIMARY KEY,
     batch_id CHAR(36) UNIQUE,

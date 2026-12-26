@@ -27,6 +27,52 @@ export interface MaterialSpecification {
   thicknessToleranceMm: string | null;
 }
 
+export interface RegisteredMaterial {
+  specificationId: string;
+  specification: MaterialSpecification;
+  availableQuantity: string;
+}
+
+export type MaterialRequestStatus = 'PENDING_ISSUE' | 'CANCELLED';
+
+export interface MaterialRequest {
+  materialRequestId: string;
+  number: string;
+  department: string;
+  purpose: string;
+  productionOrderNo: string | null;
+  status: MaterialRequestStatus;
+  version: number;
+  requestedByName: string;
+  requestedAt: string;
+}
+
+export interface MaterialRequestLine {
+  requestLineId: string;
+  specificationId: string;
+  specification: MaterialSpecification;
+  requestedQuantity: string;
+  issuedQuantity: string;
+  returnedQuantity: string;
+  netIssuedQuantity: string;
+  pendingQuantity: string;
+  closedQuantity: string;
+}
+
+export interface MaterialRequestDetail {
+  request: MaterialRequest;
+  lines: MaterialRequestLine[];
+  history: Array<{ action: 'SUBMITTED' | 'CANCELLED'; actorName: string; reason: string | null; occurredAt: string }>;
+  canCancel: boolean;
+}
+
+export interface MaterialRequestDraft {
+  department: string;
+  purpose: string;
+  productionOrderNo: string;
+  lines: Array<{ specificationId: string; quantity: string }>;
+}
+
 export interface PendingReceiptHeader {
   receiptId: string;
   sourceVersion: number;
@@ -301,6 +347,7 @@ const pending = prefix + '/pending-receipts';
 const counts = prefix + '/counts';
 const transfers = prefix + '/transfers';
 const openings = prefix + '/opening-stocks';
+const materialRequests = prefix + '/material-requests';
 
 export function fetchWarehouseLocations(signal?: AbortSignal) {
   return request<WarehouseLocation[]>({ url: locations, signal });
@@ -406,7 +453,29 @@ export function reviewCount(id: string, data: { version: number; requestId: stri
 }
 
 export function fetchRegisteredSpecifications(keyword: string, signal: AbortSignal) {
-  return request<WarehousePage<{ specificationId: string; specification: MaterialSpecification }>>({
-    url: prefix + '/material-specs', params: { keyword, size: 20 }, signal
-  });
+  return fetchRequestStock({ keyword, size: 20, page: 1 }, signal);
+}
+
+export function fetchRequestStock(params: PageParams & { keyword?: string }, signal: AbortSignal) {
+  return request<WarehousePage<RegisteredMaterial>>({ url: prefix + '/material-specs', params, signal });
+}
+
+export function fetchRequestDepartments() {
+  return request<{ departments: string[]; canSubmit: boolean }>({ url: materialRequests + '/departments' });
+}
+
+export function fetchMaterialRequests(params: PageParams & { keyword?: string; department?: string; status?: MaterialRequestStatus }, signal: AbortSignal) {
+  return request<WarehousePage<MaterialRequest>>({ url: materialRequests, params, signal });
+}
+
+export function fetchMaterialRequest(id: string, signal: AbortSignal) {
+  return request<MaterialRequestDetail>({ url: materialRequests + '/' + id, signal });
+}
+
+export function submitMaterialRequest(data: MaterialRequestDraft & { requestId: string }) {
+  return request<MaterialRequestDetail>({ url: materialRequests, method: 'post', data });
+}
+
+export function cancelMaterialRequest(id: string, data: { version: number; reason: string; requestId: string }) {
+  return request<MaterialRequestDetail>({ url: materialRequests + '/' + id + '/cancel', method: 'post', data });
 }

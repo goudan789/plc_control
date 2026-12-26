@@ -22,7 +22,8 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = {"workshop.initial-password=integration-password", "workshop.count-reviewer-initial-password=integration-password", "workshop.scan.enabled=false",
+        properties = {"workshop.initial-password=integration-password", "workshop.count-reviewer-initial-password=integration-password",
+                "workshop.material-requester-initial-password=integration-password", "workshop.scan.enabled=false",
                 "spring.datasource.url=jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/plc_control_test?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"})
 @org.springframework.context.annotation.Import(HostApiTest.TimeConfig.class)
 class HostApiTest {
@@ -2799,6 +2800,144 @@ class HostApiTest {
                 + to.path("locationId").asText(), keeper, null, 200);
         assertThat(detail.at("/items/0/countId").asText()).isEqualTo(countId);
         assertThat(detail.at("/items/0/onHandQuantity").asText()).isEqualTo("0.200");
+    }
+
+    @Test
+    void warehouseMaterialRequestsFromTwoDepartmentsDoNotReserveStock() {
+        var press = login("press1");
+        var machining = login("machining1");
+        var keeper = login("keeper");
+        String code = "MAT-" + UUID.randomUUID();
+        stockedRequestMaterial(keeper, code);
+        var candidates = request(HttpMethod.GET, "/warehouse/material-specs?keyword=" + code, press, null, 200);
+        String specId = candidates.at("/items/0/specificationId").asText();
+        assertThat(candidates.at("/items/0/availableQuantity").asText()).isEqualTo("10.000");
+
+        String endpoint = "/warehouse/material-requests";
+        var pressBody = materialRequestInput("冲压车间", specId, "7");
+        var pressed = request(HttpMethod.POST, endpoint, press, pressBody, 201);
+        var machined = request(HttpMethod.POST, endpoint, machining, materialRequestInput("机加工车间", specId, "7"), 201);
+        assertThat(request(HttpMethod.POST, endpoint, press, pressBody, 201)).isEqualTo(pressed);
+        assertThat(pressed.at("/request/department").asText()).isEqualTo("冲压车间");
+        assertThat(pressed.at("/request/requestedByName").asText()).isEqualTo("press1");
+        assertThat(pressed.at("/lines/0/pendingQuantity").asText()).isEqualTo("7.000");
+        assertThat(pressed.at("/history/0/action").asText()).isEqualTo("SUBMITTED");
+        assertThat(machined.at("/request/number")).isNotEqualTo(pressed.at("/request/number"));
+        assertThat(machined.at("/lines/0/pendingQuantity").asText()).isEqualTo("7.000");
+        var stock = request(HttpMethod.GET, "/warehouse/stocks/summary?materialCode=" + code, press, null, 200);
+        assertThat(stock.at("/items/0/availableQuantity").asText()).isEqualTo("10.000");
+        assertThat(stock.at("/items/0").has("onHandQuantity")).isFalse();
+    }
+
+    @Test
+    void warehouseMaterialRequestsEnforceDepartmentAndOriginalApplicant() {
+        var press = login("press1");
+        var peer = login("press2");
+        var machining = login("machining1");
+        var admin = login("admin");
+        var keeper = login("keeper");
+        String code = "SCOPE-" + UUID.randomUUID();
+        var bin = stockedRequestMaterial(keeper, code);
+        String endpoint = "/warehouse/material-requests";
+        String specId = request(HttpMethod.GET, "/warehouse/material-specs?keyword=" + code, press, null, 200)
+                .at("/items/0/specificationId").asText();
+        var departments = request(HttpMethod.GET, endpoint + "/departments", press, null, 200);
+        assertThat(departments.path("departments").size()).isOne();
+        assertThat(departments.at("/departments/0").asText()).isEqualTo("冲压车间");
+        String label = "领料部门验收-" + UUID.randomUUID();
+        var ownBody = materialRequestInput("冲压车间", specId, "7");
+        ownBody.put("purpose", label);
+        var adminBody = materialRequestInput("机加工车间", specId, "1");
+        adminBody.put("purpose", label);
+        var own = request(HttpMethod.POST, endpoint, press, ownBody, 201);
+        var other = request(HttpMethod.POST, endpoint, admin, adminBody, 201);
+        assertThat(other.at("/history/0/actorName").asText()).isEqualTo("admin");
+        String search = endpoint + "?status=PENDING_ISSUE&keyword=" + label;
+        assertThat(request(HttpMethod.GET, search, press, null, 200).path("items").findValuesAsText("number"))
+                .containsExactly(own.at("/request/number").asText());
+        assertThat(request(HttpMethod.GET, search, machining, null, 200).path("items").findValuesAsText("number"))
+                .containsExactly(other.at("/request/number").asText());
+        assertThat(request(HttpMethod.GET, search, keeper, null, 200).path("total").asInt()).isEqualTo(2);
+        request(HttpMethod.GET, search + "&department=机加工车间", press, null, 403);
+        request(HttpMethod.POST, endpoint, press, materialRequestInput("机加工车间", specId, "1"), 403);
+        request(HttpMethod.POST, endpoint, keeper, materialRequestInput("冲压车间", specId, "1"), 403);
+        request(HttpMethod.GET, "/warehouse/stocks/details", press, null, 403);
+        request(HttpMethod.GET, "/warehouse/stock-movements", press, null, 403);
+        request(HttpMethod.GET, "/warehouse/stocks/summary?locationId=" + bin.path("locationId").asText(), press, null, 403);
+
+        String path = endpoint + "/" + own.at("/request/materialRequestId").asText();
+        var command = closeAction(1, "工单改期");
+        request(HttpMethod.GET, path, machining, null, 404);
+        request(HttpMethod.POST, path + "/cancel", machining, command, 404);
+        assertThat(request(HttpMethod.GET, path, peer, null, 200).path("canCancel").asBoolean()).isFalse();
+        request(HttpMethod.POST, path + "/cancel", peer, command, 403);
+        request(HttpMethod.POST, path + "/cancel", admin, command, 403);
+        request(HttpMethod.POST, path + "/cancel", press, receiptAction(1), 400);
+        var cancelled = request(HttpMethod.POST, path + "/cancel", press, command, 200);
+        assertThat(cancelled.at("/request/status").asText()).isEqualTo("CANCELLED");
+        assertThat(cancelled.at("/lines/0/pendingQuantity").asText()).isEqualTo("0.000");
+        assertThat(cancelled.at("/history/1/reason").asText()).isEqualTo("工单改期");
+        assertThat(cancelled.at("/history/1/actorName").asText()).isEqualTo("press1");
+        assertThat(request(HttpMethod.POST, path + "/cancel", press, command, 200)).isEqualTo(cancelled);
+        request(HttpMethod.POST, path + "/cancel", press, closeAction(2, "再撤一次"), 409);
+        assertThat(request(HttpMethod.GET, search, keeper, null, 200).path("total").asInt()).isOne();
+    }
+
+    @Test
+    void warehouseMaterialRequestsAcceptRegisteredZeroStockAndRejectInvalidLinesAtomically() {
+        var press = login("press1");
+        var keeper = login("keeper");
+        String code = "ZERO-" + UUID.randomUUID();
+        var bin = stockedRequestMaterial(keeper, code);
+        var count = request(HttpMethod.POST, "/warehouse/counts", keeper, Map.of("locationId", bin.path("locationId").asText(),
+                "requestId", UUID.randomUUID()), 201);
+        String countPath = "/warehouse/counts/" + count.at("/count/countId").asText();
+        request(HttpMethod.PUT, countPath, keeper, Map.of("version", 1, "requestId", UUID.randomUUID(), "countedLines",
+                List.of(Map.of("countLineId", count.at("/lines/0/countLineId").asText(), "actualQuantity", "0", "reason", "验收零库存"))), 200);
+        request(HttpMethod.POST, countPath + "/submit", keeper, receiptAction(2), 200);
+        request(HttpMethod.POST, countPath + "/review", login("count-reviewer"), countReview(3, "APPROVE", null), 200);
+        var all = request(HttpMethod.GET, "/warehouse/material-specs?keyword=" + code, press, null, 200);
+        assertThat(all.at("/items/0/availableQuantity").asText()).isEqualTo("0.000");
+        String specId = all.at("/items/0/specificationId").asText();
+        String endpoint = "/warehouse/material-requests";
+        var valid = materialRequestInput("冲压车间", specId, "7");
+        assertThat(request(HttpMethod.POST, endpoint, press, valid, 201).at("/lines/0/pendingQuantity").asText()).isEqualTo("7.000");
+        valid.put("purpose", "修改同一请求");
+        assertThat(request(HttpMethod.POST, endpoint, press, valid, 409).path("code").asText()).isEqualTo("REQUEST_ID_CONFLICT");
+        for (var quantity : List.of("0", "-1", "0.0001")) {
+            request(HttpMethod.POST, endpoint, press, materialRequestInput("冲压车间", specId, quantity), 400);
+        }
+        var invalid = materialRequestInput("冲压车间", specId, "1");
+        String failed = "无效明细-" + UUID.randomUUID();
+        invalid.put("purpose", failed);
+        invalid.put("lines", List.of(Map.of("specificationId", specId, "quantity", "1"),
+                Map.of("specificationId", UUID.randomUUID(), "quantity", "1")));
+        var rejected = request(HttpMethod.POST, endpoint, press, invalid, 400);
+        assertThat(rejected.path("fields").has("lines[1].specificationId")).isTrue();
+        assertThat(request(HttpMethod.GET, endpoint + "?keyword=" + failed, keeper, null, 200).path("total").asInt()).isZero();
+    }
+
+    private JsonNode stockedRequestMaterial(String keeper, String code) {
+        String buyer = login("buyer");
+        var plan = request(HttpMethod.POST, "/purchase/plans", buyer, Map.of("department", "冲压车间", "purpose", "车间领料验收",
+                "neededOn", "2027-01-18", "lines", List.of(Map.of("materialCode", code, "materialName", "领料验收钢卷", "unit", "T",
+                        "quantity", "10"))), 201);
+        String planPath = "/purchase/plans/" + plan.path("planId").asText();
+        request(HttpMethod.POST, planPath + "/submit", buyer, receiptAction(1), 200);
+        request(HttpMethod.POST, planPath + "/review", login("reviewer"),
+                Map.of("version", 2, "requestId", UUID.randomUUID(), "decision", "APPROVE"), 200);
+        var allocations = List.of(allocation(plan.at("/lines/0/planLineId").asText(), "10"));
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "10", allocations), 200);
+        var receipt = submitReceiptDraft("/purchase/contracts/" + contract.path("contractId").asText(), login("receiver"),
+                receiptInput(contract, "WH-MAT-" + UUID.randomUUID(), "10", "10", "0", allocations));
+        var bin = warehouseLocation(keeper, "MATERIAL");
+        request(HttpMethod.POST, warehouseInboundPath(keeper, receipt, bin, "10") + "/confirm", keeper, receiptAction(1), 200);
+        return bin;
+    }
+
+    private static Map<String, Object> materialRequestInput(String department, String specificationId, String quantity) {
+        return new java.util.HashMap<>(Map.of("department", department, "purpose", "下一班车间用料", "productionOrderNo", "MO-101",
+                "requestId", UUID.randomUUID(), "lines", List.of(Map.of("specificationId", specificationId, "quantity", quantity))));
     }
 
     private Map<String, Object> warehouseTransferInput(String batchId, JsonNode from, JsonNode to, String quantity) {

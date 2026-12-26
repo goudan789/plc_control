@@ -18,6 +18,7 @@ import java.util.UUID;
 
 import static com.plccontrol.WarehouseAccess.ACTOR;
 import static com.plccontrol.WarehouseAccess.API_PATH;
+import static com.plccontrol.WarehouseAccess.PRINCIPAL;
 import static com.plccontrol.WarehouseLedger.*;
 
 @RestController
@@ -86,16 +87,23 @@ class WarehouseStocks {
     Page<RegisteredSpecification> materialSpecs(@RequestParam(required = false) String keyword, @RequestParam(required = false) String unit,
                                                 @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
         validatePage(page, size);
-        return ledger.registeredSpecifications(filterText("keyword", keyword, 120), filterText("unit", unit, 20), page, size);
+        return ledger.registeredSpecifications(filterText("keyword", keyword, 120), null, filterText("unit", unit, 20), page, size);
     }
 
     @GetMapping("/stocks/summary")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    Page<StockSummary> summaries(@RequestParam(required = false) String materialCode, @RequestParam(required = false) String unit,
+    Page<?> summaries(@RequestAttribute(PRINCIPAL) Access.Principal principal,
+                                 @RequestParam(required = false) String materialCode, @RequestParam(required = false) String unit,
                                  @RequestParam(required = false) UUID locationId, @RequestParam(required = false) String deliveryNo,
                                  @RequestParam(required = false) String specificationKey,
                                  @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
         validatePage(page, size);
+        if (!principal.hasRole(Access.WAREHOUSE_KEEPER)) {
+            if (locationId != null || deliveryNo != null || specificationKey != null) {
+                throw new ApiError(403, "FORBIDDEN", "车间只能按物料编码和单位查看全仓可发汇总");
+            }
+            return ledger.registeredSpecifications(null, filterText("materialCode", materialCode, 64), filterText("unit", unit, 20), page, size);
+        }
         return ledger.summaries(filters(materialCode, unit, locationId, null, deliveryNo, specificationKey), page, size);
     }
 

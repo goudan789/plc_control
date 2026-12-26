@@ -29,6 +29,7 @@ export const views: Record<LastLevelRouteKey, RouteComponent | (() => Promise<Ro
   "warehouse-counts": () => import("@/views/warehouse-counts/index.vue"),
   "warehouse-inbounds": () => import("@/views/warehouse-inbounds/index.vue"),
   "warehouse-locations": () => import("@/views/warehouse-locations/index.vue"),
+  "warehouse-material-requests": () => import("@/views/warehouse-material-requests/index.vue"),
   "warehouse-stocks": () => import("@/views/warehouse-stocks/index.vue"),
   "work-orders": () => import("@/views/work-orders/index.vue"),
 };
