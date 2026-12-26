@@ -251,6 +251,15 @@ CREATE TABLE IF NOT EXISTS warehouse_inbound (
     FOREIGN KEY (confirmed_by) REFERENCES workshop_user(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS warehouse_inbound_reversal (
+    inbound_id CHAR(36) PRIMARY KEY,
+    reason VARCHAR(500) NOT NULL,
+    actor_id CHAR(36) NOT NULL,
+    occurred_at DATETIME(6) NOT NULL,
+    FOREIGN KEY (inbound_id) REFERENCES warehouse_inbound(id),
+    FOREIGN KEY (actor_id) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS warehouse_inbound_line (
     inbound_id CHAR(36) NOT NULL,
     position INT NOT NULL,

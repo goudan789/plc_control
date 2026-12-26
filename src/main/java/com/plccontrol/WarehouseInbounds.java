@@ -30,7 +30,7 @@ class WarehouseInbounds {
             """;
     private static final String STOCKED = """
             COALESCE((SELECT SUM(m.quantity) FROM warehouse_batch b
-                JOIN warehouse_stock_movement m ON m.batch_id = b.id AND m.source_type = 'PURCHASE_INBOUND'
+                JOIN warehouse_stock_movement m ON m.batch_id = b.id AND m.source_type IN ('PURCHASE_INBOUND', 'INBOUND_REVERSAL')
                 WHERE b.receipt_id = r.id AND b.contract_line_id = p.contract_line_id AND b.source_version = r.version), 0)
             """;
     private static final String PENDING = """
@@ -65,7 +65,9 @@ class WarehouseInbounds {
                    String contractNumber, String note, String createdBy, String createdAt, String confirmedBy,
                    String confirmerName, String confirmedAt) {}
     record InboundLine(String contractLineId, String locationId, String locationCode, String materialName, String quantity) {}
-    record InboundDetail(Inbound inbound, List<InboundLine> lines, List<Movement> movements, List<ReceiptLine> receiptLines) {}
+    record Reversal(String inboundId, String reason, String actorId, String actorName, String occurredAt) {}
+    record InboundDetail(Inbound inbound, List<InboundLine> lines, List<Movement> movements, List<ReceiptLine> receiptLines,
+                         Reversal reversal) {}
 
     private record Line(String contractLineId, String locationId, BigDecimal quantity) {}
     private record DraftInput(String receiptId, long sourceVersion, String requestId, Long version, String note, List<Line> lines) {
@@ -101,6 +103,14 @@ class WarehouseInbounds {
         static ConfirmInput read(JsonNode body) {
             PlanDraft.requireObject(body, Set.of("version", "requestId"), "");
             return new ConfirmInput(PlanDraft.readVersion(body, true), PlanDraft.readId(body, "requestId", "", true).toString());
+        }
+    }
+
+    private record ReverseInput(long version, String requestId, String reason) {
+        static ReverseInput read(JsonNode body) {
+            PlanDraft.requireObject(body, Set.of("version", "requestId", "reason"), "");
+            return new ReverseInput(PlanDraft.readVersion(body, true), PlanDraft.readId(body, "requestId", "", true).toString(),
+                    PlanDraft.text(body, "reason", "", 500, true));
         }
     }
 
@@ -183,15 +193,17 @@ class WarehouseInbounds {
                               @RequestParam(defaultValue = "20") int size) {
         validatePage(page, size);
         String id = receipt(receiptId.toString()).receiptId();
-        long total = db.sql("SELECT COUNT(*) FROM warehouse_inbound WHERE receipt_id = ? AND status = 'CONFIRMED'")
+        long total = db.sql("SELECT COUNT(*) FROM warehouse_inbound WHERE receipt_id = ? AND status IN ('CONFIRMED', 'REVERSED')")
                 .param(id).query(Long.class).single();
         var items = paginate(db.sql(INBOUND_SELECT + """
-                WHERE i.receipt_id = :id AND i.status = 'CONFIRMED' ORDER BY i.confirmed_at DESC, i.id
+                WHERE i.receipt_id = :id AND i.status IN ('CONFIRMED', 'REVERSED') ORDER BY i.confirmed_at DESC, i.id
                 """).param("id", id), page, size).query(this::mapInbound).list();
-        var movements = ledger.inboundMovements(items.stream().map(Inbound::inboundId).toList()).stream()
+        var inboundIds = items.stream().map(Inbound::inboundId).toList();
+        var movements = ledger.inboundMovements(inboundIds).stream()
                 .collect(Collectors.groupingBy(Movement::sourceId));
+        var reversals = reversals(inboundIds);
         var traces = items.stream().map(inbound -> new InboundDetail(inbound, List.of(),
-                movements.getOrDefault(inbound.inboundId(), List.of()), List.of())).toList();
+                movements.getOrDefault(inbound.inboundId(), List.of()), List.of(), reversals.get(inbound.inboundId()))).toList();
         return new Page<>(traces, page, size, total);
     }
 
@@ -270,6 +282,35 @@ class WarehouseInbounds {
         });
     }
 
+    @PostMapping(API_PATH + "/inbounds/{inboundId}/reverse")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    InboundDetail reverse(@PathVariable UUID inboundId, @RequestAttribute(ACTOR) String actor, @RequestBody JsonNode body) {
+        var input = ReverseInput.read(body);
+        String id = inboundId.toString();
+        ledger.lockReceipt(inbound(id).receiptId());
+        ledger.lock();
+        String action = "REVERSE_INBOUND";
+        return ledger.replay(actor, action, id, input.requestId(), input, InboundDetail.class).orElseGet(() -> {
+            var current = inbound(id);
+            if (!"CONFIRMED".equals(current.status())) {
+                throw new ApiError(409, "INBOUND_NOT_REVERSIBLE", "仅已入库且尚未冲销的入库单可以冲销")
+                        .with("status", current.status()).with("version", current.version());
+            }
+            if (current.version() != input.version()) {
+                throw new ApiError(409, "VERSION_CONFLICT", "入库单已更新，请刷新").with("version", current.version());
+            }
+            requireFormalVersion(current.receiptId(), current.sourceVersion());
+            var originals = ledger.inboundMovements(List.of(id));
+            for (var original : originals) ledger.reverseInbound(original, actor);
+            db.sql("""
+                    INSERT INTO warehouse_inbound_reversal(inbound_id, reason, actor_id, occurred_at)
+                    VALUES (?, ?, ?, UTC_TIMESTAMP(6))
+                    """).params(id, input.reason(), actor).update();
+            db.sql("UPDATE warehouse_inbound SET status = 'REVERSED', version = version + 1 WHERE id = ?").param(id).update();
+            return ledger.remember(actor, action, id, input.requestId(), input, detail(inbound(id)));
+        });
+    }
+
     private Receipt receipt(String id) {
         return db.sql(RECEIPT_SELECT + RECEIPT_TABLES + " WHERE r.id = ?").param(id).query(this::mapReceipt).optional()
                 .orElseThrow(() -> new ApiError(404, "RECEIPT_NOT_FOUND", "找不到磅单"));
@@ -299,12 +340,16 @@ class WarehouseInbounds {
     }
 
     private Map<String, ReceiptLine> sourceLines(String receiptId, long version) {
+        requireFormalVersion(receiptId, version);
+        return receiptLines(receiptId).stream().collect(Collectors.toMap(ReceiptLine::contractLineId, Function.identity()));
+    }
+
+    private void requireFormalVersion(String receiptId, long version) {
         var receipt = receipt(receiptId);
         if (!"POSTED".equals(receipt.status()) || receipt.sourceVersion() != version) {
             throw new ApiError(409, "SOURCE_VERSION_MISMATCH", "请选择当前有效的正式到货版本")
                     .with("sourceVersion", receipt.sourceVersion()).with("receiptStatus", receipt.status());
         }
-        return receiptLines(receiptId).stream().collect(Collectors.toMap(ReceiptLine::contractLineId, Function.identity()));
     }
 
     private void validateLines(List<Line> lines, Map<String, ReceiptLine> source) {
@@ -343,8 +388,23 @@ class WarehouseInbounds {
     }
 
     private InboundDetail detail(Inbound inbound) {
-        return new InboundDetail(inbound, lines(inbound.inboundId()), ledger.inboundMovements(List.of(inbound.inboundId())),
-                "INVALIDATED".equals(inbound.status()) ? List.of() : receiptLines(inbound.receiptId()));
+        var receipt = receipt(inbound.receiptId());
+        var ids = List.of(inbound.inboundId());
+        var currentLines = "POSTED".equals(receipt.status()) && receipt.sourceVersion() == inbound.sourceVersion()
+                ? receiptLines(inbound.receiptId()) : List.<ReceiptLine>of();
+        return new InboundDetail(inbound, lines(inbound.inboundId()), ledger.inboundMovements(ids), currentLines,
+                "REVERSED".equals(inbound.status()) ? reversals(ids).get(inbound.inboundId()) : null);
+    }
+
+    private Map<String, Reversal> reversals(List<String> ids) {
+        if (ids.isEmpty()) return Map.of();
+        return db.sql("""
+                SELECT r.inbound_id, r.reason, r.actor_id, r.occurred_at, u.username
+                FROM warehouse_inbound_reversal r JOIN workshop_user u ON u.id = r.actor_id
+                WHERE r.inbound_id IN (:ids)
+                """).param("ids", ids).query((row, index) -> new Reversal(row.getString("inbound_id"), row.getString("reason"),
+                row.getString("actor_id"), row.getString("username"), utc(row, "occurred_at"))).list()
+                .stream().collect(Collectors.toMap(Reversal::inboundId, Function.identity()));
     }
 
     private List<InboundLine> lines(String id) {

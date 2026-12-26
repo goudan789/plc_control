@@ -2210,6 +2210,138 @@ class HostApiTest {
     }
 
     @Test
+    void warehouseReversesAnIncorrectInboundAndRepostsAgainstTheSameFormalReceipt() {
+        var buyer = login("buyer");
+        var keeper = login("keeper");
+        var plan = approvedContractPlan(buyer, login("reviewer"), "35");
+        var allocations = List.of(allocation(plan.at("/lines/0/planLineId").asText(), "35"));
+        var contract = activateContract(buyer, contractDraft(buyer, contractSupplier(buyer), "35", allocations), 200);
+        String contractPath = "/purchase/contracts/" + contract.path("contractId").asText();
+        var receipt = submitReceiptDraft(contractPath, login("receiver"), receiptInput(contract, "WH-REVERSE-" + UUID.randomUUID(),
+                "35", "35", "0", allocations));
+        var bin = warehouseLocation(keeper, "REV");
+        String original = warehouseInboundPath(keeper, receipt, bin, "22");
+        var confirmed = request(HttpMethod.POST, original + "/confirm", keeper, receiptAction(1), 200);
+        var command = closeAction(2, "入库重量录错");
+        request(HttpMethod.POST, original + "/reverse", buyer, command, 403);
+        var reversed = request(HttpMethod.POST, original + "/reverse", keeper, command, 200);
+        assertThat(reversed.at("/inbound/status").asText()).isEqualTo("REVERSED");
+        assertThat(reversed.at("/reversal/reason").asText()).isEqualTo("入库重量录错");
+        assertThat(reversed.at("/lines/0/quantity").asText()).isEqualTo("22.000");
+        assertThat(reversed.at("/receiptLines/0/remainingQuantity").asText()).isEqualTo("35.000");
+        assertThat(reversed.at("/movements/0/movementId")).isEqualTo(confirmed.at("/movements/0/movementId"));
+        assertThat(reversed.at("/movements/1/batchId")).isEqualTo(confirmed.at("/movements/0/batchId"));
+        assertThat(reversed.at("/movements/1/locationId")).isEqualTo(confirmed.at("/movements/0/locationId"));
+        assertThat(reversed.at("/movements/1/quantity").asText()).isEqualTo("-22.000");
+        assertThat(reversed.at("/movements/1/balanceAfter").asText()).isEqualTo("0.000");
+        assertThat(request(HttpMethod.POST, original + "/reverse", keeper, command, 200)).isEqualTo(reversed);
+
+        String replacement = warehouseInboundPath(keeper, receipt, bin, "20");
+        var reposted = request(HttpMethod.POST, replacement + "/confirm", keeper, receiptAction(1), 200);
+        assertThat(reposted.at("/inbound/sourceVersion")).isEqualTo(reversed.at("/inbound/sourceVersion"));
+        assertThat(reposted.at("/receiptLines/0/remainingQuantity").asText()).isEqualTo("15.000");
+        var trace = request(HttpMethod.GET, "/warehouse/receipts/" + receipt.path("receiptId").asText() + "/inbounds", buyer, null, 200);
+        assertThat(trace.path("items").findValuesAsText("status")).containsExactlyInAnyOrder("REVERSED", "CONFIRMED");
+        assertThat(request(HttpMethod.GET, contractPath, buyer, null, 200).at("/receiptProgress/0/acceptedQuantity").asText())
+                .isEqualTo("35.000");
+        assertThat(readContractPlan(buyer, plan).at("/lineCommitments/0/acceptedQuantity").asText()).isEqualTo("35.000");
+    }
+
+    @Test
+    void warehouseInboundReversalRollsBackWhenAnOriginalRowIsBlocked() {
+        var keeper = login("keeper");
+        var receipt = warehouseCountReceipt("35");
+        var firstBin = warehouseLocation(keeper, "REV-A01");
+        var secondBin = warehouseLocation(keeper, "REV-A02");
+        var buffer = warehouseLocation(keeper, "REV-BUFFER");
+        String contractLine = receipt.at("/lines/0/contractLineId").asText();
+        String secondBinId = secondBin.path("locationId").asText();
+        var draft = inboundDraft(receipt, firstBin, "10");
+        draft.put("lines", List.of(Map.of("contractLineId", contractLine, "locationId", firstBin.path("locationId").asText(), "quantity", "10"),
+                Map.of("contractLineId", contractLine, "locationId", secondBinId, "quantity", "12")));
+        var saved = request(HttpMethod.POST, "/warehouse/inbounds", keeper, draft, 201);
+        String id = saved.at("/inbound/inboundId").asText();
+        String path = "/warehouse/inbounds/" + id;
+        var confirmed = request(HttpMethod.POST, path + "/confirm", keeper, receiptAction(1), 200);
+        String batch = confirmed.at("/movements/0/batchId").asText();
+        request(HttpMethod.POST, path + "/reverse", keeper, closeAction(2, " "), 400);
+        var command = closeAction(2, "按实际库位重做");
+        var count = request(HttpMethod.POST, "/warehouse/counts", keeper, Map.of("locationId", secondBinId, "requestId", UUID.randomUUID()), 201);
+        var frozen = request(HttpMethod.POST, path + "/reverse", keeper, command, 409);
+        assertThat(frozen.path("code").asText()).isEqualTo("LOCATION_FROZEN");
+        assertThat(frozen.path("locationId").asText()).isEqualTo(secondBinId);
+        assertThat(frozen.path("batchId").asText()).isEqualTo(batch);
+        assertThat(request(HttpMethod.GET, path, keeper, null, 200)).isEqualTo(confirmed);
+        request(HttpMethod.POST, "/warehouse/counts/" + count.at("/count/countId").asText() + "/cancel",
+                keeper, closeAction(1, "解冻继续验收"), 200);
+
+        var otherReceipt = warehouseCountReceipt("8");
+        request(HttpMethod.POST, warehouseInboundPath(keeper, otherReceipt, secondBin, "8") + "/confirm", keeper, receiptAction(1), 200);
+        request(HttpMethod.POST, "/warehouse/transfers", keeper, warehouseTransferInput(batch, secondBin, buffer, "5"), 201);
+        var shortage = request(HttpMethod.POST, path + "/reverse", keeper, command, 409);
+        assertThat(shortage.path("code").asText()).isEqualTo("INBOUND_REVERSAL_INSUFFICIENT_STOCK");
+        assertThat(shortage.path("shortageQuantity").asText()).isEqualTo("5.000");
+        assertThat(request(HttpMethod.GET, path, keeper, null, 200)).isEqualTo(confirmed);
+        request(HttpMethod.POST, "/warehouse/transfers", keeper, warehouseTransferInput(batch, buffer, secondBin, "5"), 201);
+        request(HttpMethod.POST, warehouseInboundPath(keeper, receipt, secondBin, "3") + "/confirm", keeper, receiptAction(1), 200);
+        String requester = login("press1");
+        var material = request(HttpMethod.POST, "/warehouse/material-requests", requester, materialRequestInput("冲压车间", batch, "2"), 201);
+        String materialPath = "/warehouse/material-requests/" + material.at("/request/materialRequestId").asText();
+        var issued = request(HttpMethod.POST, materialPath + "/issues", keeper, Map.of("version", 1, "requestId", UUID.randomUUID(),
+                "allocations", List.of(Map.of("requestLineId", material.at("/lines/0/requestLineId").asText(), "batchId", batch,
+                        "locationId", secondBinId, "quantity", "2"))), 201);
+        var unreturned = request(HttpMethod.POST, path + "/reverse", keeper, command, 409);
+        assertThat(unreturned.path("code").asText()).isEqualTo("INBOUND_HAS_UNRETURNED_MATERIAL");
+        assertThat(unreturned.path("unreturnedQuantity").asText()).isEqualTo("2.000");
+        assertThat(unreturned.path("shortageQuantity").asText()).isEqualTo("0.000");
+        assertThat(request(HttpMethod.GET, "/warehouse/stock-movements?sourceId=" + id + "&sourceType=INBOUND_REVERSAL",
+                keeper, null, 200).path("total").asInt()).isZero();
+
+        request(HttpMethod.POST, "/warehouse/issues/" + issued.at("/issues/0/issueId").asText() + "/returns", keeper,
+                Map.of("version", 2, "requestId", UUID.randomUUID(), "reason", "实物已退回", "lines", List.of(
+                        Map.of("issueAllocationId", issued.at("/issues/0/allocations/0/allocationId").asText(), "quantity", "2"))), 201);
+        var reversed = request(HttpMethod.POST, path + "/reverse", keeper, command, 200);
+        assertThat(reversed.at("/receiptLines/0/remainingQuantity").asText()).isEqualTo("32.000");
+        var movements = request(HttpMethod.GET, "/warehouse/stock-movements?sourceType=INBOUND_REVERSAL&sourceId=" + id, keeper, null, 200)
+                .path("items");
+        assertThat(movements.findValuesAsText("quantity")).containsExactlyInAnyOrder("-10.000", "-12.000");
+        assertThat(movements.findValuesAsText("balanceAfter")).containsExactlyInAnyOrder("0.000", "3.000");
+    }
+
+    @Test
+    void warehouseInboundReversalCanOnlyPostOnceAcrossTwoAccounts() throws Exception {
+        var actors = List.of(login("keeper"), login("admin"));
+        var receipt = warehouseCountReceipt("35");
+        var bin = warehouseLocation(actors.get(0), "REVERSE-RACE");
+        String path = warehouseInboundPath(actors.get(0), receipt, bin, "22");
+        var confirmed = request(HttpMethod.POST, path + "/confirm", actors.get(0), receiptAction(1), 200);
+        var commands = List.of(closeAction(2, "过磅正确，入库单录错"), closeAction(2, "仓库重复办理冲销"));
+        var start = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(() -> postTogether("/api/v1" + path + "/reverse", actors.get(0), commands.get(0), start));
+            var second = workers.submit(() -> postTogether("/api/v1" + path + "/reverse", actors.get(1), commands.get(1), start));
+            var results = List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS));
+            assertThat(results.stream().map(result -> result.getStatusCode().value()).toList()).containsExactlyInAnyOrder(200, 409);
+            int winner = results.get(0).getStatusCode().value() == 200 ? 0 : 1;
+            var reversed = results.get(winner).getBody();
+            assertThat(results.get(1 - winner).getBody().path("code").asText()).isEqualTo("INBOUND_NOT_REVERSIBLE");
+            assertThat(request(HttpMethod.POST, path + "/reverse", actors.get(winner), commands.get(winner), 200)).isEqualTo(reversed);
+            var changed = new java.util.HashMap<>(commands.get(winner));
+            changed.put("reason", "理由发生变化");
+            assertThat(request(HttpMethod.POST, path + "/reverse", actors.get(winner), changed, 409).path("code").asText())
+                    .isEqualTo("REQUEST_ID_CONFLICT");
+            String id = confirmed.at("/inbound/inboundId").asText();
+            var ledger = request(HttpMethod.GET, "/warehouse/stock-movements?sourceType=INBOUND_REVERSAL&sourceId=" + id,
+                    actors.get(0), null, 200);
+            assertThat(ledger.path("total").asInt()).isOne();
+            assertThat(ledger.at("/items/0/balanceAfter").asText()).isEqualTo("0.000");
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
     void warehouseLetsOnlyOneOfTwoDraftsOverlappingTheSameReceiptPost() throws Exception {
         var buyer = login("buyer");
         var keeper = login("keeper");

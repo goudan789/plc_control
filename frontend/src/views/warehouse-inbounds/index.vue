@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref, watch } from 'vue';
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { NButton } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import {
   confirmInbound, createInbound, fetchInbound, fetchInbounds, fetchPendingReceipt, fetchPendingReceipts,
-  fetchWarehouseLocations, updateInbound
+  fetchWarehouseLocations, reverseInbound, updateInbound
 } from '@/service/api/warehouse';
 import type {
   InboundDetail, InboundHeader, InboundLineInput, PendingReceiptHeader, PendingReceiptLine, WarehouseLocation
@@ -14,6 +14,7 @@ import WarehouseMovements from '@/components/business/warehouse-movements.vue';
 import { requestIds, specificationLabel, warehouseTime } from '../warehouse-shared';
 
 const router = useRouter();
+const route = useRoute();
 const tab = ref<'pending' | 'inbounds'>('pending');
 const search = ref({ deliveryNo: '', contractNumber: '', materialCode: '' });
 const filters = ref({ deliveryNo: '', contractNumber: '', materialCode: '' });
@@ -29,8 +30,8 @@ const locations = ref<WarehouseLocation[]>([]);
 const locationError = ref('');
 const ids = requestIds();
 
-const statuses = { DRAFT: '草稿', CONFIRMED: '已入库', INVALIDATED: '来源已失效' };
-const active = ref<{ id: string; kind: 'pending' | 'inbounds' }>();
+const statuses = { DRAFT: '草稿', CONFIRMED: '已入库', REVERSED: '已冲销', INVALIDATED: '来源已失效' };
+const active = ref<{ id: string; kind: 'pending' | 'inbounds'; sourceVersion?: number }>();
 const receipt = ref<PendingReceiptHeader>();
 const detail = ref<InboundDetail>();
 const sourceLines = ref<PendingReceiptLine[]>([]);
@@ -40,6 +41,13 @@ const allocations = ref<Array<InboundLineInput & { key: string }>>([]);
 const opening = ref(false);
 const saving = ref(false);
 const confirming = ref(false);
+const showingReversal = ref(false);
+const reversing = ref(false);
+const reversalReason = ref('');
+const reversalError = ref('');
+const writing = computed(() => saving.value || confirming.value || reversing.value);
+const canRework = computed(() => detail.value?.inbound.status === 'REVERSED'
+  && detail.value.receiptLines.some(line => Number(line.remainingQuantity) > 0));
 const problem = ref('');
 const initialDraft = ref('');
 const editable = computed(() => !opening.value && Boolean(receipt.value || detail.value?.inbound.status === 'DRAFT'));
@@ -53,6 +61,13 @@ const lineOptions = computed(() => sourceLines.value.map(row => ({
 
 function open(id: string, kind: 'pending' | 'inbounds') {
   active.value = { id, kind };
+}
+
+function openRework() {
+  const original = detail.value?.inbound;
+  if (original && canRework.value) {
+    active.value = { id: original.receiptId, kind: 'pending', sourceVersion: original.sourceVersion };
+  }
 }
 
 const pendingColumns: DataTableColumns<PendingReceiptHeader> = [
@@ -160,6 +175,10 @@ watch(active, async (selection, _previous, onCleanup) => {
     if (result.data) {
       sourceLines.value = result.data.lines;
       blocked.value = result.data.blockedReason ?? '';
+      if (selection.sourceVersion != null && result.data.receipt.sourceVersion !== selection.sourceVersion) {
+        blocked.value = '原正式到货版本已变更，请从待入库清单查看最新版本。';
+        sourceLines.value = [];
+      }
       if (!blocked.value) {
         receipt.value = result.data.receipt;
         addLine(result.data.lines.find(row => Number(row.remainingQuantity) > 0)?.contractLineId);
@@ -173,6 +192,13 @@ watch(active, async (selection, _previous, onCleanup) => {
   }
   opening.value = false;
 });
+
+watch(() => route.query.id, id => {
+  if (route.path === '/warehouse-inbounds' && typeof id === 'string') {
+    switchTab('inbounds');
+    open(id, 'inbounds');
+  }
+}, { immediate: true });
 
 async function saveDraft() {
   const current = detail.value?.inbound;
@@ -220,7 +246,62 @@ async function confirmSavedDraft() {
 }
 
 function setDrawer(show: boolean) {
-  if (!show && !saving.value && !confirming.value) active.value = undefined;
+  if (!show && !writing.value && !showingReversal.value) active.value = undefined;
+}
+
+function showReversal() {
+  reversalReason.value = '';
+  reversalError.value = '';
+  showingReversal.value = true;
+}
+
+async function submitReversal() {
+  const current = detail.value?.inbound;
+  if (!current || current.status !== 'CONFIRMED' || reversing.value) return;
+  const reason = reversalReason.value.trim();
+  if (!reason) {
+    reversalError.value = '请填写冲销原因。';
+    return;
+  }
+  const input = { version: current.version, reason };
+  const action = 'reverse-' + current.inboundId;
+  reversing.value = true;
+  reversalError.value = '';
+  try {
+    const result = await reverseInbound(current.inboundId, { ...input, requestId: ids.for(action, input) });
+    if (result.data) {
+      applyDetail(result.data);
+      ids.acknowledge(action, input);
+      showingReversal.value = false;
+      refresh.value++;
+      window.$message?.success('入库单已整单冲销');
+    } else {
+      const failure = result.error?.response?.data;
+      reversalError.value = failure?.message || '未收到冲销结果，可按原内容重试。';
+      if (failure?.batchId) {
+        const unit = failure.unit ?? '';
+        reversalError.value += '。批次 ' + failure.batchId.slice(0, 8).toUpperCase() + '，原库位 ' + failure.locationCode;
+        if (failure.shortageQuantity && Number(failure.shortageQuantity) > 0) {
+          reversalError.value += '，该库位短缺 ' + failure.shortageQuantity + ' ' + unit;
+        }
+        if (failure.code === 'INBOUND_HAS_UNRETURNED_MATERIAL') {
+          reversalError.value += '，本批未退 ' + failure.unreturnedQuantity + ' ' + unit;
+        }
+      }
+      if (failure?.code !== 'INBOUND_NOT_REVERSIBLE' && failure?.code !== 'VERSION_CONFLICT') return;
+    }
+    const latest = await fetchInbound(current.inboundId);
+    if (latest.data) {
+      applyDetail(latest.data);
+      if (showingReversal.value && latest.data.inbound.status !== 'CONFIRMED') {
+        problem.value = reversalError.value;
+        showingReversal.value = false;
+        refresh.value++;
+      }
+    }
+  } finally {
+    reversing.value = false;
+  }
 }
 
 onMounted(loadLocations);
@@ -249,14 +330,19 @@ onMounted(loadLocations);
         <NPagination v-model:page="page" :item-count="total" :page-size="size" />
       </div>
     </NCard>
-    <NDrawer :show="Boolean(active)" width="min(790px, 100vw)" :mask-closable="!saving && !confirming" @update:show="setDrawer">
-      <NDrawerContent :title="detail?.inbound.deliveryNo || receipt?.deliveryNo || '采购入库'" :closable="!saving && !confirming">
+    <NDrawer :show="Boolean(active)" width="min(790px, 100vw)" :mask-closable="!writing && !showingReversal"
+      :close-on-esc="!writing && !showingReversal" @update:show="setDrawer">
+      <NDrawerContent :title="detail?.inbound.deliveryNo || receipt?.deliveryNo || '采购入库'" :closable="!writing && !showingReversal">
         <NSpin :show="opening">
           <NSpace vertical :size="16">
             <NAlert v-if="problem || blocked" :type="problem ? 'error' : 'warning'">{{ problem || blocked }}</NAlert>
-            <NTag v-if="detail" :type="detail.inbound.status === 'CONFIRMED' ? 'success' : 'default'">
-              {{ statuses[detail.inbound.status] }}
-            </NTag>
+            <div v-if="detail" class="flex flex-wrap items-center gap-8px text-sm">
+              <NTag :type="detail.inbound.status === 'CONFIRMED' ? 'success' : detail.inbound.status === 'REVERSED' ? 'warning' : 'default'">
+                {{ statuses[detail.inbound.status] }}
+              </NTag>
+              <span>入库单 {{ detail.inbound.inboundId.slice(0, 8).toUpperCase() }}</span>
+              <span>正式到货版本 {{ detail.inbound.sourceVersion }}</span>
+            </div>
             <div v-if="sourceLines.length" class="overflow-x-auto">
               <NTable size="small">
                 <thead><tr><th>物料</th><th>规格</th><th>正式接收</th><th>已入库</th><th>待入库</th></tr></thead>
@@ -301,6 +387,11 @@ onMounted(loadLocations);
             </template>
             <template v-else-if="detail">
               <p v-if="detail.inbound.note" class="m-0">{{ detail.inbound.note }}</p>
+              <NDescriptions v-if="detail.reversal" size="small" bordered :column="2">
+                <NDescriptionsItem label="冲销人">{{ detail.reversal.actorName }}</NDescriptionsItem>
+                <NDescriptionsItem label="冲销时间">{{ warehouseTime(detail.reversal.occurredAt) }}</NDescriptionsItem>
+                <NDescriptionsItem label="冲销原因" :span="2">{{ detail.reversal.reason }}</NDescriptionsItem>
+              </NDescriptions>
               <WarehouseMovements v-if="detail.movements.length" :items="detail.movements" />
               <ul v-else class="my-0 pl-18px">
                 <li v-for="line in detail.lines" :key="line.contractLineId + line.locationId">
@@ -325,7 +416,25 @@ onMounted(loadLocations);
             </NPopconfirm>
           </NSpace>
         </template>
+        <template v-else-if="detail?.inbound.status === 'CONFIRMED' || canRework" #footer>
+          <NButton v-if="detail?.inbound.status === 'CONFIRMED'" type="error" secondary @click="showReversal">整单冲销</NButton>
+          <NButton v-else type="primary" @click="openRework">按原磅单重做</NButton>
+        </template>
       </NDrawerContent>
     </NDrawer>
+    <NModal v-model:show="showingReversal" preset="card" title="整单冲销采购入库" class="max-w-[min(480px,calc(100vw-32px))]"
+      :closable="!reversing" :close-on-esc="!reversing" :mask-closable="!reversing">
+      <NForm :disabled="reversing" @submit.prevent="submitReversal">
+        <p class="mb-12px mt-0">确认后将从原批次、原库位扣回整张入库单的数量，并释放这张磅单的待入库量。</p>
+        <NAlert v-if="reversalError" type="error" class="mb-12px">{{ reversalError }}</NAlert>
+        <NFormItem label="冲销原因" required>
+          <NInput v-model:value="reversalReason" type="textarea" :maxlength="500" :input-props="{ 'aria-label': '冲销原因' }" />
+        </NFormItem>
+        <div class="flex justify-end gap-8px">
+          <NButton :disabled="reversing" @click="showingReversal = false">返回</NButton>
+          <NButton type="error" attr-type="submit" :loading="reversing">确认冲销</NButton>
+        </div>
+      </NForm>
+    </NModal>
   </div>
 </template>

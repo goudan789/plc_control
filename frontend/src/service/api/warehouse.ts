@@ -151,7 +151,7 @@ export interface InboundHeader {
   inboundId: string;
   receiptId: string;
   sourceVersion: number;
-  status: 'DRAFT' | 'CONFIRMED' | 'INVALIDATED';
+  status: 'DRAFT' | 'CONFIRMED' | 'REVERSED' | 'INVALIDATED';
   version: number;
   deliveryNo: string;
   contractNumber: string;
@@ -277,6 +277,7 @@ export interface InboundDetail {
   lines: Array<InboundLineInput & { locationCode: string; materialName: string }>;
   movements: StockMovement[];
   receiptLines: PendingReceiptLine[];
+  reversal: { reason: string; actorId: string; actorName: string; occurredAt: string } | null;
 }
 
 export type CountStatus = 'COUNTING' | 'PENDING_REVIEW' | 'COMPLETED' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
@@ -417,6 +418,10 @@ export function updateInbound(id: string, data: InboundInput & { version: number
 }
 export function confirmInbound(id: string, data: { version: number; requestId: string }) {
   return request<InboundDetail>({ url: inbounds + '/' + id + '/confirm', method: 'post', data });
+}
+
+export function reverseInbound(id: string, data: { version: number; requestId: string; reason: string }) {
+  return request<InboundDetail>({ url: inbounds + '/' + id + '/reverse', method: 'post', data });
 }
 export function fetchReceiptInbounds(id: string, params: PageParams, signal: AbortSignal) {
   return request<WarehousePage<InboundDetail>>({ url: prefix + '/receipts/' + id + '/inbounds', params, signal });

@@ -29,7 +29,14 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
           <td class="whitespace-nowrap">{{ warehouseTime(movement.occurredAt) }}</td>
           <td>{{ movement.specification.materialName }}</td>
           <td>
-            <RouterLink v-if="movement.sourceType === 'MATERIAL_ISSUE' && inspectSource" class="text-primary"
+            <template v-if="movement.sourceType === 'PURCHASE_INBOUND' || movement.sourceType === 'INBOUND_REVERSAL'">
+              <RouterLink v-if="inspectSource" class="text-primary"
+                :to="{ path: '/warehouse-inbounds', query: { id: movement.sourceId } }">
+                {{ movement.sourceType === 'INBOUND_REVERSAL' ? '入库冲销' : '采购入库' }}
+              </RouterLink>
+              <span v-else>{{ movement.sourceType === 'INBOUND_REVERSAL' ? '入库冲销' : '采购入库' }}</span>
+            </template>
+            <RouterLink v-else-if="movement.sourceType === 'MATERIAL_ISSUE' && inspectSource" class="text-primary"
               :to="{ path: '/warehouse-material-requests', query: { issue: movement.sourceId, movement: movement.movementId } }">
               发料记录
             </RouterLink>

@@ -19,6 +19,7 @@ import java.util.UUID;
 @Component
 class WarehouseLedger {
     static final String INBOUND = "PURCHASE_INBOUND";
+    static final String INBOUND_REVERSAL = "INBOUND_REVERSAL";
     static final String COUNT_ADJUSTMENT = "COUNT_ADJUSTMENT";
     static final String TRANSFER = "TRANSFER";
     static final String OPENING_STOCK = "OPENING_STOCK";
@@ -178,6 +179,32 @@ class WarehouseLedger {
         appendMovement(INBOUND, inboundId, batchId, locationId, quantity, balance(batchId, locationId).add(quantity), actor);
     }
 
+    void reverseInbound(Movement original, String actor) {
+        var amount = new BigDecimal(original.quantity());
+        var available = balance(original.batchId(), original.locationId());
+        var shortage = amount.subtract(available).max(BigDecimal.ZERO);
+        var issuedOut = db.sql("""
+                SELECT COALESCE(-SUM(quantity), 0) FROM warehouse_stock_movement
+                WHERE batch_id = ? AND source_type IN (?, ?)
+                """).params(original.batchId(), MATERIAL_ISSUE, MATERIAL_RETURN).query(BigDecimal.class).single();
+        ApiError blocked = null;
+        if (location(original.locationId()).frozen()) {
+            blocked = new ApiError(409, "LOCATION_FROZEN", "原库位正在盘点，解冻后才能冲销");
+        } else if (issuedOut.signum() > 0) {
+            blocked = new ApiError(409, "INBOUND_HAS_UNRETURNED_MATERIAL", "该批次有已领用未退回的物料");
+        } else if (shortage.signum() > 0) {
+            blocked = new ApiError(409, "INBOUND_REVERSAL_INSUFFICIENT_STOCK", "原批次在原库位的库存不足");
+        }
+        if (blocked != null) throw blocked.with("contractLineId", original.contractLineId())
+                .with("originalMovementId", original.movementId()).with("batchId", original.batchId())
+                .with("locationId", original.locationId()).with("locationCode", original.locationCode())
+                .with("requiredQuantity", original.quantity()).with("remainingQuantity", quantity(available))
+                .with("shortageQuantity", quantity(shortage)).with("unreturnedQuantity", quantity(issuedOut))
+                .with("unit", original.specification().unit());
+        appendMovement(INBOUND_REVERSAL, original.sourceId(), original.batchId(), original.locationId(),
+                amount.negate(), available.subtract(amount), actor);
+    }
+
     void postTransfer(String transferId, String batchId, String fromLocationId, String toLocationId, BigDecimal amount, String actor) {
         requireOpenLocation(fromLocationId);
         requireOpenLocation(toLocationId);
@@ -320,9 +347,9 @@ class WarehouseLedger {
     List<Movement> inboundMovements(List<String> inboundIds) {
         if (inboundIds.isEmpty()) return List.of();
         return db.sql(movementSelect() + MOVEMENT_TABLES + """
-                WHERE stock.source_type = 'PURCHASE_INBOUND' AND stock.source_id IN (:ids)
-                ORDER BY stock.occurred_at, stock.id
-                """).param("ids", inboundIds).query(this::mapMovement).list();
+                WHERE stock.source_type IN (:types) AND stock.source_id IN (:ids)
+                ORDER BY stock.occurred_at, stock.source_type DESC, stock.id
+                """).param("types", List.of(INBOUND, INBOUND_REVERSAL)).param("ids", inboundIds).query(this::mapMovement).list();
     }
 
     List<Movement> countAdjustments(String countId) {

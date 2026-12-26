@@ -9,6 +9,11 @@ interface WorkshopError {
   fields?: Record<string, string>;
   receiptId?: string;
   remainingQuantity?: string;
+  locationCode?: string;
+  batchId?: string;
+  shortageQuantity?: string;
+  unreturnedQuantity?: string;
+  unit?: string;
 }
 
 const isDevProxy = import.meta.env.DEV && import.meta.env.VITE_HTTP_PROXY === 'Y';
