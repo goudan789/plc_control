@@ -84,7 +84,7 @@ function add() {
     </NTable>
     <div class="flex justify-end gap-8px">
       <NButton :disabled="busy" @click="emit('close')">返回</NButton>
-      <NButton type="primary" :loading="busy" :disabled="!rows.length" @click="emit('confirm',
+      <NButton type="primary" :loading="busy" :disabled="!rows.length || Boolean(quantity.trim())" @click="emit('confirm',
         rows.map(({ requestLineId, batchId, locationId, quantity: actual }) => ({ requestLineId, batchId, locationId, quantity: actual })))">
         确认实际发料
       </NButton>

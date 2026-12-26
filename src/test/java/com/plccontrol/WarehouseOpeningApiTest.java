@@ -206,12 +206,28 @@ class WarehouseOpeningApiTest {
         var second = issueStock(secondBin, code, "5");
         var unrelated = issueStock(secondBin, code + "-OTHER", "5");
         var press = login("press1");
+        var draft = openingPath(opening(secondBin, code + "-DRAFT"));
+        var multi = api(POST, "/warehouse/material-requests", press, Map.of("department", "冲压车间", "purpose", "多明细整单验收",
+                "requestId", UUID.randomUUID(), "lines", List.of(
+                        Map.of("specificationId", first.at("/opening/batchId").asText(), "quantity", "3"),
+                        Map.of("specificationId", unrelated.at("/opening/batchId").asText(), "quantity", "1"))), 201);
+        var multiPath = "/warehouse/material-requests/" + multi.at("/request/materialRequestId").asText();
+        var multiIssue = Map.of("version", 1, "requestId", UUID.randomUUID(), "allocations", List.of(
+                allocate(multi.at("/lines/0/requestLineId").asText(), first, firstBin, "3"),
+                allocate(multi.at("/lines/1/requestLineId").asText(), unrelated, firstBin, "1")));
+        assertThat(api(POST, multiPath + "/issues", keeper, multiIssue, 409).path("code").asText()).isEqualTo("ISSUE_INSUFFICIENT_STOCK");
+        var unchanged = api(GET, multiPath, press, null, 200);
+        assertThat(unchanged.path("issues").size()).isZero();
+        assertThat(unchanged.path("lines").findValuesAsText("issuedQuantity")).containsExactly("0.000", "0.000");
         String request = requestMaterial(press, first, "10");
         var detail = api(GET, request, press, null, 200);
         String line = detail.at("/lines/0/requestLineId").asText();
         String candidates = request + "/issue-stock?requestLineId=" + line;
         assertThat(api(GET, candidates, keeper, null, 200).path("items").findValuesAsText("batchId"))
                 .containsExactly(first.at("/opening/batchId").asText(), second.at("/opening/batchId").asText());
+        var later = api(GET, candidates + "&page=2&size=1", keeper, null, 200);
+        assertThat(later.path("total").asInt()).isEqualTo(2);
+        assertThat(later.path("items").findValuesAsText("batchId")).containsExactly(second.at("/opening/batchId").asText());
         var wrong = Map.of("version", 1, "requestId", UUID.randomUUID(), "allocations",
                 List.of(allocate(line, first, firstBin, "3"), allocate(line, unrelated, secondBin, "1")));
         assertThat(api(POST, request + "/issues", keeper, wrong, 409).path("code").asText()).isEqualTo("ISSUE_SPECIFICATION_MISMATCH");
@@ -234,7 +250,7 @@ class WarehouseOpeningApiTest {
         assertThat(posted.at("/lines/0/pendingQuantity").asText()).isEqualTo("2.000");
         assertThat(posted.at("/issues/0/allocations").size()).isEqualTo(2);
         assertThat(api(POST, request + "/issues", keeper, body, 201)).isEqualTo(posted);
-        assertThat(api(GET, OPENINGS, keeper, null, 200).path("acceptingOpeningStock").asBoolean()).isFalse();
+        assertClosed(draft, secondBin);
         api(POST, request + "/cancel", press, Map.of("version", 2, "requestId", UUID.randomUUID(), "reason", "测试撤单"), 409);
         var completed = api(POST, request + "/issues", keeper, Map.of("version", 2, "requestId", UUID.randomUUID(),
                 "allocations", List.of(allocate(line, first, firstBin, "2"))), 201);
@@ -249,8 +265,9 @@ class WarehouseOpeningApiTest {
         String code = "COMPETE-" + UUID.randomUUID();
         var opening = issueStock(bin, code, "10");
         var press = login("press1");
-        var paths = List.of(requestMaterial(press, opening, "7"), requestMaterial(press, opening, "7"));
-        var ids = paths.stream().map(path -> api(GET, path, press, null, 200).at("/lines/0/requestLineId").asText()).toList();
+        var machining = login("machining1");
+        var paths = List.of(requestMaterial(press, opening, "7"), requestMaterial(machining, opening, "7", "机加工车间"));
+        var ids = paths.stream().map(path -> api(GET, path, keeper, null, 200).at("/lines/0/requestLineId").asText()).toList();
         var gate = new CyclicBarrier(2);
         var workers = Executors.newFixedThreadPool(2);
         try {
@@ -287,7 +304,11 @@ class WarehouseOpeningApiTest {
     }
 
     private String requestMaterial(String requester, JsonNode opening, String quantity) {
-        var order = api(POST, "/warehouse/material-requests", requester, Map.of("department", "冲压车间", "purpose", "发料验收",
+        return requestMaterial(requester, opening, quantity, "冲压车间");
+    }
+
+    private String requestMaterial(String requester, JsonNode opening, String quantity, String department) {
+        var order = api(POST, "/warehouse/material-requests", requester, Map.of("department", department, "purpose", "发料验收",
                 "requestId", UUID.randomUUID(), "lines", List.of(Map.of("specificationId", opening.at("/opening/batchId").asText(),
                         "quantity", quantity))), 201);
         return "/warehouse/material-requests/" + order.at("/request/materialRequestId").asText();

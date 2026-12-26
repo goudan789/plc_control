@@ -232,7 +232,7 @@ class WarehouseLedger {
                 SELECT b.id AS batch_id, l.id AS location_id, l.code, l.name, SUM(m.quantity) AS available,
                     (SELECT MIN(first_stock.occurred_at) FROM warehouse_stock_movement first_stock
                      WHERE first_stock.batch_id = b.id) AS first_stocked_at
-                """ + rows + " ORDER BY first_stocked_at, b.id, l.code").param("spec", specJson), page, size)
+                """ + rows + " ORDER BY first_stocked_at, b.id, l.code LIMIT :size OFFSET :offset").param("spec", specJson), page, size)
                 .query((row, index) -> new IssueStock(row.getString("batch_id"), row.getString("location_id"), row.getString("code"),
                         row.getString("name"), quantity(row.getBigDecimal("available")), utc(row, "first_stocked_at"))).list();
         return new Page<>(items, page, size, total);

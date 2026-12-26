@@ -79,7 +79,9 @@ async function postIssue(allocations: IssueAllocation[]) {
       issuing.value = undefined;
       refresh.value++;
     } else {
-      issueError.value = result.error?.response?.data?.message || '未收到发料结果，可按原内容重试。';
+      const failure = result.error?.response?.data;
+      issueError.value = failure?.message || '未收到发料结果，可按原内容重试。';
+      if (failure?.remainingQuantity != null) issueError.value += '。当前余量 ' + failure.remainingQuantity;
     }
   } finally {
     issueBusy.value = false;
@@ -307,13 +309,14 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
               <div class="overflow-x-auto">
                 <NTable size="small" class="min-w-500px">
                   <thead><tr><th>物料</th><th>批次</th><th>库位</th><th>发料量</th><th>流水号</th></tr></thead>
-                  <tbody><tr v-for="item in issue.allocations" :key="item.allocationId">
+                  <tbody><tr v-for="item in issue.allocations" :key="item.allocationId"
+                    :class="{ 'font-semibold': route.query.movement === item.movementId }">
                     <td>{{ detail.lines.find(line => line.requestLineId === item.requestLineId)?.specification.materialCode }}</td>
                     <td>{{ item.batchId.slice(0, 8).toUpperCase() }}</td><td>{{ item.locationCode }}</td>
                     <td>{{ item.quantity }} {{ detail.lines.find(line => line.requestLineId === item.requestLineId)?.specification.unit }}</td>
                     <td>
                       <RouterLink v-if="canIssue" class="text-primary" :to="{ path: '/warehouse-stocks',
-                        query: { batch: item.batchId, location: item.locationId, issue: issue.issueId } }">
+                        query: { batch: item.batchId, location: item.locationId, issue: issue.issueId, movement: item.movementId } }">
                         {{ item.movementId }}
                       </RouterLink>
                       <span v-else>{{ item.movementId }}</span>

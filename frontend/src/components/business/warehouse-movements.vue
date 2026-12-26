@@ -30,7 +30,7 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
           <td>{{ movement.specification.materialName }}</td>
           <td>
             <RouterLink v-if="movement.sourceType === 'MATERIAL_ISSUE' && inspectSource" class="text-primary"
-              :to="{ path: '/warehouse-material-requests', query: { issue: movement.sourceId } }">
+              :to="{ path: '/warehouse-material-requests', query: { issue: movement.sourceId, movement: movement.movementId } }">
               发料记录
             </RouterLink>
             <template v-else-if="movement.sourceType === 'TRANSFER'">

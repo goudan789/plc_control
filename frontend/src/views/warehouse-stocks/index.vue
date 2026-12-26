@@ -26,6 +26,7 @@ const details = ref<StockDetail[]>([]);
 const selected = ref<StockDetail>();
 const route = useRoute();
 const traceIssue = ref<string>();
+const traceMovement = ref<string>();
 const movements = ref<StockMovement[]>([]);
 const movementPage = ref(1);
 const movementTotal = ref(0);
@@ -58,19 +59,20 @@ function switchTab(value: 'summary' | 'details') {
   page.value = 1;
 }
 
-function openMovement(row: StockDetail, issue?: string) {
+function openMovement(row: StockDetail, issue?: string, movement?: string) {
   movementPage.value = 1;
   traceIssue.value = issue;
+  traceMovement.value = movement;
   selected.value = row;
 }
 
-watch(() => route.query, async ({ batch, location, issue }, _previous, onCleanup) => {
+watch(() => route.query, async ({ batch, location, issue, movement }, _previous, onCleanup) => {
   if (typeof batch !== 'string' || typeof location !== 'string' || typeof issue !== 'string') return;
   const abort = new AbortController();
   onCleanup(() => abort.abort());
   const result = await fetchStockDetails({ batchId: batch, locationId: location, page: 1, size: 1 }, abort.signal);
   if (abort.signal.aborted) return;
-  if (result.data?.items[0]) openMovement(result.data.items[0], issue);
+  if (result.data?.items[0]) openMovement(result.data.items[0], issue, typeof movement === 'string' ? movement : undefined);
   else error.value = '找不到发料流水关联的库存批次。';
 }, { immediate: true });
 
@@ -165,7 +167,7 @@ watch([tab, page, filters, specification, refresh], async ([currentTab, currentP
   busy.value = false;
 }, { immediate: true });
 
-watch([selected, movementPage, traceIssue], async ([locationStock, currentPage, issue], _prev, onCleanup) => {
+watch([selected, movementPage, traceIssue, traceMovement], async ([locationStock, currentPage, issue, movement], _prev, onCleanup) => {
   if (!locationStock) return;
   const controller = new AbortController();
   onCleanup(() => controller.abort());
@@ -173,11 +175,11 @@ watch([selected, movementPage, traceIssue], async ([locationStock, currentPage, 
   movementError.value = '';
   movementLoading.value = true;
   const result = await fetchStockMovements({
-    batchId: locationStock.batchId, locationId: locationStock.locationId, sourceId: issue, page: currentPage, size
+    batchId: locationStock.batchId, locationId: locationStock.locationId, sourceId: issue, page: currentPage, size: movement ? 100 : size
   }, controller.signal);
   if (controller.signal.aborted) return;
-  movements.value = result.data?.items ?? [];
-  movementTotal.value = result.data?.total ?? 0;
+  movements.value = result.data?.items.filter(item => !movement || item.movementId === movement) ?? [];
+  movementTotal.value = movement ? movements.value.length : result.data?.total ?? 0;
   movementLoading.value = false;
   if (result.error) movementError.value = '读取库存流水失败。';
 });
@@ -251,6 +253,7 @@ onMounted(async () => {
       <p v-if="selected">
         {{ selected.deliveryNo ?? selected.countNumber ?? '期初库存' }} · 批次 {{ selected.batchId }} · {{ selected.locationCode }}
       </p>
+      <p v-if="traceMovement" class="mb-12px text-sm">流水号 {{ traceMovement }}</p>
       <NAlert v-if="movementError" type="error">{{ movementError }}</NAlert>
       <NSpin :show="movementLoading">
         <WarehouseMovements v-if="movements.length" :items="movements" inspect-source
