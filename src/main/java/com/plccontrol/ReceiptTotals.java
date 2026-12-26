@@ -42,9 +42,12 @@ class ReceiptTotals {
 
     Optional<UnresolvedBatch> unresolvedBatch(String contractId) {
         return db.sql("""
-                SELECT id AS receipt_id, delivery_no, status FROM purchase_receipt
-                WHERE contract_id = ? AND status NOT IN ('DRAFT', 'POSTED', 'RETURNED')
-                ORDER BY arrived_at, id LIMIT 1
+                SELECT r.id AS receipt_id, r.delivery_no,
+                    CASE WHEN prep.id IS NOT NULL THEN 'CORRECTION_PREPARATION' ELSE r.status END AS status
+                FROM purchase_receipt r LEFT JOIN warehouse_receipt_preparation prep ON prep.active_receipt_id = r.id
+                    AND prep.source_version = r.version
+                WHERE r.contract_id = ? AND (r.status NOT IN ('DRAFT', 'POSTED', 'RETURNED') OR prep.id IS NOT NULL)
+                ORDER BY r.arrived_at, r.id LIMIT 1
                 """).param(contractId).query(UnresolvedBatch.class).optional();
     }
 

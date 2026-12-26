@@ -177,6 +177,26 @@ CREATE TABLE IF NOT EXISTS purchase_receipt (
     FOREIGN KEY (contract_id) REFERENCES purchase_contract(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS warehouse_receipt_preparation (
+    id CHAR(36) PRIMARY KEY,
+    receipt_id CHAR(36) NOT NULL,
+    source_version BIGINT NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    reason VARCHAR(200) NOT NULL,
+    started_by CHAR(36) NOT NULL,
+    started_at DATETIME(6) NOT NULL,
+    reversal_started BOOLEAN NOT NULL DEFAULT FALSE,
+    finish_reason VARCHAR(200),
+    finished_by CHAR(36),
+    finished_at DATETIME(6),
+    active_receipt_id CHAR(36) GENERATED ALWAYS AS (CASE WHEN status = 'ACTIVE' THEN receipt_id END) STORED,
+    UNIQUE (active_receipt_id),
+    INDEX (receipt_id, source_version, started_at),
+    FOREIGN KEY (receipt_id) REFERENCES purchase_receipt(id),
+    FOREIGN KEY (started_by) REFERENCES workshop_user(id),
+    FOREIGN KEY (finished_by) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS purchase_receipt_line (
     receipt_id CHAR(36) NOT NULL,
     contract_line_id CHAR(36) NOT NULL,

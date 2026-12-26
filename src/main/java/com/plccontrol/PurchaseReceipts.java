@@ -34,6 +34,8 @@ class PurchaseReceipts {
     static final String SUBMIT_PATH = EDIT_PATH + "/submit";
     static final String REVIEW_PATH = EDIT_PATH + "/review";
     static final String REVERSE_PATH = EDIT_PATH + "/reverse";
+    static final String PREPARATION_PATH = EDIT_PATH + "/correction-preparation";
+    static final String CANCEL_PREPARATION_PATH = PREPARATION_PATH + "/cancel";
     private static final String CONTRACT_RECEIPTS = PurchaseContracts.API_PATH + "/{contractId}/receipts";
     private static final String TABLES = """
             FROM purchase_receipt r JOIN purchase_contract c ON c.id = r.contract_id
@@ -120,13 +122,16 @@ class PurchaseReceipts {
     private final PurchaseContracts contracts;
     private final ReceiptTotals receiptTotals;
     private final WarehouseLedger warehouse;
+    private final ReceiptCorrectionPreparations preparations;
     private final ObjectMapper json;
 
-    PurchaseReceipts(JdbcClient db, PurchaseContracts contracts, ReceiptTotals receiptTotals, WarehouseLedger warehouse, ObjectMapper json) {
+    PurchaseReceipts(JdbcClient db, PurchaseContracts contracts, ReceiptTotals receiptTotals, WarehouseLedger warehouse,
+                     ReceiptCorrectionPreparations preparations, ObjectMapper json) {
         this.db = db;
         this.contracts = contracts;
         this.receiptTotals = receiptTotals;
         this.warehouse = warehouse;
+        this.preparations = preparations;
         this.json = json;
     }
 
@@ -276,6 +281,45 @@ class PurchaseReceipts {
                 "REVIEW", actor, input.requestId(), input.version());
     }
 
+    @GetMapping(PREPARATION_PATH)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    ReceiptCorrectionPreparations.Progress correctionPreparation(@PathVariable UUID receiptId) {
+        var current = header(receiptId.toString());
+        return preparations.progress(current.receiptId(), current.version());
+    }
+
+    @PostMapping(PREPARATION_PATH)
+    @ResponseStatus(HttpStatus.CREATED)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    ReceiptCorrectionPreparations.Progress prepareCorrection(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor,
+                                                              @RequestBody JsonNode body) {
+        return prepareCorrection(receiptId, actor, ReverseInput.read(body), false);
+    }
+
+    @PostMapping(CANCEL_PREPARATION_PATH)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    ReceiptCorrectionPreparations.Progress cancelPreparation(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor,
+                                                            @RequestBody JsonNode body) {
+        return prepareCorrection(receiptId, actor, ReverseInput.read(body), true);
+    }
+
+    private ReceiptCorrectionPreparations.Progress prepareCorrection(UUID receiptId, String actor, ReverseInput input, boolean cancel) {
+        String id = receiptId.toString();
+        String action = cancel ? "CANCEL_RECEIPT_PREPARATION" : "START_RECEIPT_PREPARATION";
+        var contract = contracts.lockDelivery(header(id).contractId());
+        var current = lockReceipt(id);
+        warehouse.lock();
+        return warehouse.replay(actor, action, id, input.requestId().toString(), input, ReceiptCorrectionPreparations.Progress.class)
+                .orElseGet(() -> {
+                    PurchaseContracts.requireReceiving(contract);
+                    requireState(current, Status.POSTED, input.version());
+                    if (cancel) preparations.cancel(id, current.version(), actor, input.reason());
+                    else preparations.start(id, current.version(), actor, input.reason());
+                    return warehouse.remember(actor, action, id, input.requestId().toString(), input,
+                            preparations.progress(id, current.version()));
+                });
+    }
+
     @PostMapping(REVERSE_PATH)
     @Transactional(isolation = Isolation.READ_COMMITTED)
     Detail reverse(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor, @RequestBody JsonNode body) {
@@ -293,7 +337,8 @@ class PurchaseReceipts {
         }
         PurchaseContracts.requireReceiving(contract);
         requireState(current, Status.POSTED, input.version());
-        warehouse.requireUnstocked(id, current.version());
+        warehouse.lock();
+        preparations.completeForPurchaseReversal(id, current.version(), actor, input.reason());
         var original = snapshot(current);
         var updated = changeStatus(current, Status.PENDING_CORRECTION, actor);
         var progress = contracts.receiptProgress(current.contractId());

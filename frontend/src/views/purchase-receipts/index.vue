@@ -12,6 +12,8 @@ import type { ContractDetail, ContractHeader, ReceiptDecision, ReceiptDetail, Re
 import { useAuthStore } from '@/store/modules/auth';
 import DeliveryProgress from './components/delivery-progress.vue';
 import WarehouseTrace from './components/warehouse-trace.vue';
+import CorrectionPreparation from './components/correction-preparation.vue';
+import type { ReceiptPreparationProgress } from '@/service/api/purchase';
 import { formatReceiptQuantity } from './format-quantity';
 
 type EditorLine = {
@@ -71,6 +73,9 @@ const notice = ref('');
 const reviewReason = ref('');
 const reverseForm = ref(false);
 const reverseReason = ref('');
+const correctionProgress = ref<ReceiptPreparationProgress>();
+const preparing = ref(false);
+const traceRefresh = ref(0);
 const fields = ref<Record<string, string>>({});
 const stale = ref(false);
 const saved = ref('');
@@ -89,7 +94,19 @@ const lastRejection = computed(() => {
 });
 const editable = computed(() => contract.value?.status === 'ACTIVE' && (correcting.value ? isBuyer.value
   : canReceive.value && (newReceipt.value || detail.value?.status === 'DRAFT' || reprocessing.value)));
-const canReverse = computed(() => isBuyer.value && contract.value?.status === 'ACTIVE' && detail.value?.status === 'POSTED');
+const canPrepare = computed(() => isBuyer.value && contract.value?.status === 'ACTIVE' && detail.value?.status === 'POSTED');
+const canReverse = computed(() => {
+  if (!canPrepare.value || preparing.value) return false;
+  const progress = correctionProgress.value;
+  if (!progress) return true;
+  return progress.confirmedInbounds === 0 && progress.remainingStock.length === 0
+    && (progress.reversedInbounds === 0 || progress.preparation?.status === 'ACTIVE');
+});
+
+function showCorrectionProgress(value: ReceiptPreparationProgress | undefined) {
+  if (correctionProgress.value && value) traceRefresh.value++;
+  correctionProgress.value = value;
+}
 const dirty = computed(() => JSON.stringify(payload()) !== saved.value);
 const lineLookup = computed(() => new Map(contract.value?.lines.map(line => [line.contractLineId, line])));
 const remainingOptions = computed(() => (contract.value?.lines ?? []).flatMap((line, index) =>
@@ -318,6 +335,8 @@ async function loadDetail(id: string | undefined, contractId: string | undefined
   submission = undefined;
   reviewAttempt = undefined;
   reviewReason.value = '';
+  correctionProgress.value = undefined;
+  preparing.value = false;
   reverseAttempt = undefined;
   reverseForm.value = false;
   reverseReason.value = '';
@@ -691,7 +710,10 @@ onUnmounted(() => {
             </ul>
           </NCard>
         </template>
-        <WarehouseTrace v-if="isBuyer && detail && !opening" :receipt-id="detail.receiptId" :receipt-version="detail.version" />
+        <CorrectionPreparation v-if="isBuyer && detail && !opening" :key="detail.receiptId"
+          :receipt-id="detail.receiptId" :version="detail.version" :can-prepare="canPrepare" :disabled="Boolean(action)"
+          @progress="showCorrectionProgress" @busy="preparing = $event" />
+        <WarehouseTrace v-if="isBuyer && detail && !opening" :receipt-id="detail.receiptId" :receipt-version="detail.version" :refresh="traceRefresh" />
         <section v-if="detail?.history.length" class="mt-16px" aria-label="提交历史">
           <h3 class="mb-8px font-600">提交历史</h3>
           <ul class="grid gap-6px">

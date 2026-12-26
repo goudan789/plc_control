@@ -128,6 +128,7 @@ export interface MaterialRequestDraft {
 }
 
 export interface PendingReceiptHeader {
+  correctionPreparation: boolean;
   receiptId: string;
   sourceVersion: number;
   status: string;
@@ -215,6 +216,8 @@ export interface StockSummary {
 }
 
 export interface StockDetail extends StockSource {
+  correctionPreparation: boolean;
+  inactiveSource: boolean;
   countId: string | null;
   countNumber: string | null;
   openingId: string | null;
@@ -290,6 +293,7 @@ export interface TransferDetail extends Omit<TransferInput, 'requestId' | 'note'
 }
 
 export interface InboundDetail {
+  correctionPreparation: boolean;
   inbound: InboundHeader;
   lines: Array<InboundLineInput & { locationCode: string; materialName: string }>;
   movements: StockMovement[];

@@ -416,3 +416,37 @@ export function reviewReceipt(id: string, data: ReceiptReviewInput) {
 export function reverseReceipt(id: string, data: { version: number; requestId: string; reason: string }) {
   return request<ReceiptDetail>({ url: `${receiptUrl(id)}/reverse`, method: 'post', data });
 }
+
+interface ReceiptPreparation {
+  preparationId: string;
+  sourceVersion: number;
+  status: 'ACTIVE' | 'CANCELLED' | 'COMPLETED';
+  reason: string;
+  startedBy: string;
+  startedAt: string;
+  reversalStarted: boolean;
+  finishReason: string | null;
+  finishedBy: string | null;
+  finishedAt: string | null;
+}
+
+export interface ReceiptPreparationProgress {
+  receiptId: string;
+  sourceVersion: number;
+  preparation: ReceiptPreparation | null;
+  history: ReceiptPreparation[];
+  confirmedInbounds: number;
+  reversedInbounds: number;
+  blockedLines: Array<{ inboundId: string; contractLineId: string; batchId: string; locationId: string; locationCode: string; unit: string;
+    requiredQuantity: string; onHandQuantity: string; shortageQuantity: string; unreturnedQuantity: string; frozen: boolean }>;
+  remainingStock: Array<{ batchId: string; locationId: string; locationCode: string; unit: string; quantity: string }>;
+}
+
+export function fetchReceiptPreparation(id: string, signal?: AbortSignal) {
+  return request<ReceiptPreparationProgress>({ url: `${receiptUrl(id)}/correction-preparation`, signal });
+}
+
+export function saveReceiptPreparation(id: string, data: { version: number; requestId: string; reason: string }, cancel: boolean) {
+  return request<ReceiptPreparationProgress>({ url: `${receiptUrl(id)}/correction-preparation${cancel ? '/cancel' : ''}`,
+    method: 'post', data });
+}

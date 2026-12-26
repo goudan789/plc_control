@@ -26,7 +26,9 @@ class WarehouseInbounds {
             """;
     private static final String RECEIPT_SELECT = """
             SELECT r.id AS receipt_id, r.version AS source_version, r.status, r.delivery_no, r.arrived_at,
-                c.number AS contract_number, c.status AS contract_status, s.name AS supplier_name
+                c.number AS contract_number, c.status AS contract_status, s.name AS supplier_name,
+                EXISTS(SELECT 1 FROM warehouse_receipt_preparation prep WHERE prep.active_receipt_id = r.id
+                    AND prep.source_version = r.version) AS correction_preparation
             """;
     private static final String STOCKED = """
             COALESCE((SELECT SUM(m.quantity) FROM warehouse_batch b
@@ -39,8 +41,10 @@ class WarehouseInbounds {
                 AND (:contractNumber IS NULL OR LOCATE(:contractNumber, c.number) > 0)
                 AND EXISTS(SELECT 1 FROM purchase_receipt_line p
                     JOIN purchase_contract_line cl ON cl.id = p.contract_line_id
-                    WHERE p.receipt_id = r.id AND p.accepted_quantity >
+                    WHERE p.receipt_id = r.id AND p.accepted_quantity > 0 AND (p.accepted_quantity >
             """ + STOCKED + """
+                    OR EXISTS(SELECT 1 FROM warehouse_receipt_preparation prep WHERE prep.active_receipt_id = r.id
+                        AND prep.source_version = r.version))
                     AND (:materialCode IS NULL OR LOCATE(:materialCode, cl.specification->>'$.specification.materialCode') > 0))
             """;
     private static final String INBOUND_SELECT = """
@@ -55,7 +59,7 @@ class WarehouseInbounds {
     private static final String TRACEABLE_INBOUNDS = " WHERE i.receipt_id = :receiptId AND i.status IN ('CONFIRMED', 'REVERSED')";
 
     record Receipt(String receiptId, long sourceVersion, String status, String deliveryNo, String contractNumber,
-                   String contractStatus, String supplierName, String arrivedAt) {}
+                   String contractStatus, String supplierName, String arrivedAt, boolean correctionPreparation) {}
     record ReceiptLine(String contractLineId, MaterialSpecification specification,
                        String acceptedQuantity, String inboundQuantity, String remainingQuantity) {}
     record PendingReceipt(Receipt receipt, List<ReceiptLine> lines, boolean correctionPreparation, String blockedReason) {}
@@ -68,7 +72,7 @@ class WarehouseInbounds {
     record InboundLine(String contractLineId, String locationId, String locationCode, String materialName, String quantity) {}
     record Reversal(String inboundId, String reason, String actorId, String actorName, String occurredAt) {}
     record InboundDetail(Inbound inbound, List<InboundLine> lines, List<Movement> movements, List<ReceiptLine> receiptLines,
-                         Reversal reversal) {}
+                         Reversal reversal, boolean correctionPreparation) {}
 
     private record Line(String contractLineId, String locationId, BigDecimal quantity) {}
     private record DraftInput(String receiptId, long sourceVersion, String requestId, Long version, String note, List<Line> lines) {
@@ -117,10 +121,12 @@ class WarehouseInbounds {
 
     private final JdbcClient db;
     private final WarehouseLedger ledger;
+    private final ReceiptCorrectionPreparations preparations;
 
-    WarehouseInbounds(JdbcClient db, WarehouseLedger ledger) {
+    WarehouseInbounds(JdbcClient db, WarehouseLedger ledger, ReceiptCorrectionPreparations preparations) {
         this.db = db;
         this.ledger = ledger;
+        this.preparations = preparations;
     }
 
     @GetMapping(API_PATH + "/pending-receipts")
@@ -150,8 +156,9 @@ class WarehouseInbounds {
         var receipt = receipt(receiptId);
         var lines = "POSTED".equals(receipt.status()) ? receiptLines(receipt.receiptId()) : List.<ReceiptLine>of();
         String reason = !"POSTED".equals(receipt.status()) ? "该磅单尚无有效的正式到货版本"
+                : receipt.correctionPreparation() ? "该磅单正在更正准备，暂停入库"
                 : lines.stream().noneMatch(line -> new BigDecimal(line.remainingQuantity()).signum() > 0) ? "该磅单已完成入库" : null;
-        return new PendingReceipt(receipt, lines, false, reason);
+        return new PendingReceipt(receipt, lines, receipt.correctionPreparation(), reason);
     }
 
     @GetMapping(API_PATH + "/receipts/{receiptId}")
@@ -203,7 +210,7 @@ class WarehouseInbounds {
                 .collect(Collectors.groupingBy(Movement::sourceId));
         var reversals = reversals(inboundIds);
         var traces = items.stream().map(inbound -> new InboundDetail(inbound, List.of(),
-                movements.getOrDefault(inbound.inboundId(), List.of()), List.of(), reversals.get(inbound.inboundId()))).toList();
+                movements.getOrDefault(inbound.inboundId(), List.of()), List.of(), reversals.get(inbound.inboundId()), false)).toList();
         return new Page<>(traces, page, size, total);
     }
 
@@ -310,6 +317,7 @@ class WarehouseInbounds {
                     VALUES (?, ?, ?, UTC_TIMESTAMP(6))
                     """).params(id, input.reason(), actor).update();
             db.sql("UPDATE warehouse_inbound SET status = 'REVERSED', version = version + 1 WHERE id = ?").param(id).update();
+            preparations.markInboundReversed(current.receiptId(), current.sourceVersion());
             return ledger.remember(actor, action, id, input.requestId(), input, detail(inbound(id)));
         });
     }
@@ -322,7 +330,7 @@ class WarehouseInbounds {
     private Receipt mapReceipt(ResultSet row, int index) throws SQLException {
         return new Receipt(row.getString("receipt_id"), row.getLong("source_version"), row.getString("status"),
                 row.getString("delivery_no"), row.getString("contract_number"), row.getString("contract_status"),
-                row.getString("supplier_name"), utc(row, "arrived_at"));
+                row.getString("supplier_name"), utc(row, "arrived_at"), row.getBoolean("correction_preparation"));
     }
 
     private List<ReceiptLine> receiptLines(String receiptId) {
@@ -344,6 +352,7 @@ class WarehouseInbounds {
 
     private Map<String, ReceiptLine> sourceLines(String receiptId, long version) {
         requireFormalVersion(receiptId, version);
+        preparations.requireInboundAllowed(receiptId, version);
         return receiptLines(receiptId).stream().collect(Collectors.toMap(ReceiptLine::contractLineId, Function.identity()));
     }
 
@@ -400,7 +409,8 @@ class WarehouseInbounds {
         var currentLines = isFormalVersion(receipt, inbound.sourceVersion())
                 ? receiptLines(inbound.receiptId()) : List.<ReceiptLine>of();
         return new InboundDetail(inbound, lines(inbound.inboundId()), ledger.inboundMovements(ids), currentLines,
-                "REVERSED".equals(inbound.status()) ? reversals(ids).get(inbound.inboundId()) : null);
+                "REVERSED".equals(inbound.status()) ? reversals(ids).get(inbound.inboundId()) : null,
+                receipt.sourceVersion() == inbound.sourceVersion() && receipt.correctionPreparation());
     }
 
     private Map<String, Reversal> reversals(List<String> ids) {

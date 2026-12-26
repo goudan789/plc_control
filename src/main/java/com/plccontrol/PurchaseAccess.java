@@ -41,7 +41,11 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
         if (read && principal.roles().stream().noneMatch(VIEWERS::contains)) {
             throw new ApiError(403, "FORBIDDEN", "仅采购角色可查看采购记录");
         }
-        if (!read) requireWriter(endpoint, request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE), principal);
+        var path = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+        if (read && PurchaseReceipts.PREPARATION_PATH.equals(path)) {
+            requireRole(principal, Access.PURCHASE_BUYER, "仅采购员可查看更正准备的仓库明细");
+        }
+        if (!read) requireWriter(endpoint, path, principal);
         request.setAttribute(ACTOR, principal.userId());
         request.setAttribute(PRINCIPAL, principal);
         return true;
@@ -54,7 +58,8 @@ class PurchaseAccess implements WebMvcConfigurer, HandlerInterceptor {
                 if (principal.hasRole(Access.PURCHASE_BUYER) || principal.hasRole(Access.PURCHASE_RECEIVER)) return;
                 throw new ApiError(403, "FORBIDDEN", "需要收货或采购权限才能维护到货");
             }
-            if (PurchaseReceipts.REVERSE_PATH.equals(path) || PurchaseReceipts.REVIEW_PATH.equals(path)) {
+            if (PurchaseReceipts.REVERSE_PATH.equals(path) || PurchaseReceipts.REVIEW_PATH.equals(path)
+                    || PurchaseReceipts.PREPARATION_PATH.equals(path) || PurchaseReceipts.CANCEL_PREPARATION_PATH.equals(path)) {
                 requireRole(principal, Access.PURCHASE_BUYER, "仅采购员可审核或撤销到货");
             } else {
                 requireRole(principal, Access.PURCHASE_RECEIVER, "仅收货员可登记常规到货");

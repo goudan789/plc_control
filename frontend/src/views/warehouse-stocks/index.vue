@@ -128,7 +128,11 @@ const detailColumns: DataTableColumns<StockDetail> = [
   { title: '账面量', key: 'onHandQuantity', minWidth: 115,
     render: row => row.onHandQuantity + ' ' + row.specification.unit },
   { title: '可发量', key: 'availableQuantity', minWidth: 115,
-    render: row => row.availableQuantity + ' ' + row.specification.unit },
+    render: row => h('div', [
+      row.availableQuantity + ' ' + row.specification.unit,
+      row.correctionPreparation ? h(NTag, { size: 'small', type: 'warning', class: 'ml-8px' }, () => '更正准备') : null,
+      row.inactiveSource ? h(NTag, { size: 'small', class: 'ml-8px' }, () => '旧到货版本') : null
+    ]) },
   { title: '操作', key: 'actions', width: 145, render: row =>
     h('div', { class: 'flex gap-12px' }, [
       h(NButton, { text: true, type: 'primary', onClick: () => openMovement(row) }, () => '查看流水'),

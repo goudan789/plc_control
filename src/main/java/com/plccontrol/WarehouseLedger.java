@@ -26,8 +26,15 @@ class WarehouseLedger {
     static final String MATERIAL_ISSUE = "MATERIAL_ISSUE";
     static final String MATERIAL_RETURN = "MATERIAL_RETURN";
     static final String MATERIAL_ISSUE_REVERSAL = "MATERIAL_ISSUE_REVERSAL";
+    private static final String RECEIPT_AVAILABILITY = """
+            LEFT JOIN purchase_receipt r ON r.id = b.receipt_id
+            LEFT JOIN warehouse_receipt_preparation prep ON prep.active_receipt_id = b.receipt_id AND prep.source_version = b.source_version
+            """;
+    private static final String INACTIVE_SOURCE = "(b.receipt_id IS NOT NULL AND (r.status <> 'POSTED' OR r.version <> b.source_version))";
+    private static final String UNAVAILABLE = "(l.frozen OR prep.id IS NOT NULL OR " + INACTIVE_SOURCE + ")";
     private static final String STOCK_JOINS = """
-            JOIN warehouse_batch b ON b.id = stock.batch_id LEFT JOIN purchase_receipt r ON r.id = b.receipt_id
+            JOIN warehouse_batch b ON b.id = stock.batch_id
+            """ + RECEIPT_AVAILABILITY + """
                 JOIN warehouse_location l ON l.id = stock.location_id
                 LEFT JOIN warehouse_opening_stock opening ON opening.batch_id = b.id
             """;
@@ -57,7 +64,7 @@ class WarehouseLedger {
             )
             """;
     private static final String STOCK_ROWS = "FROM stock " + STOCK_JOINS;
-    private static final String AVAILABLE_SUM = "SUM(CASE WHEN l.frozen THEN 0 ELSE %s END)";
+    private static final String AVAILABLE_SUM = "SUM(CASE WHEN " + UNAVAILABLE + " THEN 0 ELSE %s END)";
     private static final String SUMMARY_ROWS = "SELECT " + SPEC_KEY + """
                  AS spec_key, MIN(b.material_name) AS material_name, SUM(stock.balance) AS on_hand,
                 """ + AVAILABLE_SUM.formatted("stock.balance") + """
@@ -107,7 +114,8 @@ class WarehouseLedger {
     record StockDetail(String batchId, String receiptId, String contractLineId, Long sourceVersion, String deliveryNo,
                        String countId, String countNumber, String openingId, String sourceNote,
                        String locationId, String locationCode, String locationName, MaterialSpecification specification,
-                       String onHandQuantity, String availableQuantity, boolean locationFrozen) {}
+                       String onHandQuantity, String availableQuantity, boolean locationFrozen, boolean correctionPreparation,
+                       boolean inactiveSource) {}
     record Movement(String movementId, String batchId, String receiptId, String contractLineId, Long sourceVersion,
                     String deliveryNo, String locationId, String locationCode, String locationName,
                     MaterialSpecification specification, String sourceType, String sourceId, String quantity,
@@ -137,16 +145,6 @@ class WarehouseLedger {
         // Inbound records reference the receipt. Take that lock before the warehouse lock, as purchase reversal does.
         db.sql("SELECT id FROM purchase_receipt WHERE id = ? FOR UPDATE").param(receiptId)
                 .query(String.class).optional().orElseThrow(() -> new ApiError(404, "RECEIPT_NOT_FOUND", "找不到磅单"));
-    }
-
-    void requireUnstocked(String receiptId, long sourceVersion) {
-        // Purchase reversal and warehouse confirmations both take the receipt lock before the warehouse lock.
-        lock();
-        boolean hasStock = db.sql("""
-                SELECT EXISTS(SELECT 1 FROM warehouse_inbound
-                    WHERE receipt_id = ? AND source_version = ? AND status = 'CONFIRMED')
-                """).params(receiptId, sourceVersion).query(Boolean.class).single();
-        if (hasStock) throw new ApiError(409, "RECEIPT_HAS_WAREHOUSE_INBOUND", "此磅单已入库，须先处理对应的仓库入库记录");
     }
 
     Location location(String id) {
@@ -180,7 +178,9 @@ class WarehouseLedger {
         appendMovement(INBOUND, inboundId, batchId, locationId, quantity, balance(batchId, locationId).add(quantity), actor);
     }
 
-    void reverseInbound(Movement original, String actor) {
+    record InboundBalance(BigDecimal available, BigDecimal shortage, BigDecimal issuedOut, boolean frozen) {}
+
+    InboundBalance inboundBalance(Movement original) {
         var amount = new BigDecimal(original.quantity());
         var available = balance(original.batchId(), original.locationId());
         var shortage = amount.subtract(available).max(BigDecimal.ZERO);
@@ -188,22 +188,28 @@ class WarehouseLedger {
                 SELECT COALESCE(-SUM(quantity), 0) FROM warehouse_stock_movement
                 WHERE batch_id = ? AND source_type IN (?, ?, ?)
                 """).params(original.batchId(), MATERIAL_ISSUE, MATERIAL_RETURN, MATERIAL_ISSUE_REVERSAL).query(BigDecimal.class).single();
+        return new InboundBalance(available, shortage, issuedOut, location(original.locationId()).frozen());
+    }
+
+    void reverseInbound(Movement original, String actor) {
+        var stock = inboundBalance(original);
         ApiError blocked = null;
-        if (location(original.locationId()).frozen()) {
+        if (stock.frozen()) {
             blocked = new ApiError(409, "LOCATION_FROZEN", "原库位正在盘点，解冻后才能冲销");
-        } else if (issuedOut.signum() > 0) {
+        } else if (stock.issuedOut().signum() > 0) {
             blocked = new ApiError(409, "INBOUND_HAS_UNRETURNED_MATERIAL", "该批次有已领用未退回的物料");
-        } else if (shortage.signum() > 0) {
+        } else if (stock.shortage().signum() > 0) {
             blocked = new ApiError(409, "INBOUND_REVERSAL_INSUFFICIENT_STOCK", "原批次在原库位的库存不足");
         }
         if (blocked != null) throw blocked.with("contractLineId", original.contractLineId())
                 .with("originalMovementId", original.movementId()).with("batchId", original.batchId())
                 .with("locationId", original.locationId()).with("locationCode", original.locationCode())
-                .with("requiredQuantity", original.quantity()).with("remainingQuantity", quantity(available))
-                .with("shortageQuantity", quantity(shortage)).with("unreturnedQuantity", quantity(issuedOut))
+                .with("requiredQuantity", original.quantity()).with("remainingQuantity", quantity(stock.available()))
+                .with("shortageQuantity", quantity(stock.shortage())).with("unreturnedQuantity", quantity(stock.issuedOut()))
                 .with("unit", original.specification().unit());
+        var amount = new BigDecimal(original.quantity());
         appendMovement(INBOUND_REVERSAL, original.sourceId(), original.batchId(), original.locationId(),
-                amount.negate(), available.subtract(amount), actor);
+                amount.negate(), stock.available().subtract(amount), actor);
     }
 
     void postTransfer(String transferId, String batchId, String fromLocationId, String toLocationId, BigDecimal amount, String actor) {
@@ -252,7 +258,9 @@ class WarehouseLedger {
         String rows = """
                 FROM warehouse_batch b JOIN warehouse_stock_movement m ON m.batch_id = b.id
                 JOIN warehouse_location l ON l.id = m.location_id
-                WHERE b.specification = CAST(:spec AS JSON) AND NOT l.frozen
+                """ + RECEIPT_AVAILABILITY + """
+                WHERE b.specification = CAST(:spec AS JSON) AND NOT
+                """ + UNAVAILABLE + """
                 GROUP BY b.id, l.id, l.code, l.name HAVING SUM(m.quantity) > 0
                 """;
         String specJson = specificationJson(spec);
@@ -270,6 +278,12 @@ class WarehouseLedger {
     String postMaterialIssue(String issueId, UUID batchId, String locationId, MaterialSpecification specification, BigDecimal amount, String actor) {
         requireOpenLocation(locationId);
         var actual = registeredSpecification(batchId).orElseThrow(() -> new ApiError(404, "BATCH_NOT_FOUND", "找不到库存批次"));
+        var source = db.sql("""
+                SELECT prep.id IS NOT NULL AS preparing, %s AS inactive FROM warehouse_batch b
+                """.formatted(INACTIVE_SOURCE) + RECEIPT_AVAILABILITY + " WHERE b.id = ?").param(batchId.toString())
+                .query((row, index) -> new IssueSource(row.getBoolean("preparing"), row.getBoolean("inactive"))).single();
+        if (source.preparing()) throw ReceiptCorrectionPreparations.preparing().with("batchId", batchId);
+        if (source.inactive()) throw new ApiError(409, "SOURCE_VERSION_MISMATCH", "采购批次所属到货版本已失效").with("batchId", batchId);
         if (!actual.identity().equals(specification.identity())) {
             throw new ApiError(409, "ISSUE_SPECIFICATION_MISMATCH", "所选批次与领料规格或单位不符").with("batchId", batchId);
         }
@@ -280,6 +294,8 @@ class WarehouseLedger {
         }
         return appendMovement(MATERIAL_ISSUE, issueId, batchId.toString(), locationId, amount.negate(), current.subtract(amount), actor);
     }
+
+    private record IssueSource(boolean preparing, boolean inactive) {}
 
     String postMaterialReturn(String returnId, String batchId, String locationId, BigDecimal amount, String actor) {
         return restoreIssuedStock(MATERIAL_RETURN, returnId, batchId, locationId, amount, actor);
@@ -329,8 +345,9 @@ class WarehouseLedger {
         var items = paginate(stockQuery(BALANCES + """
                 SELECT b.*, r.delivery_no, l.id AS location_id, l.code AS location_code, l.name AS location_name,
                     stock.balance, l.frozen, gain_count.id AS count_id, gain_count.number AS count_number,
-                    opening.id AS opening_id, opening.source_note
-                """ + STOCK_ROWS + COUNT_GAIN_ORIGIN + FILTER
+                    opening.id AS opening_id, opening.source_note, prep.id IS NOT NULL AS preparing,
+                    %s AS inactive_source, %s AS unavailable
+                """.formatted(INACTIVE_SOURCE, UNAVAILABLE) + STOCK_ROWS + COUNT_GAIN_ORIGIN + FILTER
                 + " ORDER BY COALESCE(r.arrived_at, gain_count.finished_at, opening.confirmed_at) DESC, b.id, l.code",
                 filters), page, size)
                 .query((row, index) -> new StockDetail(row.getString("id"), row.getString("receipt_id"),
@@ -338,8 +355,8 @@ class WarehouseLedger {
                         row.getString("count_id"), row.getString("count_number"), row.getString("opening_id"), row.getString("source_note"),
                         row.getString("location_id"), row.getString("location_code"), row.getString("location_name"),
                         specification(row, "specification"),
-                        quantity(row.getBigDecimal("balance")), quantity(row.getBoolean("frozen") ? BigDecimal.ZERO : row.getBigDecimal("balance")),
-                        row.getBoolean("frozen")))
+                        quantity(row.getBigDecimal("balance")), quantity(row.getBoolean("unavailable") ? BigDecimal.ZERO : row.getBigDecimal("balance")),
+                        row.getBoolean("frozen"), row.getBoolean("preparing"), row.getBoolean("inactive_source")))
                 .list();
         return new Page<>(items, page, size, total);
     }
@@ -442,6 +459,7 @@ class WarehouseLedger {
                 """ + SPEC_KEY + """
                     JOIN warehouse_stock_movement m ON m.batch_id = b.id
                     JOIN warehouse_location l ON l.id = m.location_id
+                """ + RECEIPT_AVAILABILITY + """
                     GROUP BY selection.id
                 )
                 SELECT selection.*, COALESCE(a.quantity, 0) AS available

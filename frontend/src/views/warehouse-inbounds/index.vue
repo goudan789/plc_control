@@ -47,10 +47,11 @@ const reversalReason = ref('');
 const reversalError = ref('');
 const writing = computed(() => saving.value || confirming.value || reversing.value);
 const canRework = computed(() => detail.value?.inbound.status === 'REVERSED'
+  && !detail.value.correctionPreparation
   && detail.value.receiptLines.some(line => Number(line.remainingQuantity) > 0));
 const problem = ref('');
 const initialDraft = ref('');
-const editable = computed(() => !opening.value && Boolean(receipt.value || detail.value?.inbound.status === 'DRAFT'));
+const editable = computed(() => !opening.value && !blocked.value && Boolean(receipt.value || detail.value?.inbound.status === 'DRAFT'));
 const locationOptions = computed(() => locations.value.map(row => ({
   label: row.code + ' · ' + row.name, value: row.locationId, disabled: row.frozen
 })));
@@ -76,7 +77,8 @@ const pendingColumns: DataTableColumns<PendingReceiptHeader> = [
   { title: '供应商', key: 'supplierName', minWidth: 160 },
   { title: '到货时间', key: 'arrivedAt', minWidth: 155, render: row => warehouseTime(row.arrivedAt) },
   { title: '操作', key: 'action', width: 100, render: row =>
-    h(NButton, { text: true, type: 'primary', onClick: () => open(row.receiptId, 'pending') }, () => '办理入库') }
+    h(NButton, { text: true, type: 'primary', onClick: () => open(row.receiptId, 'pending') },
+      () => row.correctionPreparation ? '更正准备中' : '办理入库') }
 ];
 
 const documentColumns: DataTableColumns<InboundHeader> = [
@@ -143,6 +145,7 @@ function draftState() {
 function applyDetail(value: InboundDetail) {
   detail.value = value;
   receipt.value = undefined;
+  blocked.value = value.correctionPreparation ? '该磅单正在更正准备。可处理原入库冲销，新增入库暂停。' : '';
   sourceLines.value = value.receiptLines;
   note.value = value.inbound.note ?? '';
   allocations.value = value.lines.map(row => ({ ...row, key: crypto.randomUUID() }));
@@ -179,8 +182,8 @@ watch(active, async (selection, _previous, onCleanup) => {
         blocked.value = '原正式到货版本已变更，请从待入库清单查看最新版本。';
         sourceLines.value = [];
       }
+      receipt.value = result.data.receipt;
       if (!blocked.value) {
-        receipt.value = result.data.receipt;
         addLine(result.data.lines.find(row => Number(row.remainingQuantity) > 0)?.contractLineId);
       }
     } else problem.value = result.error?.response?.data?.message || '无法读取磅单。';
@@ -239,7 +242,10 @@ async function confirmSavedDraft() {
   } else {
     problem.value = result.error?.response?.data?.message || '确认入库失败。';
     const latest = await fetchPendingReceipt(current.receiptId);
-    if (latest.data) sourceLines.value = latest.data.lines;
+    if (latest.data) {
+      sourceLines.value = latest.data.lines;
+      if (latest.data.correctionPreparation) blocked.value = latest.data.blockedReason ?? '';
+    }
   }
   confirming.value = false;
   refresh.value++;
