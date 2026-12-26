@@ -21,7 +21,14 @@ const error = ref('');
 const rows = ref<Array<IssueAllocation & { material: string; locationCode: string; unit: string }>>([]);
 const key = (row: IssueStock) => row.batchId + ':' + row.locationId;
 
-watch([lineId, page], async ([id, currentPage], _previous, onCleanup) => {
+watch(pending, items => {
+  if (!items.some(item => item.requestLineId === lineId.value)) {
+    lineId.value = items[0]?.requestLineId ?? null;
+    page.value = 1;
+  }
+});
+
+watch([lineId, page, () => props.order.request.version], async ([id, currentPage], _previous, onCleanup) => {
   if (!id) return;
   const abort = new AbortController();
   onCleanup(() => abort.abort());

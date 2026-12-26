@@ -78,10 +78,25 @@ async function postIssue(allocations: IssueAllocation[]) {
       detail.value = result.data;
       issuing.value = undefined;
       refresh.value++;
+      const latest = await fetchMaterialRequest(order.materialRequestId, new AbortController().signal);
+      if (selectedId.value === order.materialRequestId && latest.data) detail.value = latest.data;
     } else {
       const failure = result.error?.response?.data;
       issueError.value = failure?.message || '未收到发料结果，可按原内容重试。';
       if (failure?.remainingQuantity != null) issueError.value += '。当前余量 ' + failure.remainingQuantity;
+      if (failure?.code === 'VERSION_CONFLICT') {
+        const latest = await fetchMaterialRequest(order.materialRequestId, new AbortController().signal);
+        if (selectedId.value === order.materialRequestId && latest.data) {
+          detail.value = latest.data;
+          refresh.value++;
+          if (['PENDING_ISSUE', 'PARTIALLY_ISSUED'].includes(latest.data.request.status)) {
+            issuing.value = latest.data;
+            issueError.value = '已更新领料单，请核对最新待发量后重新确认。';
+          } else {
+            issuing.value = undefined;
+          }
+        }
+      }
     }
   } finally {
     issueBusy.value = false;
@@ -274,9 +289,9 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
       @submit="submit" @close="creating = false" />
   </NModal>
 
-  <NDrawer :show="Boolean(selectedId)" width="min(850px, 100vw)" :mask-closable="!cancelling" :close-on-esc="!cancelling"
-    @update:show="show => { if (!show && !cancelling) { selectedId = undefined; cancellation = undefined; } }">
-    <NDrawerContent title="领料单详情" :closable="!cancelling">
+  <NDrawer :show="Boolean(selectedId)" width="min(850px, 100vw)" :mask-closable="!cancelling && !issueBusy" :close-on-esc="!cancelling && !issueBusy"
+    @update:show="show => { if (!show && !cancelling && !issueBusy) { selectedId = undefined; cancellation = undefined; } }">
+    <NDrawerContent title="领料单详情" :closable="!cancelling && !issueBusy">
       <NAlert v-if="detailError" type="error">{{ detailError }}</NAlert>
       <NSpin :show="detailLoading">
         <template v-if="detail">
