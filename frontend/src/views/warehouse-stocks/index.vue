@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref, watch } from 'vue';
-import { RouterLink } from 'vue-router';
+import { RouterLink, useRoute } from 'vue-router';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { fetchStockDetails, fetchStockMovements, fetchStockSummary, fetchTransfer, fetchWarehouseLocations, fetchWarehouseReceipt } from '@/service/api/warehouse';
@@ -24,6 +24,8 @@ const locationError = ref('');
 const summaries = ref<StockSummary[]>([]);
 const details = ref<StockDetail[]>([]);
 const selected = ref<StockDetail>();
+const route = useRoute();
+const traceIssue = ref<string>();
 const movements = ref<StockMovement[]>([]);
 const movementPage = ref(1);
 const movementTotal = ref(0);
@@ -56,10 +58,21 @@ function switchTab(value: 'summary' | 'details') {
   page.value = 1;
 }
 
-function openMovement(row: StockDetail) {
+function openMovement(row: StockDetail, issue?: string) {
   movementPage.value = 1;
+  traceIssue.value = issue;
   selected.value = row;
 }
+
+watch(() => route.query, async ({ batch, location, issue }, _previous, onCleanup) => {
+  if (typeof batch !== 'string' || typeof location !== 'string' || typeof issue !== 'string') return;
+  const abort = new AbortController();
+  onCleanup(() => abort.abort());
+  const result = await fetchStockDetails({ batchId: batch, locationId: location, page: 1, size: 1 }, abort.signal);
+  if (abort.signal.aborted) return;
+  if (result.data?.items[0]) openMovement(result.data.items[0], issue);
+  else error.value = '找不到发料流水关联的库存批次。';
+}, { immediate: true });
 
 function showTransfer(id: string) {
   transferId.value = id;
@@ -152,7 +165,7 @@ watch([tab, page, filters, specification, refresh], async ([currentTab, currentP
   busy.value = false;
 }, { immediate: true });
 
-watch([selected, movementPage], async ([locationStock, currentPage], _prev, onCleanup) => {
+watch([selected, movementPage, traceIssue], async ([locationStock, currentPage, issue], _prev, onCleanup) => {
   if (!locationStock) return;
   const controller = new AbortController();
   onCleanup(() => controller.abort());
@@ -160,7 +173,7 @@ watch([selected, movementPage], async ([locationStock, currentPage], _prev, onCl
   movementError.value = '';
   movementLoading.value = true;
   const result = await fetchStockMovements({
-    batchId: locationStock.batchId, locationId: locationStock.locationId, page: currentPage, size
+    batchId: locationStock.batchId, locationId: locationStock.locationId, sourceId: issue, page: currentPage, size
   }, controller.signal);
   if (controller.signal.aborted) return;
   movements.value = result.data?.items ?? [];

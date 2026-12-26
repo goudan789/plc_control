@@ -11,6 +11,7 @@ import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -35,14 +36,35 @@ class WarehouseMaterialRequests {
     private final WarehouseLedger ledger;
     private final WarehouseRequestScope scope;
 
-    enum Status { PENDING_ISSUE, CANCELLED }
+    enum Status { PENDING_ISSUE, PARTIALLY_ISSUED, COMPLETED, CANCELLED }
 
     record Request(String materialRequestId, String number, String department, String purpose, String productionOrderNo,
                    Status status, long version, boolean hasIssued, String requestedBy, String requestedByName, String requestedAt) {}
     record Line(String requestLineId, String specificationId, MaterialSpecification specification, String requestedQuantity,
                 String issuedQuantity, String returnedQuantity, String netIssuedQuantity, String pendingQuantity, String closedQuantity) {}
     record History(String action, String actorId, String actorName, String reason, String occurredAt) {}
-    record Detail(Request request, List<Line> lines, List<History> history, List<Object> issues, boolean canCancel) {}
+    record Detail(Request request, List<Line> lines, List<History> history, List<Issue> issues, boolean canCancel) {}
+    record Issue(String issueId, String number, String actorName, String occurredAt, List<Allocation> allocations) {}
+    record Allocation(String allocationId, String requestLineId, String movementId, String batchId,
+                      String locationId, String locationCode, String quantity) {}
+    private record AllocationInput(String requestLineId, UUID batchId, String locationId, BigDecimal quantity) {}
+    private record IssueInput(long version, UUID requestId, List<AllocationInput> allocations) {
+        static IssueInput read(JsonNode body) {
+            PlanDraft.requireObject(body, Set.of("version", "requestId", "allocations"), "");
+            var rows = body.path("allocations");
+            if (!rows.isArray() || rows.isEmpty() || rows.size() > 100) throw ApiError.field("allocations", "请填写 1 到 100 行实际发料");
+            var allocations = new ArrayList<AllocationInput>();
+            for (int i = 0; i < rows.size(); i++) {
+                var row = rows.get(i);
+                String prefix = "allocations[" + i + "].";
+                PlanDraft.requireObject(row, Set.of("requestLineId", "batchId", "locationId", "quantity"), prefix);
+                allocations.add(new AllocationInput(PlanDraft.readId(row, "requestLineId", prefix, true).toString(),
+                        PlanDraft.readId(row, "batchId", prefix, true), PlanDraft.readId(row, "locationId", prefix, true).toString(),
+                        PlanDraft.decimal(row, "quantity", prefix, true, true).setScale(3)));
+            }
+            return new IssueInput(PlanDraft.readVersion(body, true), PlanDraft.readId(body, "requestId", "", true), allocations);
+        }
+    }
     record DepartmentOptions(List<String> departments, boolean canSubmit) {}
 
     private record LineInput(UUID specificationId, BigDecimal quantity) {}
@@ -162,6 +184,85 @@ class WarehouseMaterialRequests {
         });
     }
 
+    @GetMapping("/{materialRequestId}/issue-stock")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Page<IssueStock> issueStock(@PathVariable UUID materialRequestId, @RequestParam UUID requestLineId,
+                               @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
+        validatePage(page, size);
+        var order = find(materialRequestId.toString(), null);
+        requireIssuable(order);
+        var line = lines(order).stream().filter(item -> item.requestLineId().equals(requestLineId.toString())).findFirst()
+                .orElseThrow(() -> new ApiError(404, "REQUEST_LINE_NOT_FOUND", "找不到该领料明细"));
+        return ledger.issueStock(line.specification(), page, size);
+    }
+
+    @GetMapping("/issue/{issueId}")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Detail findByIssue(@PathVariable UUID issueId, @RequestAttribute(PRINCIPAL) Access.Principal principal) {
+        String requestId = db.sql("SELECT request_id FROM warehouse_material_issue WHERE id = ?")
+                .param(issueId.toString()).query(String.class).optional()
+                .orElseThrow(() -> new ApiError(404, "MATERIAL_ISSUE_NOT_FOUND", "找不到发料单"));
+        return detail(find(requestId, null), principal.userId());
+    }
+
+    @PostMapping("/{materialRequestId}/issues")
+    @ResponseStatus(HttpStatus.CREATED)
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail issue(@PathVariable UUID materialRequestId, @RequestAttribute(PRINCIPAL) Access.Principal principal, @RequestBody JsonNode body) {
+        var input = IssueInput.read(body);
+        String id = materialRequestId.toString();
+        String actor = principal.userId();
+        String action = "CONFIRM_MATERIAL_ISSUE";
+        ledger.lock();
+        return ledger.replay(actor, action, id, input.requestId().toString(), input, Detail.class).orElseGet(() -> {
+            var order = find(id, null);
+            if (order.version() != input.version()) {
+                throw new ApiError(409, "VERSION_CONFLICT", "领料单已更新，请刷新").with("version", order.version());
+            }
+            requireIssuable(order);
+            String issueId = UUID.randomUUID().toString();
+            db.sql("INSERT INTO warehouse_material_issue(id, request_id, actor_id, occurred_at) VALUES (?, ?, ?, UTC_TIMESTAMP(6))")
+                    .params(issueId, id, actor).update();
+            var byId = new HashMap<String, Line>();
+            var remaining = new HashMap<String, BigDecimal>();
+            for (var line : lines(order)) {
+                byId.put(line.requestLineId(), line);
+                remaining.put(line.requestLineId(), new BigDecimal(line.pendingQuantity()));
+            }
+            for (int i = 0; i < input.allocations().size(); i++) {
+                var allocation = input.allocations().get(i);
+                String lineId = allocation.requestLineId();
+                var line = byId.get(lineId);
+                if (line == null) throw ApiError.field("allocations[" + i + "].requestLineId", "该明细不属于当前领料单");
+                var pending = remaining.get(lineId);
+                if (pending.compareTo(allocation.quantity()) < 0) {
+                    throw new ApiError(409, "ISSUE_EXCEEDS_PENDING", "发料数量超过该明细的待发量")
+                            .with("requestLineId", lineId).with("remainingQuantity", quantity(pending));
+                }
+                String movementId = ledger.postMaterialIssue(issueId, allocation.batchId(), allocation.locationId(),
+                        line.specification(), allocation.quantity(), actor);
+                db.sql("""
+                        INSERT INTO warehouse_material_issue_allocation(id, issue_id, request_line_id, movement_id, position)
+                        VALUES (?, ?, ?, ?, ?)
+                        """).params(UUID.randomUUID().toString(), issueId, lineId, movementId, i).update();
+                db.sql("UPDATE warehouse_material_request_line SET issued_quantity = issued_quantity + ? WHERE id = ?")
+                        .params(allocation.quantity(), lineId).update();
+                remaining.put(lineId, pending.subtract(allocation.quantity()));
+            }
+            var status = remaining.values().stream().anyMatch(value -> value.signum() > 0) ? Status.PARTIALLY_ISSUED : Status.COMPLETED;
+            db.sql("UPDATE warehouse_material_request SET status = ?, has_issued = TRUE, version = version + 1 WHERE id = ?")
+                    .params(status.name(), id).update();
+            appendEvent(id, "ISSUED", actor, null);
+            return ledger.remember(actor, action, id, input.requestId().toString(), input, detail(find(id, null), actor));
+        });
+    }
+
+    private static void requireIssuable(Request order) {
+        if (order.status() != Status.PENDING_ISSUE && order.status() != Status.PARTIALLY_ISSUED) {
+            throw new ApiError(409, "REQUEST_NOT_ISSUABLE", "此领料单没有可继续发料的余量");
+        }
+    }
+
     private static boolean maySubmit(Access.Principal principal) {
         return principal.hasRole(Access.WAREHOUSE_REQUESTER) || principal.hasRole("ADMIN");
     }
@@ -186,8 +287,8 @@ class WarehouseMaterialRequests {
                 row.getString("requested_by"), row.getString("username"), utc(row, "requested_at"));
     }
 
-    private Detail detail(Request request, String actor) {
-        var lines = db.sql("SELECT * FROM warehouse_material_request_line WHERE request_id = ? ORDER BY position")
+    private List<Line> lines(Request request) {
+        return db.sql("SELECT * FROM warehouse_material_request_line WHERE request_id = ? ORDER BY position")
                 .param(request.materialRequestId()).query((row, index) -> {
                     var requested = row.getBigDecimal("requested_quantity");
                     var issued = row.getBigDecimal("issued_quantity");
@@ -197,13 +298,36 @@ class WarehouseMaterialRequests {
                     return new Line(row.getString("id"), row.getString("specification_id"), ledger.specification(row, "specification"),
                             quantity(requested), quantity(issued), quantity(returned), quantity(issued.subtract(returned)), quantity(pending), quantity(closed));
                 }).list();
+    }
+
+    private Detail detail(Request request, String actor) {
         var history = db.sql("""
                 SELECT e.action, e.actor_id, u.username, e.reason, e.occurred_at
                 FROM warehouse_material_request_event e JOIN workshop_user u ON u.id = e.actor_id
                 WHERE e.request_id = ? ORDER BY e.id
                 """).param(request.materialRequestId()).query((row, index) -> new History(row.getString("action"), row.getString("actor_id"),
                 row.getString("username"), row.getString("reason"), utc(row, "occurred_at"))).list();
-        return new Detail(request, lines, history, List.of(), canCancel(request, actor));
+        return new Detail(request, lines(request), history, issues(request.materialRequestId()), canCancel(request, actor));
+    }
+
+    private List<Issue> issues(String requestId) {
+        var allocations = new HashMap<String, List<Allocation>>();
+        db.sql("""
+                SELECT a.*, m.batch_id, m.location_id, m.quantity, l.code
+                FROM warehouse_material_issue_allocation a JOIN warehouse_material_issue i ON i.id = a.issue_id
+                JOIN warehouse_stock_movement m ON m.id = a.movement_id JOIN warehouse_location l ON l.id = m.location_id
+                WHERE i.request_id = ? ORDER BY i.number, a.position
+                """).param(requestId).query((row, index) -> {
+                    allocations.computeIfAbsent(row.getString("issue_id"), key -> new ArrayList<>()).add(new Allocation(
+                            row.getString("id"), row.getString("request_line_id"), row.getString("movement_id"), row.getString("batch_id"),
+                            row.getString("location_id"), row.getString("code"), quantity(row.getBigDecimal("quantity").negate())));
+                    return row.getString("id");
+                }).list();
+        return db.sql("""
+                SELECT i.id, CONCAT('FL-', i.number) AS number, u.username, i.occurred_at
+                FROM warehouse_material_issue i JOIN workshop_user u ON u.id = i.actor_id WHERE i.request_id = ? ORDER BY i.number
+                """).param(requestId).query((row, index) -> new Issue(row.getString("id"), row.getString("number"),
+                row.getString("username"), utc(row, "occurred_at"), allocations.getOrDefault(row.getString("id"), List.of()))).list();
     }
 
     private void appendEvent(String id, String action, String actor, String reason) {

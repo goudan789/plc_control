@@ -34,7 +34,23 @@ export interface RegisteredMaterial {
   availableQuantity: string;
 }
 
-export type MaterialRequestStatus = 'PENDING_ISSUE' | 'CANCELLED';
+export type MaterialRequestStatus = 'PENDING_ISSUE' | 'PARTIALLY_ISSUED' | 'COMPLETED' | 'CANCELLED';
+
+export interface IssueStock {
+  batchId: string;
+  locationId: string;
+  locationCode: string;
+  locationName: string;
+  availableQuantity: string;
+  firstStockedAt: string;
+}
+
+export interface IssueAllocation {
+  requestLineId: string;
+  batchId: string;
+  locationId: string;
+  quantity: string;
+}
 
 export interface MaterialRequest {
   materialRequestId: string;
@@ -63,7 +79,9 @@ export interface MaterialRequestLine {
 export interface MaterialRequestDetail {
   request: MaterialRequest;
   lines: MaterialRequestLine[];
-  history: Array<{ action: 'SUBMITTED' | 'CANCELLED'; actorName: string; reason: string | null; occurredAt: string }>;
+  history: Array<{ action: 'SUBMITTED' | 'CANCELLED' | 'ISSUED'; actorName: string; reason: string | null; occurredAt: string }>;
+  issues: Array<{ issueId: string; number: string; actorName: string; occurredAt: string;
+    allocations: Array<IssueAllocation & { allocationId: string; movementId: string; locationCode: string }> }>;
   canCancel: boolean;
 }
 
@@ -391,10 +409,10 @@ export function fetchWarehouseReceipt(id: string, signal: AbortSignal) {
 export function fetchStockSummary(params: StockParams, signal: AbortSignal) {
   return request<WarehousePage<StockSummary>>({ url: prefix + '/stocks/summary', params, signal });
 }
-export function fetchStockDetails(params: StockParams, signal: AbortSignal) {
+export function fetchStockDetails(params: StockParams & { batchId?: string }, signal: AbortSignal) {
   return request<WarehousePage<StockDetail>>({ url: prefix + '/stocks/details', params, signal });
 }
-export function fetchStockMovements(params: PageParams & { batchId: string; locationId: string }, signal: AbortSignal) {
+export function fetchStockMovements(params: PageParams & { batchId: string; locationId: string; sourceId?: string }, signal: AbortSignal) {
   return request<WarehousePage<StockMovement>>({ url: prefix + '/stock-movements', params, signal });
 }
 
@@ -479,4 +497,16 @@ export function submitMaterialRequest(data: MaterialRequestDraft & { requestId: 
 
 export function cancelMaterialRequest(id: string, data: { version: number; reason: string; requestId: string }) {
   return request<MaterialRequestDetail>({ url: materialRequests + '/' + id + '/cancel', method: 'post', data });
+}
+
+export function fetchIssueStock(id: string, params: PageParams & { requestLineId: string }, signal: AbortSignal) {
+  return request<WarehousePage<IssueStock>>({ url: materialRequests + '/' + id + '/issue-stock', params, signal });
+}
+
+export function confirmMaterialIssue(id: string, data: { version: number; requestId: string; allocations: IssueAllocation[] }) {
+  return request<MaterialRequestDetail>({ url: materialRequests + '/' + id + '/issues', method: 'post', data });
+}
+
+export function fetchMaterialRequestByIssue(id: string, signal: AbortSignal) {
+  return request<MaterialRequestDetail>({ url: materialRequests + '/issue/' + id, signal });
 }

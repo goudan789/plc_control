@@ -2,22 +2,30 @@
 import { computed, h, onMounted, ref, watch } from 'vue';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
+import { RouterLink, useRoute } from 'vue-router';
+import { confirmMaterialIssue, fetchMaterialRequestByIssue } from '@/service/api/warehouse';
+import type { IssueAllocation } from '@/service/api/warehouse';
 import { cancelMaterialRequest, fetchMaterialRequest, fetchMaterialRequests, fetchRequestDepartments, fetchRequestStock, submitMaterialRequest } from '@/service/api/warehouse';
 import type { MaterialRequest, MaterialRequestDetail, MaterialRequestDraft, MaterialRequestStatus, RegisteredMaterial } from '@/service/api/warehouse';
 import { useAuthStore } from '@/store/modules/auth';
 import { requestIds, specificationLabel, warehouseTime } from '../warehouse-shared';
 import RequestForm from './request-form.vue';
+import IssueForm from './issue-form.vue';
 
 const auth = useAuthStore();
-const keeperOnly = auth.userInfo.roles.includes('WAREHOUSE_KEEPER') && !auth.userInfo.roles.includes('ADMIN');
-const statusLabels: Record<MaterialRequestStatus, string> = { PENDING_ISSUE: '待发料', CANCELLED: '已撤销' };
+const route = useRoute();
+const canIssue = auth.userInfo.roles.includes('WAREHOUSE_KEEPER');
+const statusLabels: Record<MaterialRequestStatus, string> = {
+  PENDING_ISSUE: '待发料', PARTIALLY_ISSUED: '部分已发', COMPLETED: '全部完成', CANCELLED: '已撤销'
+};
+const historyLabels = { SUBMITTED: '提交申请', ISSUED: '确认发料', CANCELLED: '撤销申请' } as const;
 const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({ value, label }));
 const departments = ref<string[]>([]);
 const canSubmit = ref(false);
 const departmentChoices = computed(() => departments.value.map(value => ({ label: value, value })));
 const scopeError = ref('');
 const tab = ref<'requests' | 'stock'>('requests');
-const search = ref({ keyword: '', department: null as string | null, status: keeperOnly ? 'PENDING_ISSUE' as MaterialRequestStatus : null });
+const search = ref({ keyword: '', department: null as string | null, status: null as MaterialRequestStatus | null });
 const filters = ref({ ...search.value });
 const stockKeyword = ref('');
 const appliedStockKeyword = ref('');
@@ -42,6 +50,41 @@ const cancelling = ref(false);
 const reason = ref('');
 const cancelError = ref('');
 const ids = requestIds();
+const issuing = ref<MaterialRequestDetail>();
+const issueBusy = ref(false);
+const issueError = ref('');
+
+watch(() => route.query.issue, async (id, _previous, onCleanup) => {
+  if (!canIssue || typeof id !== 'string') return;
+  const abort = new AbortController();
+  onCleanup(() => abort.abort());
+  const result = await fetchMaterialRequestByIssue(id, abort.signal);
+  if (abort.signal.aborted) return;
+  if (result.data) selectedId.value = result.data.request.materialRequestId;
+  else scopeError.value = result.error?.response?.data?.message || '读取关联发料单失败。';
+}, { immediate: true });
+
+async function postIssue(allocations: IssueAllocation[]) {
+  const order = issuing.value?.request;
+  if (!order || issueBusy.value) return;
+  const input = { version: order.version, allocations };
+  const action = 'issue-' + order.materialRequestId;
+  issueBusy.value = true;
+  issueError.value = '';
+  try {
+    const result = await confirmMaterialIssue(order.materialRequestId, { ...input, requestId: ids.for(action, input) });
+    if (result.data) {
+      ids.acknowledge(action, input);
+      detail.value = result.data;
+      issuing.value = undefined;
+      refresh.value++;
+    } else {
+      issueError.value = result.error?.response?.data?.message || '未收到发料结果，可按原内容重试。';
+    }
+  } finally {
+    issueBusy.value = false;
+  }
+}
 
 onMounted(async () => {
   const result = await fetchRequestDepartments();
@@ -257,19 +300,51 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
               </tbody>
             </NTable>
           </div>
+          <h3 v-if="detail.issues.length" class="mb-12px mt-20px text-base font-medium">发料记录</h3>
+          <NCollapse v-if="detail.issues.length" :default-expanded-names="typeof route.query.issue === 'string' ? [route.query.issue] : []">
+            <NCollapseItem v-for="issue in detail.issues" :key="issue.issueId" :name="issue.issueId"
+              :title="issue.number + ' · ' + issue.actorName + ' · ' + warehouseTime(issue.occurredAt)">
+              <div class="overflow-x-auto">
+                <NTable size="small" class="min-w-500px">
+                  <thead><tr><th>物料</th><th>批次</th><th>库位</th><th>发料量</th><th>流水号</th></tr></thead>
+                  <tbody><tr v-for="item in issue.allocations" :key="item.allocationId">
+                    <td>{{ detail.lines.find(line => line.requestLineId === item.requestLineId)?.specification.materialCode }}</td>
+                    <td>{{ item.batchId.slice(0, 8).toUpperCase() }}</td><td>{{ item.locationCode }}</td>
+                    <td>{{ item.quantity }} {{ detail.lines.find(line => line.requestLineId === item.requestLineId)?.specification.unit }}</td>
+                    <td>
+                      <RouterLink v-if="canIssue" class="text-primary" :to="{ path: '/warehouse-stocks',
+                        query: { batch: item.batchId, location: item.locationId, issue: issue.issueId } }">
+                        {{ item.movementId }}
+                      </RouterLink>
+                      <span v-else>{{ item.movementId }}</span>
+                    </td>
+                  </tr></tbody>
+                </NTable>
+              </div>
+            </NCollapseItem>
+          </NCollapse>
           <h3 class="mb-12px mt-20px text-base font-medium">操作记录</h3>
           <NTimeline>
             <NTimelineItem v-for="record in detail.history" :key="record.action + record.occurredAt"
-              :title="record.action === 'SUBMITTED' ? '提交申请' : '撤销申请'" :time="warehouseTime(record.occurredAt)"
+              :title="historyLabels[record.action]" :time="warehouseTime(record.occurredAt)"
               :content="record.actorName + (record.reason ? ' · ' + record.reason : '')" />
           </NTimeline>
           <div v-if="detail.canCancel" class="mt-16px flex justify-end">
             <NButton secondary type="error" @click="askCancel">撤销申请</NButton>
           </div>
+          <div v-if="canIssue && ['PENDING_ISSUE', 'PARTIALLY_ISSUED'].includes(detail.request.status)" class="mt-16px flex justify-end">
+            <NButton type="primary" @click="issueError = ''; issuing = detail">登记实际发料</NButton>
+          </div>
         </template>
       </NSpin>
     </NDrawerContent>
   </NDrawer>
+  <NModal :show="Boolean(issuing)" title="登记实际发料" preset="card" class="max-w-[min(710px,calc(100vw-32px))]"
+    :closable="!issueBusy" :mask-closable="!issueBusy" :close-on-esc="!issueBusy"
+    @update:show="show => { if (!show && !issueBusy) issuing = undefined; }">
+    <NAlert v-if="issueError" type="error" class="mb-12px">{{ issueError }}</NAlert>
+    <IssueForm v-if="issuing" :order="issuing" :busy="issueBusy" @confirm="postIssue" @close="issuing = undefined" />
+  </NModal>
 
   <NModal :show="Boolean(cancellation)" preset="card" title="撤销领料申请" class="max-w-[min(500px,calc(100vw-32px))]"
     :closable="!cancelling" :mask-closable="!cancelling" :close-on-esc="!cancelling"

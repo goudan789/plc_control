@@ -31,6 +31,7 @@ import static org.springframework.http.HttpMethod.PUT;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {"workshop.initial-password=integration-password", "workshop.count-reviewer-initial-password=integration-password",
+                "workshop.material-requester-initial-password=integration-password",
                 "workshop.scan.enabled=false", "spring.datasource.url=jdbc:mysql://127.0.0.1:${MYSQL_PORT:3306}/plc_control_opening_test?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true"})
 class WarehouseOpeningApiTest {
     private static final String OPENINGS = "/warehouse/opening-stocks";
@@ -46,6 +47,7 @@ class WarehouseOpeningApiTest {
     @BeforeEach
     void startWithAnEmptyLedger() {
         assertThat(db.sql("SELECT DATABASE()").query(String.class).single()).isEqualTo("plc_control_opening_test");
+        db.sql("DELETE FROM warehouse_material_issue_allocation").update();
         db.sql("DELETE FROM warehouse_count_adjustment").update();
         db.sql("DELETE FROM warehouse_stock_movement").update();
         var session = api(POST, "/auth/login", null, Map.of("username", "keeper", "password", "integration-password"), 200);
@@ -193,6 +195,106 @@ class WarehouseOpeningApiTest {
             }
         }
         throw new AssertionError("Opening confirmation did not reach the held warehouse lock");
+    }
+
+    @Test
+    void warehouseIssuePostsActualAllocationsAndClosesOpeningStock() {
+        String firstBin = location();
+        String secondBin = location();
+        String code = "ISSUE-" + UUID.randomUUID();
+        var first = issueStock(firstBin, code, "5");
+        var second = issueStock(secondBin, code, "5");
+        var unrelated = issueStock(secondBin, code + "-OTHER", "5");
+        var press = login("press1");
+        String request = requestMaterial(press, first, "10");
+        var detail = api(GET, request, press, null, 200);
+        String line = detail.at("/lines/0/requestLineId").asText();
+        String candidates = request + "/issue-stock?requestLineId=" + line;
+        assertThat(api(GET, candidates, keeper, null, 200).path("items").findValuesAsText("batchId"))
+                .containsExactly(first.at("/opening/batchId").asText(), second.at("/opening/batchId").asText());
+        var wrong = Map.of("version", 1, "requestId", UUID.randomUUID(), "allocations",
+                List.of(allocate(line, first, firstBin, "3"), allocate(line, unrelated, secondBin, "1")));
+        assertThat(api(POST, request + "/issues", keeper, wrong, 409).path("code").asText()).isEqualTo("ISSUE_SPECIFICATION_MISMATCH");
+        var shortage = Map.of("version", 1, "requestId", UUID.randomUUID(), "allocations",
+                List.of(allocate(line, first, firstBin, "3"), allocate(line, second, secondBin, "6")));
+        assertThat(api(POST, request + "/issues", keeper, shortage, 409).path("code").asText()).isEqualTo("ISSUE_INSUFFICIENT_STOCK");
+        var body = Map.of("version", 1, "requestId", UUID.randomUUID(), "allocations",
+                List.of(allocate(line, first, firstBin, "3"), allocate(line, second, secondBin, "5")));
+        var count = api(POST, "/warehouse/counts", keeper, Map.of("locationId", secondBin, "requestId", UUID.randomUUID()), 201);
+        assertThat(api(POST, request + "/issues", keeper, body, 409).path("code").asText()).isEqualTo("LOCATION_FROZEN");
+        assertThat(api(GET, candidates, keeper, null, 200).path("total").asInt()).isOne();
+        assertThat(api(GET, request, press, null, 200).path("issues").size()).isZero();
+        assertThat(api(GET, OPENINGS, keeper, null, 200).path("acceptingOpeningStock").asBoolean()).isTrue();
+        api(POST, "/warehouse/counts/" + count.at("/count/countId").asText() + "/cancel", keeper,
+                Map.of("version", 1, "requestId", UUID.randomUUID(), "reason", "完成冻结验收"), 200);
+        api(POST, request + "/issues", press, body, 403);
+        var posted = api(POST, request + "/issues", keeper, body, 201);
+        assertThat(posted.at("/request/status").asText()).isEqualTo("PARTIALLY_ISSUED");
+        assertThat(posted.at("/lines/0/issuedQuantity").asText()).isEqualTo("8.000");
+        assertThat(posted.at("/lines/0/pendingQuantity").asText()).isEqualTo("2.000");
+        assertThat(posted.at("/issues/0/allocations").size()).isEqualTo(2);
+        assertThat(api(POST, request + "/issues", keeper, body, 201)).isEqualTo(posted);
+        assertThat(api(GET, OPENINGS, keeper, null, 200).path("acceptingOpeningStock").asBoolean()).isFalse();
+        api(POST, request + "/cancel", press, Map.of("version", 2, "requestId", UUID.randomUUID(), "reason", "测试撤单"), 409);
+        var completed = api(POST, request + "/issues", keeper, Map.of("version", 2, "requestId", UUID.randomUUID(),
+                "allocations", List.of(allocate(line, first, firstBin, "2"))), 201);
+        assertThat(completed.at("/request/status").asText()).isEqualTo("COMPLETED");
+        var movements = api(GET, "/warehouse/stock-movements?sourceType=MATERIAL_ISSUE&materialCode=" + code, keeper, null, 200);
+        assertThat(movements.path("total").asInt()).isEqualTo(3);
+    }
+
+    @Test
+    void warehouseIssueConcurrentOrdersCannotBothSpendTheSameTenTonnes() throws Exception {
+        String bin = location();
+        String code = "COMPETE-" + UUID.randomUUID();
+        var opening = issueStock(bin, code, "10");
+        var press = login("press1");
+        var paths = List.of(requestMaterial(press, opening, "7"), requestMaterial(press, opening, "7"));
+        var ids = paths.stream().map(path -> api(GET, path, press, null, 200).at("/lines/0/requestLineId").asText()).toList();
+        var gate = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(() -> {
+                gate.await(10, TimeUnit.SECONDS);
+                return exchange(POST, paths.get(0) + "/issues", keeper, issueCommand(ids.get(0), opening, bin, "7"));
+            });
+            var second = workers.submit(() -> {
+                gate.await(10, TimeUnit.SECONDS);
+                return exchange(POST, paths.get(1) + "/issues", keeper, issueCommand(ids.get(1), opening, bin, "7"));
+            });
+            var results = List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS));
+            assertThat(results.stream().map(result -> result.getStatusCode().value())).containsExactlyInAnyOrder(201, 409);
+            int loser = results.get(0).getStatusCode().value() == 409 ? 0 : 1;
+            assertThat(results.get(loser).getBody().path("remainingQuantity").asText()).isEqualTo("3.000");
+            var retry = api(POST, paths.get(loser) + "/issues", keeper, issueCommand(ids.get(loser), opening, bin, "3"), 201);
+            assertThat(retry.at("/lines/0/pendingQuantity").asText()).isEqualTo("4.000");
+            var stock = api(GET, "/warehouse/stocks/summary?materialCode=" + code, keeper, null, 200);
+            assertThat(stock.at("/items/0/availableQuantity").asText()).isEqualTo("0.000");
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private Map<String, Object> issueCommand(String line, JsonNode opening, String bin, String quantity) {
+        return Map.of("version", 1, "requestId", UUID.randomUUID(), "allocations", List.of(allocate(line, opening, bin, quantity)));
+    }
+
+    private JsonNode issueStock(String bin, String code, String quantity) {
+        var draft = api(POST, OPENINGS, keeper, Map.of("locationId", bin, "sourceNote", "发料验收期初",
+                "specification", Map.of("materialCode", code, "materialName", "发料钢卷", "unit", "T"),
+                "quantity", quantity, "requestId", UUID.randomUUID()), 201);
+        return api(POST, openingPath(draft) + "/confirm", keeper, action(1), 200);
+    }
+
+    private String requestMaterial(String requester, JsonNode opening, String quantity) {
+        var order = api(POST, "/warehouse/material-requests", requester, Map.of("department", "冲压车间", "purpose", "发料验收",
+                "requestId", UUID.randomUUID(), "lines", List.of(Map.of("specificationId", opening.at("/opening/batchId").asText(),
+                        "quantity", quantity))), 201);
+        return "/warehouse/material-requests/" + order.at("/request/materialRequestId").asText();
+    }
+
+    private Map<String, String> allocate(String line, JsonNode opening, String bin, String amount) {
+        return Map.of("requestLineId", line, "batchId", opening.at("/opening/batchId").asText(), "locationId", bin, "quantity", amount);
     }
 
     private void assertClosed(String draft, String bin) {

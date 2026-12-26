@@ -216,6 +216,42 @@ class WarehouseLedger {
         db.sql("INSERT INTO warehouse_count_adjustment(movement_id, reason) VALUES (?, ?)").params(movementId, reason).update();
     }
 
+    record IssueStock(String batchId, String locationId, String locationCode, String locationName,
+                      String availableQuantity, String firstStockedAt) {}
+
+    Page<IssueStock> issueStock(MaterialSpecification spec, int page, int size) {
+        String rows = """
+                FROM warehouse_batch b JOIN warehouse_stock_movement m ON m.batch_id = b.id
+                JOIN warehouse_location l ON l.id = m.location_id
+                WHERE b.specification = CAST(:spec AS JSON) AND NOT l.frozen
+                GROUP BY b.id, l.id, l.code, l.name HAVING SUM(m.quantity) > 0
+                """;
+        String specJson = specificationJson(spec);
+        long total = db.sql("SELECT COUNT(*) FROM (SELECT b.id " + rows + ") candidates").param("spec", specJson).query(Long.class).single();
+        var items = paginate(db.sql("""
+                SELECT b.id AS batch_id, l.id AS location_id, l.code, l.name, SUM(m.quantity) AS available,
+                    (SELECT MIN(first_stock.occurred_at) FROM warehouse_stock_movement first_stock
+                     WHERE first_stock.batch_id = b.id) AS first_stocked_at
+                """ + rows + " ORDER BY first_stocked_at, b.id, l.code").param("spec", specJson), page, size)
+                .query((row, index) -> new IssueStock(row.getString("batch_id"), row.getString("location_id"), row.getString("code"),
+                        row.getString("name"), quantity(row.getBigDecimal("available")), utc(row, "first_stocked_at"))).list();
+        return new Page<>(items, page, size, total);
+    }
+
+    String postMaterialIssue(String issueId, UUID batchId, String locationId, MaterialSpecification specification, BigDecimal amount, String actor) {
+        requireOpenLocation(locationId);
+        var actual = registeredSpecification(batchId).orElseThrow(() -> new ApiError(404, "BATCH_NOT_FOUND", "找不到库存批次"));
+        if (!actual.identity().equals(specification.identity())) {
+            throw new ApiError(409, "ISSUE_SPECIFICATION_MISMATCH", "所选批次与领料规格或单位不符").with("batchId", batchId);
+        }
+        var current = balance(batchId.toString(), locationId);
+        if (current.compareTo(amount) < 0) {
+            throw new ApiError(409, "ISSUE_INSUFFICIENT_STOCK", "所选库位的批次可发量不足")
+                    .with("remainingQuantity", quantity(current)).with("batchId", batchId).with("locationId", locationId);
+        }
+        return appendMovement(MATERIAL_ISSUE, issueId, batchId.toString(), locationId, amount.negate(), current.subtract(amount), actor);
+    }
+
     private BigDecimal balance(String batchId, String locationId) {
         return db.sql("""
                 SELECT COALESCE(SUM(quantity), 0) FROM warehouse_stock_movement WHERE batch_id = ? AND location_id = ?
