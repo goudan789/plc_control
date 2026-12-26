@@ -80,11 +80,27 @@ export interface MaterialRequestLine {
 export interface MaterialRequestDetail {
   request: MaterialRequest;
   lines: MaterialRequestLine[];
-  history: Array<{ action: 'SUBMITTED' | 'CANCELLED' | 'ISSUED' | 'STOP_REQUESTED' | 'STOP_APPROVED' | 'STOP_REJECTED';
+  history: Array<{ action: 'SUBMITTED' | 'CANCELLED' | 'ISSUED' | 'STOP_REQUESTED' | 'STOP_APPROVED' | 'STOP_REJECTED' | 'RETURNED';
     actorName: string; reason: string | null; occurredAt: string }>;
-  issues: Array<{ issueId: string; number: string; actorName: string; occurredAt: string;
-    allocations: Array<IssueAllocation & { allocationId: string; movementId: string; locationCode: string }> }>;
+  issues: PostedMaterialIssue[];
   canCancel: boolean;
+}
+
+export interface PostedMaterialIssue {
+  issueId: string;
+  number: string;
+  actorName: string;
+  occurredAt: string;
+  allocations: Array<IssueAllocation & { allocationId: string; movementId: string; locationCode: string;
+    returnedQuantity: string; returnableQuantity: string }>;
+  returns: Array<{ returnId: string; number: string; actorName: string; occurredAt: string; reason: string;
+    lines: Array<MaterialReturnInput & { returnLineId: string; originalMovementId: string; movementId: string;
+      batchId: string; locationId: string; locationCode: string; unit: string }> }>;
+}
+
+export interface MaterialReturnInput {
+  issueAllocationId: string;
+  quantity: string;
 }
 
 export interface MaterialRequestDraft {
@@ -519,4 +535,12 @@ export function confirmMaterialIssue(id: string, data: { version: number; reques
 
 export function fetchMaterialRequestByIssue(id: string, signal: AbortSignal) {
   return request<MaterialRequestDetail>({ url: materialRequests + '/issue/' + id, signal });
+}
+
+export function fetchMaterialRequestByReturn(id: string, signal: AbortSignal) {
+  return request<MaterialRequestDetail>({ url: materialRequests + '/return/' + id, signal });
+}
+
+export function registerMaterialReturn(issueId: string, data: { version: number; requestId: string; reason: string; lines: MaterialReturnInput[] }) {
+  return request<MaterialRequestDetail>({ url: prefix + '/issues/' + issueId + '/returns', method: 'post', data });
 }

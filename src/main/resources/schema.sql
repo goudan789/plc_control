@@ -418,6 +418,30 @@ CREATE TABLE IF NOT EXISTS warehouse_material_issue_allocation (
     FOREIGN KEY (movement_id) REFERENCES warehouse_stock_movement(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS warehouse_material_return (
+    id CHAR(36) PRIMARY KEY,
+    number BIGINT AUTO_INCREMENT NOT NULL UNIQUE,
+    issue_id CHAR(36) NOT NULL,
+    reason VARCHAR(500) NOT NULL,
+    actor_id CHAR(36) NOT NULL,
+    occurred_at DATETIME(6) NOT NULL,
+    INDEX (issue_id, number),
+    FOREIGN KEY (issue_id) REFERENCES warehouse_material_issue(id),
+    FOREIGN KEY (actor_id) REFERENCES workshop_user(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS warehouse_material_return_line (
+    id CHAR(36) PRIMARY KEY,
+    return_id CHAR(36) NOT NULL,
+    issue_allocation_id CHAR(36) NOT NULL,
+    movement_id CHAR(36) NOT NULL UNIQUE,
+    position INT NOT NULL,
+    UNIQUE (return_id, position),
+    FOREIGN KEY (return_id) REFERENCES warehouse_material_return(id),
+    FOREIGN KEY (issue_allocation_id) REFERENCES warehouse_material_issue_allocation(id),
+    FOREIGN KEY (movement_id) REFERENCES warehouse_stock_movement(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS warehouse_action (
     actor_id CHAR(36) NOT NULL,
     action VARCHAR(32) NOT NULL,

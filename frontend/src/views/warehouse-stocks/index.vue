@@ -25,7 +25,7 @@ const summaries = ref<StockSummary[]>([]);
 const details = ref<StockDetail[]>([]);
 const selected = ref<StockDetail>();
 const route = useRoute();
-const traceIssue = ref<string>();
+const traceSource = ref<string>();
 const traceMovement = ref<string>();
 const movements = ref<StockMovement[]>([]);
 const movementPage = ref(1);
@@ -59,21 +59,22 @@ function switchTab(value: 'summary' | 'details') {
   page.value = 1;
 }
 
-function openMovement(row: StockDetail, issue?: string, movement?: string) {
+function openMovement(row: StockDetail, sourceId?: string, movement?: string) {
   movementPage.value = 1;
-  traceIssue.value = issue;
+  traceSource.value = sourceId;
   traceMovement.value = movement;
   selected.value = row;
 }
 
-watch(() => route.query, async ({ batch, location, issue, movement }, _previous, onCleanup) => {
-  if (typeof batch !== 'string' || typeof location !== 'string' || typeof issue !== 'string') return;
+watch(() => route.query, async ({ batch, location, issue, materialReturn, movement }, _previous, onCleanup) => {
+  const source = typeof materialReturn === 'string' ? materialReturn : issue;
+  if (typeof batch !== 'string' || typeof location !== 'string' || typeof source !== 'string') return;
   const abort = new AbortController();
   onCleanup(() => abort.abort());
   const result = await fetchStockDetails({ batchId: batch, locationId: location, page: 1, size: 1 }, abort.signal);
   if (abort.signal.aborted) return;
-  if (result.data?.items[0]) openMovement(result.data.items[0], issue, typeof movement === 'string' ? movement : undefined);
-  else error.value = '找不到发料流水关联的库存批次。';
+  if (result.data?.items[0]) openMovement(result.data.items[0], source, typeof movement === 'string' ? movement : undefined);
+  else error.value = '找不到库存流水关联的批次。';
 }, { immediate: true });
 
 function showTransfer(id: string) {
@@ -167,7 +168,7 @@ watch([tab, page, filters, specification, refresh], async ([currentTab, currentP
   busy.value = false;
 }, { immediate: true });
 
-watch([selected, movementPage, traceIssue, traceMovement], async ([locationStock, currentPage, issue, movement], _prev, onCleanup) => {
+watch([selected, movementPage, traceSource, traceMovement], async ([locationStock, currentPage, source, movement], _prev, onCleanup) => {
   if (!locationStock) return;
   const controller = new AbortController();
   onCleanup(() => controller.abort());
@@ -175,7 +176,7 @@ watch([selected, movementPage, traceIssue, traceMovement], async ([locationStock
   movementError.value = '';
   movementLoading.value = true;
   const result = await fetchStockMovements({
-    batchId: locationStock.batchId, locationId: locationStock.locationId, sourceId: issue, page: currentPage, size: movement ? 100 : size
+    batchId: locationStock.batchId, locationId: locationStock.locationId, sourceId: source, page: currentPage, size: movement ? 100 : size
   }, controller.signal);
   if (controller.signal.aborted) return;
   movements.value = result.data?.items.filter(item => !movement || item.movementId === movement) ?? [];

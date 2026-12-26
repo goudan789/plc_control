@@ -47,6 +47,8 @@ class WarehouseOpeningApiTest {
     @BeforeEach
     void startWithAnEmptyLedger() {
         assertThat(db.sql("SELECT DATABASE()").query(String.class).single()).isEqualTo("plc_control_opening_test");
+        db.sql("DELETE FROM warehouse_material_return_line").update();
+        db.sql("DELETE FROM warehouse_material_return").update();
         db.sql("DELETE FROM warehouse_material_issue_allocation").update();
         db.sql("DELETE FROM warehouse_count_adjustment").update();
         db.sql("DELETE FROM warehouse_stock_movement").update();
@@ -390,6 +392,103 @@ class WarehouseOpeningApiTest {
         } finally {
             workers.shutdownNow();
         }
+    }
+
+    @Test
+    void warehouseReturnCreditsTheOriginalAllocationWithoutReopeningTheRequest() {
+        var flow = partiallyIssued();
+        var completed = api(POST, flow.path() + "/issues", keeper, remainingIssue(flow, 2), 201);
+        var originalIssue = completed.at("/issues/0");
+        var originalAllocation = originalIssue.at("/allocations/0");
+        String issueId = originalIssue.path("issueId").asText();
+        String path = "/warehouse/issues/" + issueId + "/returns";
+        var command = returnCommand(3, originalAllocation.path("allocationId").asText(), "2");
+        api(POST, path, flow.requester(), command, 403);
+        var returned = api(POST, path, keeper, command, 201);
+        assertThat(returned.at("/request/status").asText()).isEqualTo("COMPLETED");
+        assertThat(returned.at("/lines/0/issuedQuantity").asText()).isEqualTo("10.000");
+        assertThat(returned.at("/lines/0/returnedQuantity").asText()).isEqualTo("2.000");
+        assertThat(returned.at("/lines/0/netIssuedQuantity").asText()).isEqualTo("8.000");
+        assertThat(returned.at("/lines/0/pendingQuantity").asText()).isEqualTo("0.000");
+        assertThat(returned.at("/issues/0/allocations/0/returnedQuantity").asText()).isEqualTo("2.000");
+        assertThat(returned.at("/issues/0/allocations/0/returnableQuantity").asText()).isEqualTo("6.000");
+        var returnRecord = returned.at("/issues/0/returns/0");
+        var line = returnRecord.at("/lines/0");
+        assertThat(line.path("issueAllocationId")).isEqualTo(originalAllocation.path("allocationId"));
+        assertThat(line.path("batchId")).isEqualTo(originalAllocation.path("batchId"));
+        assertThat(line.path("locationId")).isEqualTo(originalAllocation.path("locationId"));
+        assertThat(line.path("quantity").asText()).isEqualTo("2.000");
+        assertThat(api(POST, path, keeper, command, 201)).isEqualTo(returned);
+        var ledger = api(GET, "/warehouse/stock-movements?sourceType=MATERIAL_RETURN&sourceId=" + returnRecord.path("returnId").asText(), keeper, null, 200);
+        assertThat(ledger.path("total").asInt()).isOne();
+        assertThat(ledger.at("/items/0/movementId")).isEqualTo(line.path("movementId"));
+        assertThat(ledger.at("/items/0/sourceNote").asText()).isEqualTo("发料验收期初");
+        assertThat(ledger.at("/items/0/balanceAfter").asText()).isEqualTo("2.000");
+        assertThat(api(GET, flow.path(), flow.requester(), null, 200)).isEqualTo(returned);
+    }
+
+    @Test
+    void warehouseReturnsRespectFrozenBinsAndCumulativeAllocationLimits() {
+        var flow = partiallyIssued();
+        var initial = api(GET, flow.path(), flow.requester(), null, 200);
+        String allocation = initial.at("/issues/0/allocations/0/allocationId").asText();
+        String path = "/warehouse/issues/" + initial.at("/issues/0/issueId").asText() + "/returns";
+        api(POST, path, keeper, returnCommand(2, allocation, "2"), 201);
+        var count = api(POST, "/warehouse/counts", keeper, Map.of("locationId", flow.bin(), "requestId", UUID.randomUUID()), 201);
+        var second = returnCommand(3, allocation, "1");
+        assertThat(api(POST, path, keeper, second, 409).path("code").asText()).isEqualTo("LOCATION_FROZEN");
+        api(POST, "/warehouse/counts/" + count.at("/count/countId").asText() + "/cancel", keeper,
+                Map.of("version", 1, "reason", "验收解冻", "requestId", UUID.randomUUID()), 200);
+        var returned = api(POST, path, keeper, second, 201);
+        assertThat(returned.at("/request/status").asText()).isEqualTo("PARTIALLY_ISSUED");
+        assertThat(returned.at("/lines/0/pendingQuantity").asText()).isEqualTo("2.000");
+        assertThat(returned.at("/lines/0/returnedQuantity").asText()).isEqualTo("3.000");
+        var excess = api(POST, path, keeper, returnCommand(4, allocation, "6"), 409);
+        assertThat(excess.path("code").asText()).isEqualTo("RETURN_EXCEEDS_ISSUED");
+        assertThat(excess.path("remainingQuantity").asText()).isEqualTo("5.000");
+        var invalid = Map.of("version", 4, "requestId", UUID.randomUUID(), "reason", "第二行分配不存在",
+                "lines", List.of(Map.of("issueAllocationId", allocation, "quantity", "1"),
+                        Map.of("issueAllocationId", UUID.randomUUID(), "quantity", "1")));
+        api(POST, path, keeper, invalid, 400);
+        assertThat(api(GET, flow.path(), flow.requester(), null, 200)).isEqualTo(returned);
+        assertThat(api(GET, "/warehouse/stocks/details?materialCode=" + flow.code() + "&locationId=" + flow.bin(), keeper, null, 200)
+                .at("/items/0/onHandQuantity").asText()).isEqualTo("5.000");
+    }
+
+    @Test
+    void warehouseReturnSerializesReturnsFromTwoAccounts() throws Exception {
+        var flow = partiallyIssued();
+        var original = api(GET, flow.path(), flow.requester(), null, 200);
+        String allocation = original.at("/issues/0/allocations/0/allocationId").asText();
+        String path = "/warehouse/issues/" + original.at("/issues/0/issueId").asText() + "/returns";
+        String admin = login("admin");
+        var gate = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(() -> {
+                gate.await(10, TimeUnit.SECONDS);
+                return exchange(POST, path, keeper, returnCommand(2, allocation, "5"));
+            });
+            var second = workers.submit(() -> {
+                gate.await(10, TimeUnit.SECONDS);
+                return exchange(POST, path, admin, returnCommand(2, allocation, "5"));
+            });
+            assertThat(List.of(first.get(15, TimeUnit.SECONDS).getStatusCode().value(),
+                    second.get(15, TimeUnit.SECONDS).getStatusCode().value())).containsExactlyInAnyOrder(201, 409);
+            assertThat(api(POST, path, admin, returnCommand(3, allocation, "5"), 409).path("remainingQuantity").asText()).isEqualTo("3.000");
+            var last = api(POST, path, admin, returnCommand(3, allocation, "3"), 201);
+            assertThat(last.at("/lines/0/returnedQuantity").asText()).isEqualTo("8.000");
+            assertThat(last.at("/lines/0/netIssuedQuantity").asText()).isEqualTo("0.000");
+            assertThat(last.at("/lines/0/pendingQuantity").asText()).isEqualTo("2.000");
+            assertThat(last.at("/issues/0/returns").size()).isEqualTo(2);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private Map<String, Object> returnCommand(int version, String allocationId, String quantity) {
+        return Map.of("version", version, "requestId", UUID.randomUUID(), "reason", "现场实物已退回",
+                "lines", List.of(Map.of("issueAllocationId", allocationId, "quantity", quantity)));
     }
 
     private record PartialIssue(String path, String line, JsonNode opening, String bin, String code, String requester) {}

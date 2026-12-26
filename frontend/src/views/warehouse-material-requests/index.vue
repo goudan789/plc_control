@@ -3,14 +3,16 @@ import { computed, h, onMounted, ref, watch } from 'vue';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { RouterLink, useRoute } from 'vue-router';
-import { confirmMaterialIssue, fetchMaterialRequestByIssue, reviewMaterialStop, stopMaterialRequest } from '@/service/api/warehouse';
-import type { IssueAllocation } from '@/service/api/warehouse';
+import { confirmMaterialIssue, fetchMaterialRequestByIssue, fetchMaterialRequestByReturn, registerMaterialReturn,
+  reviewMaterialStop, stopMaterialRequest } from '@/service/api/warehouse';
+import type { IssueAllocation, MaterialReturnInput, PostedMaterialIssue } from '@/service/api/warehouse';
 import { cancelMaterialRequest, fetchMaterialRequest, fetchMaterialRequests, fetchRequestDepartments, fetchRequestStock, submitMaterialRequest } from '@/service/api/warehouse';
 import type { MaterialRequest, MaterialRequestDetail, MaterialRequestDraft, MaterialRequestStatus, RegisteredMaterial } from '@/service/api/warehouse';
 import { useAuthStore } from '@/store/modules/auth';
 import { requestIds, specificationLabel, warehouseTime } from '../warehouse-shared';
 import RequestForm from './request-form.vue';
 import IssueForm from './issue-form.vue';
+import ReturnForm from './return-form.vue';
 
 const auth = useAuthStore();
 const route = useRoute();
@@ -21,7 +23,7 @@ const statusLabels: Record<MaterialRequestStatus, string> = {
 };
 const historyLabels = {
   SUBMITTED: '提交申请', ISSUED: '确认发料', CANCELLED: '撤销申请',
-  STOP_REQUESTED: '申请停止待发', STOP_APPROVED: '确认结清余量', STOP_REJECTED: '驳回停止申请'
+  STOP_REQUESTED: '申请停止待发', STOP_APPROVED: '确认结清余量', STOP_REJECTED: '驳回停止申请', RETURNED: '登记退料'
 } as const;
 const reasonActions = {
   cancel: { title: '撤销领料申请', label: '撤销原因', button: '确认撤单', type: 'error' },
@@ -65,6 +67,11 @@ const ids = requestIds();
 const issuing = ref<MaterialRequestDetail>();
 const issueBusy = ref(false);
 const issueError = ref('');
+const returning = ref<{ order: MaterialRequestDetail; issue: PostedMaterialIssue }>();
+const returnBusy = ref(false);
+const returnError = ref('');
+const drawerBusy = computed(() => reasonBusy.value || issueBusy.value || returnBusy.value);
+const expandedIssues = ref<string[]>([]);
 
 async function refreshSelectedDetail(id: string) {
   const result = await fetchMaterialRequest(id, new AbortController().signal);
@@ -73,15 +80,65 @@ async function refreshSelectedDetail(id: string) {
   return result.data;
 }
 
-watch(() => route.query.issue, async (id, _previous, onCleanup) => {
+watch([() => route.query.issue, () => route.query.materialReturn], async ([issueId, returnId], _previous, onCleanup) => {
+  const id = typeof returnId === 'string' ? returnId : issueId;
   if (!canIssue || typeof id !== 'string') return;
   const abort = new AbortController();
   onCleanup(() => abort.abort());
-  const result = await fetchMaterialRequestByIssue(id, abort.signal);
+  const result = typeof returnId === 'string'
+    ? await fetchMaterialRequestByReturn(id, abort.signal)
+    : await fetchMaterialRequestByIssue(id, abort.signal);
   if (abort.signal.aborted) return;
   if (result.data) selectedId.value = result.data.request.materialRequestId;
-  else scopeError.value = result.error?.response?.data?.message || '读取关联发料单失败。';
+  else scopeError.value = result.error?.response?.data?.message || '读取库存流水关联的单据失败。';
 }, { immediate: true });
+
+watch([detail, () => route.query.issue, () => route.query.materialReturn], ([current, issueId, returnId]) => {
+  const linked = current?.issues.find(issue => issue.issueId === issueId || issue.returns.some(item => item.returnId === returnId));
+  if (linked && !expandedIssues.value.includes(linked.issueId)) expandedIssues.value = [linked.issueId];
+});
+
+function openReturn(issue: PostedMaterialIssue) {
+  if (!detail.value) return;
+  returnError.value = '';
+  detailError.value = '';
+  returning.value = { order: detail.value, issue };
+}
+
+async function postReturn(draft: { reason: string; lines: MaterialReturnInput[] }) {
+  const current = returning.value;
+  if (!current || returnBusy.value) return;
+  const { materialRequestId: id, version } = current.order.request;
+  if (selectedId.value !== id) return;
+  const input = { ...draft, version };
+  const action = 'return-' + current.issue.issueId;
+  returnBusy.value = true;
+  returnError.value = '';
+  try {
+    const result = await registerMaterialReturn(current.issue.issueId, { ...input, requestId: ids.for(action, input) });
+    if (result.data) {
+      ids.acknowledge(action, input);
+      returning.value = undefined;
+      if (selectedId.value === id) detail.value = result.data;
+      refresh.value++;
+      await refreshSelectedDetail(id);
+      return;
+    }
+    const failure = result.error?.response?.data;
+    returnError.value = failure?.message || '未收到退料结果，可按原内容重试。';
+    if (failure?.remainingQuantity != null) returnError.value += '。该分配当前可退 ' + failure.remainingQuantity;
+    if (failure?.code === 'VERSION_CONFLICT' || failure?.code === 'RETURN_EXCEEDS_ISSUED') {
+      const latest = await refreshSelectedDetail(id);
+      const latestIssue = latest?.issues.find(issue => issue.issueId === current.issue.issueId);
+      if (latest && latestIssue) {
+        refresh.value++;
+        returning.value = { order: latest, issue: latestIssue };
+      }
+    }
+  } finally {
+    returnBusy.value = false;
+  }
+}
 
 async function postIssue(allocations: IssueAllocation[]) {
   const order = issuing.value?.request;
@@ -169,6 +226,7 @@ watch([tab, page, filters, appliedStockKeyword, refresh], async ([mode, currentP
 
 watch(selectedId, async (id, _previous, onCleanup) => {
   if (!id) return;
+  expandedIssues.value = [];
   const controller = new AbortController();
   onCleanup(() => controller.abort());
   detail.value = undefined;
@@ -329,9 +387,9 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
       @submit="submit" @close="creating = false" />
   </NModal>
 
-  <NDrawer :show="Boolean(selectedId)" width="min(850px, 100vw)" :mask-closable="!reasonBusy && !issueBusy" :close-on-esc="!reasonBusy && !issueBusy"
-    @update:show="show => { if (!show && !reasonBusy && !issueBusy) { selectedId = undefined; reasonAction = undefined; } }">
-    <NDrawerContent title="领料单详情" :closable="!reasonBusy && !issueBusy">
+  <NDrawer :show="Boolean(selectedId)" width="min(900px, 100vw)" :mask-closable="!drawerBusy" :close-on-esc="!drawerBusy"
+    @update:show="show => { if (!show && !drawerBusy) { selectedId = undefined; reasonAction = undefined; returning = undefined; } }">
+    <NDrawerContent title="领料单详情" :closable="!drawerBusy">
       <NAlert v-if="detailError" type="error">{{ detailError }}</NAlert>
       <NSpin :show="detailLoading">
         <template v-if="detail">
@@ -348,30 +406,32 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
             停止申请待仓管处理，剩余物料已暂停发放。
           </NAlert>
           <div class="overflow-x-auto">
-            <NTable size="small" class="min-w-580px">
-              <thead><tr><th>物料</th><th>规格</th><th>单位</th><th>申请量</th><th>已发量</th><th>待发量</th><th>结清量</th></tr></thead>
+            <NTable size="small" class="min-w-700px">
+              <thead><tr><th>物料</th><th>规格</th><th>单位</th><th>申请量</th><th>已发量</th><th>已退量</th><th>净领用</th><th>待发量</th><th>结清量</th></tr></thead>
               <tbody>
                 <tr v-for="line in detail.lines" :key="line.requestLineId">
                   <td>{{ line.specification.materialCode }} · {{ line.specification.materialName }}</td>
                   <td>{{ specificationLabel(line.specification) }}</td>
                   <td>{{ line.specification.unit }}</td><td>{{ line.requestedQuantity }}</td>
-                  <td>{{ line.issuedQuantity }}</td><td>{{ line.pendingQuantity }}</td><td>{{ line.closedQuantity }}</td>
+                  <td>{{ line.issuedQuantity }}</td><td>{{ line.returnedQuantity }}</td><td>{{ line.netIssuedQuantity }}</td>
+                  <td>{{ line.pendingQuantity }}</td><td>{{ line.closedQuantity }}</td>
                 </tr>
               </tbody>
             </NTable>
           </div>
           <h3 v-if="detail.issues.length" class="mb-12px mt-20px text-base font-medium">发料记录</h3>
-          <NCollapse v-if="detail.issues.length" :default-expanded-names="typeof route.query.issue === 'string' ? [route.query.issue] : []">
+          <NCollapse v-if="detail.issues.length" v-model:expanded-names="expandedIssues">
             <NCollapseItem v-for="issue in detail.issues" :key="issue.issueId" :name="issue.issueId"
               :title="issue.number + ' · ' + issue.actorName + ' · ' + warehouseTime(issue.occurredAt)">
               <div class="overflow-x-auto">
                 <NTable size="small" class="min-w-500px">
-                  <thead><tr><th>物料</th><th>批次</th><th>库位</th><th>发料量</th><th>流水号</th></tr></thead>
+                  <thead><tr><th>物料</th><th>批次</th><th>库位</th><th>发料量</th><th>已退量</th><th>流水号</th></tr></thead>
                   <tbody><tr v-for="item in issue.allocations" :key="item.allocationId"
                     :class="{ 'font-semibold': route.query.movement === item.movementId }">
                     <td>{{ detail.lines.find(line => line.requestLineId === item.requestLineId)?.specification.materialCode }}</td>
                     <td>{{ item.batchId.slice(0, 8).toUpperCase() }}</td><td>{{ item.locationCode }}</td>
                     <td>{{ item.quantity }} {{ detail.lines.find(line => line.requestLineId === item.requestLineId)?.specification.unit }}</td>
+                    <td>{{ item.returnedQuantity }}</td>
                     <td>
                       <RouterLink v-if="canIssue" class="text-primary" :to="{ path: '/warehouse-stocks',
                         query: { batch: item.batchId, location: item.locationId, issue: issue.issueId, movement: item.movementId } }">
@@ -382,6 +442,30 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
                   </tr></tbody>
                 </NTable>
               </div>
+              <div v-if="canIssue && issue.allocations.some(item => Number(item.returnableQuantity) > 0)" class="mt-12px flex justify-end">
+                <NButton secondary type="primary" @click="openReturn(issue)">登记退料</NButton>
+              </div>
+              <section v-for="record in issue.returns" :key="record.returnId" class="mt-12px rounded-4px border border-solid border-[#e8eaf0] p-12px">
+                <div class="text-sm font-medium">{{ record.number }} · {{ record.actorName }} · {{ warehouseTime(record.occurredAt) }}</div>
+                <p class="my-8px text-sm">{{ record.reason }}</p>
+                <div class="overflow-x-auto">
+                  <NTable size="small" class="min-w-480px">
+                    <thead><tr><th>原批次</th><th>原库位</th><th>退料量</th><th>退料流水号</th></tr></thead>
+                    <tbody><tr v-for="line in record.lines" :key="line.returnLineId"
+                      :class="{ 'font-semibold': route.query.movement === line.movementId }">
+                      <td>{{ line.batchId.slice(0, 8).toUpperCase() }}</td><td>{{ line.locationCode }}</td>
+                      <td>{{ line.quantity }} {{ line.unit }}</td>
+                      <td>
+                        <RouterLink v-if="canIssue" class="text-primary" :to="{ path: '/warehouse-stocks', query: {
+                          batch: line.batchId, location: line.locationId, materialReturn: record.returnId, movement: line.movementId } }">
+                          {{ line.movementId }}
+                        </RouterLink>
+                        <span v-else>{{ line.movementId }}</span>
+                      </td>
+                    </tr></tbody>
+                  </NTable>
+                </div>
+              </section>
             </NCollapseItem>
           </NCollapse>
           <h3 class="mb-12px mt-20px text-base font-medium">操作记录</h3>
@@ -405,6 +489,13 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
       </NSpin>
     </NDrawerContent>
   </NDrawer>
+  <NModal :show="Boolean(returning)" title="登记实际退料" preset="card" class="max-w-[min(800px,calc(100vw-32px))]"
+    :closable="!returnBusy" :mask-closable="!returnBusy" :close-on-esc="!returnBusy"
+    @update:show="show => { if (!show && !returnBusy) returning = undefined; }">
+    <NAlert v-if="returnError" type="error" class="mb-12px">{{ returnError }}</NAlert>
+    <ReturnForm v-if="returning" :issue="returning.issue" :lines="returning.order.lines" :busy="returnBusy"
+      @confirm="postReturn" @close="returning = undefined" />
+  </NModal>
   <NModal :show="Boolean(issuing)" title="登记实际发料" preset="card" class="max-w-[min(710px,calc(100vw-32px))]"
     :closable="!issueBusy" :mask-closable="!issueBusy" :close-on-esc="!issueBusy"
     @update:show="show => { if (!show && !issueBusy) issuing = undefined; }">

@@ -23,6 +23,7 @@ class WarehouseLedger {
     static final String TRANSFER = "TRANSFER";
     static final String OPENING_STOCK = "OPENING_STOCK";
     static final String MATERIAL_ISSUE = "MATERIAL_ISSUE";
+    static final String MATERIAL_RETURN = "MATERIAL_RETURN";
     private static final String STOCK_JOINS = """
             JOIN warehouse_batch b ON b.id = stock.batch_id LEFT JOIN purchase_receipt r ON r.id = b.receipt_id
                 JOIN warehouse_location l ON l.id = stock.location_id
@@ -250,6 +251,15 @@ class WarehouseLedger {
                     .with("remainingQuantity", quantity(current)).with("batchId", batchId).with("locationId", locationId);
         }
         return appendMovement(MATERIAL_ISSUE, issueId, batchId.toString(), locationId, amount.negate(), current.subtract(amount), actor);
+    }
+
+    String postMaterialReturn(String returnId, String batchId, String locationId, BigDecimal amount, String actor) {
+        requireOpenLocation(locationId);
+        var updated = balance(batchId, locationId).add(amount);
+        if (updated.precision() - updated.scale() > 12) {
+            throw new ApiError(409, "RETURN_BALANCE_LIMIT", "原库位余额超出可记账范围").with("locationId", locationId);
+        }
+        return appendMovement(MATERIAL_RETURN, returnId, batchId, locationId, amount, updated, actor);
     }
 
     private BigDecimal balance(String batchId, String locationId) {

@@ -45,9 +45,22 @@ class WarehouseMaterialRequests {
                 String issuedQuantity, String returnedQuantity, String netIssuedQuantity, String pendingQuantity, String closedQuantity) {}
     record History(String action, String actorId, String actorName, String reason, String occurredAt) {}
     record Detail(Request request, List<Line> lines, List<History> history, List<Issue> issues, boolean canCancel) {}
-    record Issue(String issueId, String number, String actorName, String occurredAt, List<Allocation> allocations) {}
+    record Issue(String issueId, String number, String actorName, String occurredAt, List<Allocation> allocations, List<MaterialReturn> returns) {
+        Issue {
+            // Replay snapshots written before returns existed omit this collection.
+            returns = returns == null ? List.of() : returns;
+        }
+    }
     record Allocation(String allocationId, String requestLineId, String movementId, String batchId,
-                      String locationId, String locationCode, String quantity) {}
+                      String locationId, String locationCode, String quantity, String returnedQuantity, String returnableQuantity) {
+        Allocation {
+            returnedQuantity = returnedQuantity == null ? "0.000" : returnedQuantity;
+            returnableQuantity = returnableQuantity == null ? quantity : returnableQuantity;
+        }
+    }
+    record MaterialReturn(String returnId, String number, String actorName, String occurredAt, String reason, List<ReturnLine> lines) {}
+    record ReturnLine(String returnLineId, String issueAllocationId, String originalMovementId, String movementId, String batchId,
+                      String locationId, String locationCode, String unit, String quantity) {}
     private record AllocationInput(String requestLineId, UUID batchId, String locationId, BigDecimal quantity) {}
     private record IssueInput(long version, UUID requestId, List<AllocationInput> allocations) {
         static IssueInput read(JsonNode body) {
@@ -265,10 +278,23 @@ class WarehouseMaterialRequests {
     @GetMapping("/issue/{issueId}")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Detail findByIssue(@PathVariable UUID issueId, @RequestAttribute(PRINCIPAL) Access.Principal principal) {
+        return detail(orderByIssue(issueId.toString()), principal.userId());
+    }
+
+    @GetMapping("/return/{returnId}")
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Detail findByReturn(@PathVariable UUID returnId, @RequestAttribute(PRINCIPAL) Access.Principal principal) {
+        String issueId = db.sql("SELECT issue_id FROM warehouse_material_return WHERE id = ?")
+                .param(returnId.toString()).query(String.class).optional()
+                .orElseThrow(() -> new ApiError(404, "MATERIAL_RETURN_NOT_FOUND", "找不到退料单"));
+        return detail(orderByIssue(issueId), principal.userId());
+    }
+
+    Request orderByIssue(String issueId) {
         String requestId = db.sql("SELECT request_id FROM warehouse_material_issue WHERE id = ?")
-                .param(issueId.toString()).query(String.class).optional()
+                .param(issueId).query(String.class).optional()
                 .orElseThrow(() -> new ApiError(404, "MATERIAL_ISSUE_NOT_FOUND", "找不到发料单"));
-        return detail(find(requestId, null), principal.userId());
+        return find(requestId, null);
     }
 
     @PostMapping("/{materialRequestId}/issues")
@@ -330,7 +356,7 @@ class WarehouseMaterialRequests {
         }
     }
 
-    private void requireVersion(Request order, long version) {
+    void requireVersion(Request order, long version) {
         if (order.version() != version) {
             var remaining = lines(order).stream()
                     .map(line -> Map.of("requestLineId", line.requestLineId(), "pendingQuantity", line.pendingQuantity())).toList();
@@ -376,7 +402,7 @@ class WarehouseMaterialRequests {
                 }).list();
     }
 
-    private Detail detail(Request request, String actor) {
+    Detail detail(Request request, String actor) {
         var history = db.sql("""
                 SELECT e.action, e.actor_id, u.username, e.reason, e.occurred_at
                 FROM warehouse_material_request_event e JOIN workshop_user u ON u.id = e.actor_id
@@ -388,25 +414,57 @@ class WarehouseMaterialRequests {
 
     private List<Issue> issues(String requestId) {
         var allocations = new HashMap<String, List<Allocation>>();
-        db.sql("""
-                SELECT a.*, m.batch_id, m.location_id, m.quantity, l.code
+        var issuedRows = db.sql("""
+                SELECT a.*, m.batch_id, m.location_id, m.quantity, l.code, %s AS returned
                 FROM warehouse_material_issue_allocation a JOIN warehouse_material_issue i ON i.id = a.issue_id
                 JOIN warehouse_stock_movement m ON m.id = a.movement_id JOIN warehouse_location l ON l.id = m.location_id
                 WHERE i.request_id = ? ORDER BY i.number, a.position
-                """).param(requestId).query((row, index) -> {
-                    allocations.computeIfAbsent(row.getString("issue_id"), key -> new ArrayList<>()).add(new Allocation(
+                """.formatted(WarehouseMaterialReturns.RETURNED_FOR_ALLOCATION)).param(requestId).query((row, index) -> {
+                    var issued = row.getBigDecimal("quantity").negate();
+                    var returned = row.getBigDecimal("returned");
+                    return Map.entry(row.getString("issue_id"), new Allocation(
                             row.getString("id"), row.getString("request_line_id"), row.getString("movement_id"), row.getString("batch_id"),
-                            row.getString("location_id"), row.getString("code"), quantity(row.getBigDecimal("quantity").negate())));
-                    return row.getString("id");
+                            row.getString("location_id"), row.getString("code"), quantity(issued), quantity(returned), quantity(issued.subtract(returned))));
                 }).list();
+        for (var row : issuedRows) allocations.computeIfAbsent(row.getKey(), key -> new ArrayList<>()).add(row.getValue());
+        var returns = returnsByIssue(requestId);
         return db.sql("""
                 SELECT i.id, CONCAT('FL-', i.number) AS number, u.username, i.occurred_at
                 FROM warehouse_material_issue i JOIN workshop_user u ON u.id = i.actor_id WHERE i.request_id = ? ORDER BY i.number
                 """).param(requestId).query((row, index) -> new Issue(row.getString("id"), row.getString("number"),
-                row.getString("username"), utc(row, "occurred_at"), allocations.getOrDefault(row.getString("id"), List.of()))).list();
+                row.getString("username"), utc(row, "occurred_at"), allocations.getOrDefault(row.getString("id"), List.of()),
+                returns.getOrDefault(row.getString("id"), List.of()))).list();
     }
 
-    private void appendEvent(String id, String action, String actor, String reason) {
+    private Map<String, List<MaterialReturn>> returnsByIssue(String requestId) {
+        var linesByReturn = new HashMap<String, List<ReturnLine>>();
+        var lines = db.sql("""
+                SELECT rl.*, a.movement_id AS original_movement_id, m.batch_id, m.location_id, m.quantity, l.code,
+                    request_line.specification->>'$.unit' AS unit
+                FROM warehouse_material_return_line rl JOIN warehouse_material_return r ON r.id = rl.return_id
+                JOIN warehouse_material_issue i ON i.id = r.issue_id
+                JOIN warehouse_material_issue_allocation a ON a.id = rl.issue_allocation_id
+                JOIN warehouse_material_request_line request_line ON request_line.id = a.request_line_id
+                JOIN warehouse_stock_movement m ON m.id = rl.movement_id JOIN warehouse_location l ON l.id = m.location_id
+                WHERE i.request_id = ? ORDER BY r.number, rl.position
+                """).param(requestId).query((row, index) -> Map.entry(row.getString("return_id"), new ReturnLine(row.getString("id"),
+                row.getString("issue_allocation_id"), row.getString("original_movement_id"), row.getString("movement_id"),
+                row.getString("batch_id"), row.getString("location_id"), row.getString("code"), row.getString("unit"),
+                quantity(row.getBigDecimal("quantity"))))).list();
+        for (var line : lines) linesByReturn.computeIfAbsent(line.getKey(), key -> new ArrayList<>()).add(line.getValue());
+        var returns = db.sql("""
+                SELECT r.id, r.issue_id, CONCAT('TL-', r.number) AS number, r.reason, u.username, r.occurred_at
+                FROM warehouse_material_return r JOIN warehouse_material_issue i ON i.id = r.issue_id
+                JOIN workshop_user u ON u.id = r.actor_id WHERE i.request_id = ? ORDER BY r.number
+                """).param(requestId).query((row, index) -> Map.entry(row.getString("issue_id"), new MaterialReturn(row.getString("id"),
+                row.getString("number"), row.getString("username"), utc(row, "occurred_at"), row.getString("reason"),
+                linesByReturn.getOrDefault(row.getString("id"), List.of())))).list();
+        var byIssue = new HashMap<String, List<MaterialReturn>>();
+        for (var item : returns) byIssue.computeIfAbsent(item.getKey(), key -> new ArrayList<>()).add(item.getValue());
+        return byIssue;
+    }
+
+    void appendEvent(String id, String action, String actor, String reason) {
         db.sql("""
                 INSERT INTO warehouse_material_request_event(request_id, action, actor_id, reason, occurred_at)
                 VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6))
