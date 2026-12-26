@@ -66,6 +66,13 @@ const issuing = ref<MaterialRequestDetail>();
 const issueBusy = ref(false);
 const issueError = ref('');
 
+async function refreshSelectedDetail(id: string) {
+  const result = await fetchMaterialRequest(id, new AbortController().signal);
+  if (selectedId.value !== id || !result.data) return undefined;
+  detail.value = result.data;
+  return result.data;
+}
+
 watch(() => route.query.issue, async (id, _previous, onCleanup) => {
   if (!canIssue || typeof id !== 'string') return;
   const abort = new AbortController();
@@ -90,19 +97,17 @@ async function postIssue(allocations: IssueAllocation[]) {
       detail.value = result.data;
       issuing.value = undefined;
       refresh.value++;
-      const latest = await fetchMaterialRequest(order.materialRequestId, new AbortController().signal);
-      if (selectedId.value === order.materialRequestId && latest.data) detail.value = latest.data;
+      await refreshSelectedDetail(order.materialRequestId);
     } else {
       const failure = result.error?.response?.data;
       issueError.value = failure?.message || '未收到发料结果，可按原内容重试。';
       if (failure?.remainingQuantity != null) issueError.value += '。当前余量 ' + failure.remainingQuantity;
       if (failure?.code === 'VERSION_CONFLICT') {
-        const latest = await fetchMaterialRequest(order.materialRequestId, new AbortController().signal);
-        if (selectedId.value === order.materialRequestId && latest.data) {
-          detail.value = latest.data;
+        const latest = await refreshSelectedDetail(order.materialRequestId);
+        if (latest) {
           refresh.value++;
-          if (['PENDING_ISSUE', 'PARTIALLY_ISSUED'].includes(latest.data.request.status)) {
-            issuing.value = latest.data;
+          if (['PENDING_ISSUE', 'PARTIALLY_ISSUED'].includes(latest.request.status)) {
+            issuing.value = latest;
             issueError.value = '已更新领料单，请核对最新待发量后重新确认。';
           } else {
             issuing.value = undefined;
@@ -205,6 +210,7 @@ async function submit(draft: MaterialRequestDraft) {
 function openReasonDialog(action: ReasonAction) {
   if (!detail.value) return;
   reasonAction.value = { order: detail.value.request, action };
+  detailError.value = '';
   reason.value = '';
   reasonError.value = '';
 }
@@ -234,16 +240,15 @@ async function confirmReasonAction() {
     })();
     if (result.data) {
       ids.acknowledge(actionKey, input);
-      detail.value = result.data;
+      if (selectedId.value === id) detail.value = result.data;
       reasonAction.value = undefined;
       refresh.value++;
+      await refreshSelectedDetail(id);
     } else {
       const failure = result.error?.response?.data;
       reasonError.value = failure?.message || '未收到操作结果，可按原内容重试。';
       if (failure?.code === 'VERSION_CONFLICT') {
-        const latest = await fetchMaterialRequest(id, new AbortController().signal);
-        if (selectedId.value === id && latest.data) {
-          detail.value = latest.data;
+        if (await refreshSelectedDetail(id)) {
           refresh.value++;
           detailError.value = '领料单已更新，请核对最新状态后操作。';
           reasonAction.value = undefined;

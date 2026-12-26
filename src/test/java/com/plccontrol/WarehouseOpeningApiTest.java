@@ -362,11 +362,15 @@ class WarehouseOpeningApiTest {
                 start.await(10, TimeUnit.SECONDS);
                 return exchange(POST, flow.path() + "/issues", keeper, remainingIssue(flow, 2));
             });
-            int stopStatus = stop.get(15, TimeUnit.SECONDS).getStatusCode().value();
-            int issueStatus = issue.get(15, TimeUnit.SECONDS).getStatusCode().value();
+            var stopResult = stop.get(15, TimeUnit.SECONDS);
+            var issueResult = issue.get(15, TimeUnit.SECONDS);
+            int stopStatus = stopResult.getStatusCode().value();
+            int issueStatus = issueResult.getStatusCode().value();
             var current = api(GET, flow.path(), flow.requester(), null, 200);
             if (stopStatus == 200) {
                 assertThat(issueStatus).isEqualTo(409);
+                assertThat(issueResult.getBody().path("status").asText()).isEqualTo("STOP_PENDING");
+                assertThat(issueResult.getBody().at("/pendingLines/0/pendingQuantity").asText()).isEqualTo("2.000");
                 assertThat(current.at("/request/status").asText()).isEqualTo("STOP_PENDING");
                 assertThat(current.at("/lines/0/issuedQuantity").asText()).isEqualTo("8.000");
                 assertThat(current.at("/lines/0/pendingQuantity").asText()).isEqualTo("2.000");
@@ -374,6 +378,8 @@ class WarehouseOpeningApiTest {
             } else {
                 assertThat(stopStatus).isEqualTo(409);
                 assertThat(issueStatus).isEqualTo(201);
+                assertThat(stopResult.getBody().path("status").asText()).isEqualTo("COMPLETED");
+                assertThat(stopResult.getBody().at("/pendingLines/0/pendingQuantity").asText()).isEqualTo("0.000");
                 assertThat(current.at("/request/status").asText()).isEqualTo("COMPLETED");
                 assertThat(current.at("/lines/0/issuedQuantity").asText()).isEqualTo("10.000");
                 assertThat(current.at("/lines/0/pendingQuantity").asText()).isEqualTo("0.000");

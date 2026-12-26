@@ -13,6 +13,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -329,9 +330,12 @@ class WarehouseMaterialRequests {
         }
     }
 
-    private static void requireVersion(Request order, long version) {
+    private void requireVersion(Request order, long version) {
         if (order.version() != version) {
-            throw new ApiError(409, "VERSION_CONFLICT", "领料单已更新，请刷新").with("version", order.version());
+            var remaining = lines(order).stream()
+                    .map(line -> Map.of("requestLineId", line.requestLineId(), "pendingQuantity", line.pendingQuantity())).toList();
+            throw new ApiError(409, "VERSION_CONFLICT", "领料单已更新，请刷新")
+                    .with("version", order.version()).with("status", order.status()).with("pendingLines", remaining);
         }
     }
 
