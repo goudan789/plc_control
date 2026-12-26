@@ -32,7 +32,7 @@ const movementPage = ref(1);
 const movementTotal = ref(0);
 const movementLoading = ref(false);
 const movementError = ref('');
-const sourceId = ref<string>();
+const source = ref<{ id: string; version: number | null }>();
 const sourceReceipt = ref<WarehouseReceiptSource>();
 const sourceLoading = ref(false);
 const sourceError = ref('');
@@ -118,7 +118,7 @@ const detailColumns: DataTableColumns<StockDetail> = [
       return h(RouterLink, { class: 'text-primary', to: { path: '/warehouse-counts', query: { id: row.countId } } }, () => row.countNumber);
     }
     return h(NButton, { text: true, type: 'primary', disabled: !row.receiptId,
-      onClick: () => sourceId.value = row.receiptId ?? undefined }, () => row.deliveryNo ?? '—');
+      onClick: () => { if (row.receiptId) openReceipt(row.receiptId, row.sourceVersion); } }, () => row.deliveryNo ?? '—');
   } },
   { title: '库位', key: 'locationCode', minWidth: 145,
     render: row => h('div', [
@@ -189,14 +189,18 @@ watch([selected, movementPage, traceSource, traceMovement], async ([locationStoc
   if (result.error) movementError.value = '读取库存流水失败。';
 });
 
-watch(sourceId, async (id, _prev, onCleanup) => {
-  if (!id) return;
+function openReceipt(id: string, version: number | null) {
+  source.value = { id, version };
+}
+
+watch(source, async (selection, _prev, onCleanup) => {
+  if (!selection) return;
   const controller = new AbortController();
   onCleanup(() => controller.abort());
   sourceReceipt.value = undefined;
   sourceError.value = '';
   sourceLoading.value = true;
-  const result = await fetchWarehouseReceipt(id, controller.signal);
+  const result = await fetchWarehouseReceipt(selection.id, controller.signal, selection.version);
   if (controller.signal.aborted) return;
   sourceReceipt.value = result.data ?? undefined;
   sourceLoading.value = false;
@@ -262,7 +266,7 @@ onMounted(async () => {
       <NAlert v-if="movementError" type="error">{{ movementError }}</NAlert>
       <NSpin :show="movementLoading">
         <WarehouseMovements v-if="movements.length" :items="movements" inspect-source
-          @receipt="id => sourceId = id" @transfer="showTransfer" @opening="showOpenings" />
+          @receipt="openReceipt" @transfer="showTransfer" @opening="showOpenings" />
         <NEmpty v-else-if="!movementLoading && !movementError" description="暂无流水" />
       </NSpin>
       <NPagination v-if="movementTotal > size" v-model:page="movementPage" class="mt-16px" :item-count="movementTotal" :page-size="size" />
@@ -292,8 +296,8 @@ onMounted(async () => {
       </template>
     </NSpin>
   </NModal>
-  <NModal :show="Boolean(sourceId)" preset="card" title="原磅单" class="max-w-[min(800px,calc(100vw-32px))]"
-    @update:show="show => { if (!show) sourceId = undefined; }">
+  <NModal :show="Boolean(source)" preset="card" title="原磅单" class="max-w-[min(800px,calc(100vw-32px))]"
+    @update:show="show => { if (!show) source = undefined; }">
     <NAlert v-if="sourceError" type="error">{{ sourceError }}</NAlert>
     <NSpin :show="sourceLoading">
       <template v-if="sourceReceipt">
@@ -301,6 +305,7 @@ onMounted(async () => {
           <NDescriptionsItem label="磅单号">{{ sourceReceipt.receipt.deliveryNo }}</NDescriptionsItem>
           <NDescriptionsItem label="合同号">{{ sourceReceipt.receipt.contractNumber }}</NDescriptionsItem>
           <NDescriptionsItem label="供应商">{{ sourceReceipt.receipt.supplierName }}</NDescriptionsItem>
+          <NDescriptionsItem label="正式到货版本">{{ sourceReceipt.receipt.sourceVersion }}</NDescriptionsItem>
           <NDescriptionsItem label="到货时间">{{ warehouseTime(sourceReceipt.receipt.arrivedAt) }}</NDescriptionsItem>
         </NDescriptions>
         <div class="overflow-x-auto">

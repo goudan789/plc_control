@@ -9,6 +9,7 @@ const emit = defineEmits<{ progress: [ReceiptPreparationProgress | undefined]; b
 const ids = requestIds();
 const progress = ref<ReceiptPreparationProgress>();
 const mode = ref<'start' | 'cancel'>();
+const cancellingId = ref<string>();
 const reason = ref('');
 const error = ref('');
 const loading = ref(false);
@@ -41,6 +42,7 @@ watch([() => props.receiptId, () => props.version, refresh], async ([id], _, onC
 }, { immediate: true });
 
 function open(next: 'start' | 'cancel') {
+  cancellingId.value = next === 'cancel' ? progress.value?.preparation?.preparationId : undefined;
   mode.value = next;
   reason.value = '';
   error.value = '';
@@ -50,7 +52,7 @@ async function save() {
   if (!mode.value || props.disabled || saving.value || !reason.value.trim()) return;
   const { receiptId, version } = props;
   const operation = mode.value;
-  const input = { version, reason: reason.value.trim() };
+  const input = { version, reason: reason.value.trim(), preparationId: cancellingId.value };
   const key = operation + '-' + receiptId;
   saving.value = true;
   emit('busy', true);
@@ -111,7 +113,7 @@ async function save() {
         </NTable>
       </div>
       <NAlert v-if="progress.remainingStock.length" type="warning">
-        原批次仍有余额：
+        原批次仍有余额，请仓管盘点核实原因并按审核结果调整。
         <span v-for="row in progress.remainingStock" :key="row.batchId + row.locationId" class="mr-8px">
           {{ row.batchId.slice(0, 8).toUpperCase() }} / {{ row.locationCode }} · {{ row.quantity }} {{ row.unit }}
         </span>

@@ -447,8 +447,8 @@ export function reverseInbound(id: string, data: { version: number; requestId: s
 export function fetchReceiptInbounds(id: string, params: PageParams, signal: AbortSignal) {
   return request<WarehousePage<InboundDetail>>({ url: prefix + '/receipts/' + id + '/inbounds', params, signal });
 }
-export function fetchWarehouseReceipt(id: string, signal: AbortSignal) {
-  return request<WarehouseReceiptSource>({ url: prefix + '/receipts/' + id, signal });
+export function fetchWarehouseReceipt(id: string, signal: AbortSignal, sourceVersion?: number | null) {
+  return request<WarehouseReceiptSource>({ url: prefix + '/receipts/' + id, signal, params: { sourceVersion: sourceVersion ?? undefined } });
 }
 export function fetchStockSummary(params: StockParams, signal: AbortSignal) {
   return request<WarehousePage<StockSummary>>({ url: prefix + '/stocks/summary', params, signal });

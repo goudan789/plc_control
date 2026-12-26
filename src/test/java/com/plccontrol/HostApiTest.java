@@ -2416,7 +2416,19 @@ class HostApiTest {
         var purchaseDetail = request(HttpMethod.GET, purchase, buyer, null, 200);
         assertThat(purchaseDetail.path("version").asLong()).isEqualTo(version);
         assertThat(purchaseDetail.at("/lines/0/acceptedQuantity").asText()).isEqualTo("35.000");
-        request(HttpMethod.POST, preparation + "/cancel", buyer, closeAction(version, "核对后无需改磅单"), 200);
+        var firstPreparation = prepared.at("/preparation/preparationId").asText();
+        var cancelFirst = closeAction(version, "核对后无需改磅单");
+        cancelFirst.put("preparationId", firstPreparation);
+        var cancelled = request(HttpMethod.POST, preparation + "/cancel", buyer, cancelFirst, 200);
+        var restarted = request(HttpMethod.POST, preparation, buyer, closeAction(version, "重新核对原磅单"), 201);
+        assertThat(request(HttpMethod.POST, preparation + "/cancel", buyer, cancelFirst, 200)).isEqualTo(cancelled);
+        var staleCancellation = closeAction(version, "页面未刷新");
+        staleCancellation.put("preparationId", firstPreparation);
+        assertThat(request(HttpMethod.POST, preparation + "/cancel", buyer, staleCancellation, 409)
+                .path("code").asText()).isEqualTo("CORRECTION_PREPARATION_CHANGED");
+        assertThat(request(HttpMethod.GET, preparation, buyer, null, 200).at("/preparation/preparationId"))
+                .isEqualTo(restarted.at("/preparation/preparationId"));
+        request(HttpMethod.POST, preparation + "/cancel", buyer, closeAction(version, "二次核对完成"), 200);
         assertThat(request(HttpMethod.POST, draft + "/confirm", keeper, receiptAction(1), 200)
                 .at("/receiptLines/0/remainingQuantity").asText()).isEqualTo("5.000");
     }
@@ -2495,8 +2507,55 @@ class HostApiTest {
         var rebuilt = request(HttpMethod.POST, warehouseInboundPath(keeper, accepted, origin, "36") + "/confirm", keeper, receiptAction(1), 200);
         assertThat(rebuilt.at("/movements/0/batchId").asText()).isNotEqualTo(batch);
         assertThat(rebuilt.at("/inbound/sourceVersion").asLong()).isEqualTo(accepted.path("version").asLong());
+        assertThat(request(HttpMethod.GET, "/warehouse/receipts/" + id + "?sourceVersion=" + version, keeper, null, 200)
+                .at("/lines/0/acceptedQuantity").asText()).isEqualTo("35.000");
+        assertThat(request(HttpMethod.GET, "/warehouse/receipts/" + id, keeper, null, 200)
+                .at("/lines/0/acceptedQuantity").asText()).isEqualTo("36.000");
         assertThat(request(HttpMethod.GET, "/warehouse/receipts/" + id + "/inbounds", buyer, null, 200)
                 .path("items").findValuesAsText("status")).containsExactly("CONFIRMED", "REVERSED");
+    }
+
+    @Test
+    void receiptCorrectionLeavesLastInboundIntactUntilSurplusIsReclassified() {
+        var buyer = login("buyer");
+        var keeper = login("keeper");
+        var reviewer = login("count-reviewer");
+        var receipt = warehouseCountReceipt("35");
+        long version = receipt.path("version").asLong();
+        String purchase = "/purchase/receipts/" + receipt.path("receiptId").asText();
+        String prep = purchase + "/correction-preparation";
+        var bin = warehouseLocation(keeper, "PREP-SURPLUS");
+        String inbound = warehouseInboundPath(keeper, receipt, bin, "20");
+        var confirmed = request(HttpMethod.POST, inbound + "/confirm", keeper, receiptAction(1), 200);
+        String batch = confirmed.at("/movements/0/batchId").asText();
+        adjustCorrectionStock(keeper, reviewer, bin, batch, "21", false);
+        request(HttpMethod.POST, prep, buyer, closeAction(version, "核查原批次"), 201);
+        var originalReversal = closeAction(2, "冲销原入库");
+        var refused = request(HttpMethod.POST, inbound + "/reverse", keeper, originalReversal, 409);
+        assertThat(refused.path("code").asText()).isEqualTo("RECEIPT_WAREHOUSE_STOCK_REMAINS");
+        assertThat(refused.at("/remainingStock/0/quantity").asText()).isEqualTo("1.000");
+        assertThat(request(HttpMethod.GET, inbound, keeper, null, 200).at("/inbound/status").asText()).isEqualTo("CONFIRMED");
+        assertThat(request(HttpMethod.GET, prep, buyer, null, 200).at("/preparation/reversalStarted").asBoolean()).isFalse();
+        assertThat(request(HttpMethod.POST, prep + "/cancel", buyer, closeAction(version, "先补现场复核"), 200)
+                .at("/preparation/status").asText()).isEqualTo("CANCELLED");
+        request(HttpMethod.POST, prep, buyer, closeAction(version, "现场复核后继续"), 201);
+        adjustCorrectionStock(keeper, reviewer, bin, batch, "20", true);
+        request(HttpMethod.POST, inbound + "/reverse", keeper, originalReversal, 200);
+        request(HttpMethod.POST, purchase + "/reverse", buyer, closeAction(version, "核对完成"), 200);
+        assertThat(request(HttpMethod.GET, "/warehouse/stocks/details?batchId=" + batch, keeper, null, 200)
+                .at("/items/0/onHandQuantity").asText()).isEqualTo("0.000");
+    }
+
+    private void adjustCorrectionStock(String keeper, String reviewer, JsonNode bin, String batch, String actual, boolean separateSurplus) {
+        var count = request(HttpMethod.POST, "/warehouse/counts", keeper,
+                Map.of("locationId", bin.path("locationId").asText(), "requestId", UUID.randomUUID()), 201);
+        String path = "/warehouse/counts/" + count.at("/count/countId").asText();
+        var input = new java.util.HashMap<String, Object>(Map.of("version", 1, "requestId", UUID.randomUUID(), "countedLines",
+                List.of(Map.of("countLineId", count.at("/lines/0/countLineId").asText(), "actualQuantity", actual, "reason", "复核批次归属"))));
+        if (separateSurplus) input.put("extraLines", List.of(Map.of("specificationId", batch, "actualQuantity", "1", "reason", "独立实物来源暂不明")));
+        request(HttpMethod.PUT, path, keeper, input, 200);
+        request(HttpMethod.POST, path + "/submit", keeper, receiptAction(2), 200);
+        request(HttpMethod.POST, path + "/review", reviewer, countReview(3, "APPROVE", null), 200);
     }
 
     @org.junit.jupiter.params.ParameterizedTest

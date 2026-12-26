@@ -293,6 +293,9 @@ async function submitReversal() {
         if (failure.code === 'INBOUND_HAS_UNRETURNED_MATERIAL') {
           reversalError.value += '，本批未退 ' + failure.unreturnedQuantity + ' ' + unit;
         }
+        if (failure.code === 'RECEIPT_WAREHOUSE_STOCK_REMAINS') {
+          reversalError.value += '，冲销后仍余 ' + failure.remainingQuantity + ' ' + unit;
+        }
       }
       if (failure?.code !== 'INBOUND_NOT_REVERSIBLE' && failure?.code !== 'VERSION_CONFLICT') return;
     }

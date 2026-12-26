@@ -100,6 +100,14 @@ class PurchaseReceipts {
                     PlanDraft.text(body, "reason", "", 200, true));
         }
     }
+    private record PreparationInput(long version, UUID requestId, String reason, UUID preparationId) {
+        static PreparationInput read(JsonNode body, boolean cancel) {
+            PlanDraft.requireObject(body, cancel ? Set.of("version", "requestId", "reason", "preparationId")
+                    : Set.of("version", "requestId", "reason"), "");
+            return new PreparationInput(PlanDraft.readVersion(body, true), PlanDraft.readId(body, "requestId", "", true),
+                    PlanDraft.text(body, "reason", "", 200, true), PlanDraft.readId(body, "preparationId", "", false));
+        }
+    }
     private record ReviewInput(long version, long contractVersion, UUID requestId, ReviewDecision review) {
         static ReviewInput read(JsonNode body) {
             PlanDraft.requireObject(body, Set.of("version", "contractVersion", "requestId", "decision", "reason"), "");
@@ -293,17 +301,17 @@ class PurchaseReceipts {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     ReceiptCorrectionPreparations.Progress prepareCorrection(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor,
                                                               @RequestBody JsonNode body) {
-        return prepareCorrection(receiptId, actor, ReverseInput.read(body), false);
+        return prepareCorrection(receiptId, actor, PreparationInput.read(body, false), false);
     }
 
     @PostMapping(CANCEL_PREPARATION_PATH)
     @Transactional(isolation = Isolation.READ_COMMITTED)
     ReceiptCorrectionPreparations.Progress cancelPreparation(@PathVariable UUID receiptId, @RequestAttribute(PurchaseAccess.ACTOR) String actor,
                                                             @RequestBody JsonNode body) {
-        return prepareCorrection(receiptId, actor, ReverseInput.read(body), true);
+        return prepareCorrection(receiptId, actor, PreparationInput.read(body, true), true);
     }
 
-    private ReceiptCorrectionPreparations.Progress prepareCorrection(UUID receiptId, String actor, ReverseInput input, boolean cancel) {
+    private ReceiptCorrectionPreparations.Progress prepareCorrection(UUID receiptId, String actor, PreparationInput input, boolean cancel) {
         String id = receiptId.toString();
         String action = cancel ? "CANCEL_RECEIPT_PREPARATION" : "START_RECEIPT_PREPARATION";
         var contract = contracts.lockDelivery(header(id).contractId());
@@ -313,7 +321,7 @@ class PurchaseReceipts {
                 .orElseGet(() -> {
                     PurchaseContracts.requireReceiving(contract);
                     requireState(current, Status.POSTED, input.version());
-                    if (cancel) preparations.cancel(id, current.version(), actor, input.reason());
+                    if (cancel) preparations.cancel(id, current.version(), actor, input.reason(), input.preparationId());
                     else preparations.start(id, current.version(), actor, input.reason());
                     return warehouse.remember(actor, action, id, input.requestId().toString(), input,
                             preparations.progress(id, current.version()));
@@ -520,6 +528,12 @@ class PurchaseReceipts {
         var events = db.sql(HISTORY + " AND a.result_version <= :version ORDER BY a.result_version")
                 .param("id", data.receipt().receiptId()).param("version", data.receipt().version()).query(this::mapHistory).list();
         return new Detail(data, events);
+    }
+
+    Optional<Snapshot> formalHistory(String receiptId, long sourceVersion) {
+        return db.sql(HISTORY + " AND a.result_version = :version")
+                .param("id", receiptId).param("version", sourceVersion).query(this::mapHistory).optional()
+                .map(History::snapshot).filter(snapshot -> snapshot.receipt().status() == Status.POSTED);
     }
 
     private Header header(String id) {

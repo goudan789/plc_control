@@ -125,7 +125,7 @@
 | `PUT /counts/{countId}` | `countedLines` 含 `countLineId`、`actualQuantity` 及差异 `reason`，`extraLines` 含 `specification` 或 `specificationId`、`actualQuantity`、`reason`，`pendingReceiptNotes` 含 `receiptId`、`contractLineId`、`quantity` 和 `note`。允许分次记录，提交时检查覆盖全部账面行。 |
 | `POST /counts/{countId}/submit`、`POST /counts/{countId}/cancel`、`POST /counts/{countId}/review` | 提交返回零差异已完成或待审核。取消填 `reason`。审核填 `decision`，驳回必填 `reason`，通过返回盘点结果、库存调整和盘盈批次引用。 |
 
-采购端新增 `POST /api/v1/purchase/receipts/{receiptId}/correction-preparation` 与 `POST /api/v1/purchase/receipts/{receiptId}/correction-preparation/cancel`，均接收 `version`、`requestId` 和 `reason`，返回原正式版本、更正准备状态和仓库阻塞明细。现有正式到货撤销和合同结束入口保持参数兼容并补充仓库条件校验。
+采购端新增 `POST /api/v1/purchase/receipts/{receiptId}/correction-preparation` 与 `POST /api/v1/purchase/receipts/{receiptId}/correction-preparation/cancel`，均接收 `version`、`requestId` 和 `reason`，返回原正式版本、更正准备状态和仓库阻塞明细。页面取消时附带 `preparationId`，若这次准备已被替换则返回 `409`。现有正式到货撤销和合同结束入口保持参数兼容并补充仓库条件校验。
 
 创建返回 `201`，已有单据操作和查询返回 `200`。错误体沿用 `code`、`message`、`requestId` 和可选 `fields`。校验错误返回 `400`，未登录、权限不足、对象缺失分别返回 `401`、`403`、`404`。旧版本、剩余量不足、库位冻结、来源待更正、单据状态冲突和去重号内容冲突返回 `409`，附受影响的明细、库位或最新版本等可用信息。暂时无法提交返回 `503`，沿用原 `requestId` 查询或重试。
 

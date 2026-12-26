@@ -31,7 +31,7 @@ class WarehouseLedger {
             LEFT JOIN warehouse_receipt_preparation prep ON prep.active_receipt_id = b.receipt_id AND prep.source_version = b.source_version
             """;
     private static final String INACTIVE_SOURCE = "(b.receipt_id IS NOT NULL AND (r.status <> 'POSTED' OR r.version <> b.source_version))";
-    private static final String UNAVAILABLE = "(l.frozen OR prep.id IS NOT NULL OR " + INACTIVE_SOURCE + ")";
+    private static final String UNAVAILABLE = "(l.frozen OR prep.id IS NOT NULL)";
     private static final String STOCK_JOINS = """
             JOIN warehouse_batch b ON b.id = stock.batch_id
             """ + RECEIPT_AVAILABILITY + """
@@ -278,12 +278,9 @@ class WarehouseLedger {
     String postMaterialIssue(String issueId, UUID batchId, String locationId, MaterialSpecification specification, BigDecimal amount, String actor) {
         requireOpenLocation(locationId);
         var actual = registeredSpecification(batchId).orElseThrow(() -> new ApiError(404, "BATCH_NOT_FOUND", "找不到库存批次"));
-        var source = db.sql("""
-                SELECT prep.id IS NOT NULL AS preparing, %s AS inactive FROM warehouse_batch b
-                """.formatted(INACTIVE_SOURCE) + RECEIPT_AVAILABILITY + " WHERE b.id = ?").param(batchId.toString())
-                .query((row, index) -> new IssueSource(row.getBoolean("preparing"), row.getBoolean("inactive"))).single();
-        if (source.preparing()) throw ReceiptCorrectionPreparations.preparing().with("batchId", batchId);
-        if (source.inactive()) throw new ApiError(409, "SOURCE_VERSION_MISMATCH", "采购批次所属到货版本已失效").with("batchId", batchId);
+        boolean preparing = db.sql("SELECT prep.id IS NOT NULL FROM warehouse_batch b "
+                + RECEIPT_AVAILABILITY + " WHERE b.id = ?").param(batchId.toString()).query(Boolean.class).single();
+        if (preparing) throw ReceiptCorrectionPreparations.preparing().with("batchId", batchId);
         if (!actual.identity().equals(specification.identity())) {
             throw new ApiError(409, "ISSUE_SPECIFICATION_MISMATCH", "所选批次与领料规格或单位不符").with("batchId", batchId);
         }
@@ -294,8 +291,6 @@ class WarehouseLedger {
         }
         return appendMovement(MATERIAL_ISSUE, issueId, batchId.toString(), locationId, amount.negate(), current.subtract(amount), actor);
     }
-
-    private record IssueSource(boolean preparing, boolean inactive) {}
 
     String postMaterialReturn(String returnId, String batchId, String locationId, BigDecimal amount, String actor) {
         return restoreIssuedStock(MATERIAL_RETURN, returnId, batchId, locationId, amount, actor);

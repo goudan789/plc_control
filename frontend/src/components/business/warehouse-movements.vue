@@ -5,7 +5,7 @@ import { RouterLink } from 'vue-router';
 import { warehouseTime } from '@/views/warehouse-shared';
 
 const props = defineProps<{ items: StockMovement[]; inspectSource?: boolean }>();
-const emit = defineEmits<{ receipt: [receiptId: string]; transfer: [transferId: string]; opening: [openingId: string] }>();
+const emit = defineEmits<{ receipt: [receiptId: string, sourceVersion: number | null]; transfer: [transferId: string]; opening: [openingId: string] }>();
 const hasAdjustments = computed(() => props.items.some(item => item.reason));
 </script>
 
@@ -36,7 +36,8 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
                   {{ movement.sourceType === 'INBOUND_REVERSAL' ? '入库冲销' : '采购入库' }}
                 </RouterLink>
                 <span v-else>{{ movement.sourceType === 'INBOUND_REVERSAL' ? '入库冲销' : '采购入库' }}</span>
-                <NButton v-if="inspectSource && movement.receiptId" text type="primary" @click="emit('receipt', movement.receiptId)">
+                <NButton v-if="inspectSource && movement.receiptId" text type="primary"
+                  @click="emit('receipt', movement.receiptId, movement.sourceVersion)">
                   {{ movement.deliveryNo }}
                 </NButton>
                 <span v-else-if="movement.deliveryNo">{{ movement.deliveryNo }}</span>
@@ -71,7 +72,8 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
               </RouterLink>
               <span v-else>{{ movement.countNumber }}</span>
             </template>
-            <NButton v-else-if="inspectSource && movement.receiptId" text type="primary" @click="emit('receipt', movement.receiptId)">
+            <NButton v-else-if="inspectSource && movement.receiptId" text type="primary"
+              @click="emit('receipt', movement.receiptId, movement.sourceVersion)">
               {{ movement.deliveryNo }}
             </NButton>
             <NButton v-else-if="inspectSource && movement.openingId" text type="primary" @click="emit('opening', movement.openingId)">

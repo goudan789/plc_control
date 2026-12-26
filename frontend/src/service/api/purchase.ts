@@ -446,7 +446,7 @@ export function fetchReceiptPreparation(id: string, signal?: AbortSignal) {
   return request<ReceiptPreparationProgress>({ url: `${receiptUrl(id)}/correction-preparation`, signal });
 }
 
-export function saveReceiptPreparation(id: string, data: { version: number; requestId: string; reason: string }, cancel: boolean) {
+export function saveReceiptPreparation(id: string, data: { version: number; requestId: string; reason: string; preparationId?: string }, cancel: boolean) {
   return request<ReceiptPreparationProgress>({ url: `${receiptUrl(id)}/correction-preparation${cancel ? '/cancel' : ''}`,
     method: 'post', data });
 }

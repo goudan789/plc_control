@@ -23,12 +23,12 @@ class WarehouseInbounds {
     private static final String RECEIPT_TABLES = """
             FROM purchase_receipt r JOIN purchase_contract c ON c.id = r.contract_id
                 JOIN purchase_supplier s ON s.id = c.supplier_id
+                LEFT JOIN warehouse_receipt_preparation prep ON prep.active_receipt_id = r.id AND prep.source_version = r.version
             """;
     private static final String RECEIPT_SELECT = """
             SELECT r.id AS receipt_id, r.version AS source_version, r.status, r.delivery_no, r.arrived_at,
                 c.number AS contract_number, c.status AS contract_status, s.name AS supplier_name,
-                EXISTS(SELECT 1 FROM warehouse_receipt_preparation prep WHERE prep.active_receipt_id = r.id
-                    AND prep.source_version = r.version) AS correction_preparation
+                prep.id IS NOT NULL AS correction_preparation
             """;
     private static final String STOCKED = """
             COALESCE((SELECT SUM(m.quantity) FROM warehouse_batch b
@@ -43,8 +43,7 @@ class WarehouseInbounds {
                     JOIN purchase_contract_line cl ON cl.id = p.contract_line_id
                     WHERE p.receipt_id = r.id AND p.accepted_quantity > 0 AND (p.accepted_quantity >
             """ + STOCKED + """
-                    OR EXISTS(SELECT 1 FROM warehouse_receipt_preparation prep WHERE prep.active_receipt_id = r.id
-                        AND prep.source_version = r.version))
+                    OR prep.id IS NOT NULL)
                     AND (:materialCode IS NULL OR LOCATE(:materialCode, cl.specification->>'$.specification.materialCode') > 0))
             """;
     private static final String INBOUND_SELECT = """
@@ -122,11 +121,13 @@ class WarehouseInbounds {
     private final JdbcClient db;
     private final WarehouseLedger ledger;
     private final ReceiptCorrectionPreparations preparations;
+    private final PurchaseReceipts purchaseReceipts;
 
-    WarehouseInbounds(JdbcClient db, WarehouseLedger ledger, ReceiptCorrectionPreparations preparations) {
+    WarehouseInbounds(JdbcClient db, WarehouseLedger ledger, ReceiptCorrectionPreparations preparations, PurchaseReceipts purchaseReceipts) {
         this.db = db;
         this.ledger = ledger;
         this.preparations = preparations;
+        this.purchaseReceipts = purchaseReceipts;
     }
 
     @GetMapping(API_PATH + "/pending-receipts")
@@ -163,19 +164,40 @@ class WarehouseInbounds {
 
     @GetMapping(API_PATH + "/receipts/{receiptId}")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    ReceiptSource source(@PathVariable UUID receiptId) {
+    ReceiptSource source(@PathVariable UUID receiptId, @RequestParam(required = false) Long sourceVersion) {
         var receipt = receipt(receiptId.toString());
+        if (sourceVersion != null && sourceVersion < 1) throw ApiError.field("sourceVersion", "正式到货版本须为正整数");
+        if (sourceVersion != null && sourceVersion != receipt.sourceVersion()) return historicalSource(receipt, sourceVersion);
         if (!"POSTED".equals(receipt.status())) throw new ApiError(404, "RECEIPT_NOT_FOUND", "找不到正式到货的磅单");
         var lines = db.sql("""
                 SELECT p.contract_line_id, cl.specification->>'$.materialName' AS material_name, cl.specification->'$.specification' AS specification,
                     p.weighed_quantity, p.accepted_quantity, p.returned_quantity
                 FROM purchase_receipt_line p JOIN purchase_contract_line cl ON cl.id = p.contract_line_id
                 WHERE p.receipt_id = ? ORDER BY p.position
-                """).param(receipt.receiptId()).query((row, index) -> new SourceLine(row.getString("contract_line_id"),
-                ledger.specification(row, "specification"),
-                quantity(row.getBigDecimal("weighed_quantity")), quantity(row.getBigDecimal("accepted_quantity")),
-                quantity(row.getBigDecimal("returned_quantity")))).list();
+                """).param(receipt.receiptId()).query(this::mapSourceLine).list();
         return new ReceiptSource(receipt, lines);
+    }
+
+    private ReceiptSource historicalSource(Receipt receipt, long version) {
+        var snapshot = purchaseReceipts.formalHistory(receipt.receiptId(), version)
+                .orElseThrow(() -> new ApiError(404, "RECEIPT_NOT_FOUND", "找不到该版本的正式到货磅单"));
+        var specs = db.sql("""
+                SELECT cl.id, cl.specification->>'$.materialName' AS material_name, cl.specification->'$.specification' AS specification
+                FROM purchase_contract_line cl WHERE cl.contract_id = ?
+                """).param(snapshot.receipt().contractId()).query((row, index) ->
+                Map.entry(row.getString("id"), ledger.specification(row, "specification"))).list()
+                .stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+        var lines = snapshot.lines().stream().map(line -> new SourceLine(line.contractLineId(), specs.get(line.contractLineId()),
+                line.weighedQuantity(), line.acceptedQuantity(), line.returnedQuantity())).toList();
+        var old = snapshot.receipt();
+        return new ReceiptSource(new Receipt(old.receiptId(), version, "POSTED", old.deliveryNo(), old.contractNumber(),
+                receipt.contractStatus(), old.supplierName(), old.arrivedAt(), false), lines);
+    }
+
+    private SourceLine mapSourceLine(ResultSet row, int index) throws SQLException {
+        return new SourceLine(row.getString("contract_line_id"), ledger.specification(row, "specification"),
+                quantity(row.getBigDecimal("weighed_quantity")), quantity(row.getBigDecimal("accepted_quantity")),
+                quantity(row.getBigDecimal("returned_quantity")));
     }
 
     @GetMapping(API_PATH + "/inbounds")
@@ -200,7 +222,8 @@ class WarehouseInbounds {
     Page<InboundDetail> trace(@PathVariable UUID receiptId, @RequestParam(defaultValue = "1") int page,
                               @RequestParam(defaultValue = "20") int size) {
         validatePage(page, size);
-        String id = receipt(receiptId.toString()).receiptId();
+        var source = receipt(receiptId.toString());
+        String id = source.receiptId();
         long total = db.sql("SELECT COUNT(*) FROM warehouse_inbound i" + TRACEABLE_INBOUNDS)
                 .param("receiptId", id).query(Long.class).single();
         var items = paginate(db.sql(INBOUND_SELECT + TRACEABLE_INBOUNDS + " ORDER BY i.confirmed_at DESC, i.id")
@@ -210,7 +233,8 @@ class WarehouseInbounds {
                 .collect(Collectors.groupingBy(Movement::sourceId));
         var reversals = reversals(inboundIds);
         var traces = items.stream().map(inbound -> new InboundDetail(inbound, List.of(),
-                movements.getOrDefault(inbound.inboundId(), List.of()), List.of(), reversals.get(inbound.inboundId()), false)).toList();
+                movements.getOrDefault(inbound.inboundId(), List.of()), List.of(), reversals.get(inbound.inboundId()),
+                isPreparing(source, inbound))).toList();
         return new Page<>(traces, page, size, total);
     }
 
@@ -410,7 +434,11 @@ class WarehouseInbounds {
                 ? receiptLines(inbound.receiptId()) : List.<ReceiptLine>of();
         return new InboundDetail(inbound, lines(inbound.inboundId()), ledger.inboundMovements(ids), currentLines,
                 "REVERSED".equals(inbound.status()) ? reversals(ids).get(inbound.inboundId()) : null,
-                receipt.sourceVersion() == inbound.sourceVersion() && receipt.correctionPreparation());
+                isPreparing(receipt, inbound));
+    }
+
+    private static boolean isPreparing(Receipt receipt, Inbound inbound) {
+        return receipt.sourceVersion() == inbound.sourceVersion() && receipt.correctionPreparation();
     }
 
     private Map<String, Reversal> reversals(List<String> ids) {
