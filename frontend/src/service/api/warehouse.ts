@@ -34,7 +34,8 @@ export interface RegisteredMaterial {
   availableQuantity: string;
 }
 
-export type MaterialRequestStatus = 'PENDING_ISSUE' | 'PARTIALLY_ISSUED' | 'COMPLETED' | 'CANCELLED';
+export type MaterialRequestStatus = 'PENDING_ISSUE' | 'PARTIALLY_ISSUED' | 'STOP_PENDING' | 'REMAINDER_CLOSED' | 'COMPLETED' | 'CANCELLED';
+export type MaterialStopDecision = 'APPROVE' | 'REJECT';
 
 export interface IssueStock {
   batchId: string;
@@ -79,7 +80,8 @@ export interface MaterialRequestLine {
 export interface MaterialRequestDetail {
   request: MaterialRequest;
   lines: MaterialRequestLine[];
-  history: Array<{ action: 'SUBMITTED' | 'CANCELLED' | 'ISSUED'; actorName: string; reason: string | null; occurredAt: string }>;
+  history: Array<{ action: 'SUBMITTED' | 'CANCELLED' | 'ISSUED' | 'STOP_REQUESTED' | 'STOP_APPROVED' | 'STOP_REJECTED';
+    actorName: string; reason: string | null; occurredAt: string }>;
   issues: Array<{ issueId: string; number: string; actorName: string; occurredAt: string;
     allocations: Array<IssueAllocation & { allocationId: string; movementId: string; locationCode: string }> }>;
   canCancel: boolean;
@@ -497,6 +499,14 @@ export function submitMaterialRequest(data: MaterialRequestDraft & { requestId: 
 
 export function cancelMaterialRequest(id: string, data: { version: number; reason: string; requestId: string }) {
   return request<MaterialRequestDetail>({ url: materialRequests + '/' + id + '/cancel', method: 'post', data });
+}
+
+export function stopMaterialRequest(id: string, data: { version: number; reason: string; requestId: string }) {
+  return request<MaterialRequestDetail>({ url: materialRequests + '/' + id + '/stop', method: 'post', data });
+}
+
+export function reviewMaterialStop(id: string, data: { version: number; reason: string; requestId: string; decision: MaterialStopDecision }) {
+  return request<MaterialRequestDetail>({ url: materialRequests + '/' + id + '/stop/review', method: 'post', data });
 }
 
 export function fetchIssueStock(id: string, params: PageParams & { requestLineId: string }, signal: AbortSignal) {

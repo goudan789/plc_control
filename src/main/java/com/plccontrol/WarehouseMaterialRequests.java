@@ -36,7 +36,7 @@ class WarehouseMaterialRequests {
     private final WarehouseLedger ledger;
     private final WarehouseRequestScope scope;
 
-    enum Status { PENDING_ISSUE, PARTIALLY_ISSUED, COMPLETED, CANCELLED }
+    enum Status { PENDING_ISSUE, PARTIALLY_ISSUED, STOP_PENDING, REMAINDER_CLOSED, COMPLETED, CANCELLED }
 
     record Request(String materialRequestId, String number, String department, String purpose, String productionOrderNo,
                    Status status, long version, boolean hasIssued, String requestedBy, String requestedByName, String requestedAt) {}
@@ -88,11 +88,26 @@ class WarehouseMaterialRequests {
         }
     }
 
-    private record Cancellation(long version, String requestId, String reason) {
-        static Cancellation read(JsonNode body) {
+    private record ReasonInput(long version, String requestId, String reason) {
+        static ReasonInput read(JsonNode body) {
             PlanDraft.requireObject(body, Set.of("version", "requestId", "reason"), "");
-            return new Cancellation(PlanDraft.readVersion(body, true), PlanDraft.readId(body, "requestId", "", true).toString(),
+            return new ReasonInput(PlanDraft.readVersion(body, true), PlanDraft.readId(body, "requestId", "", true).toString(),
                     PlanDraft.text(body, "reason", "", 500, true));
+        }
+    }
+
+    private enum StopDecision { APPROVE, REJECT }
+
+    private record StopReviewInput(long version, String requestId, StopDecision decision, String reason) {
+        static StopReviewInput read(JsonNode body) {
+            PlanDraft.requireObject(body, Set.of("version", "requestId", "decision", "reason"), "");
+            var decision = switch (PlanDraft.text(body, "decision", "", 12, true)) {
+                case "APPROVE" -> StopDecision.APPROVE;
+                case "REJECT" -> StopDecision.REJECT;
+                default -> throw ApiError.field("decision", "请选择确认结清或驳回");
+            };
+            return new StopReviewInput(PlanDraft.readVersion(body, true), PlanDraft.readId(body, "requestId", "", true).toString(),
+                    decision, PlanDraft.text(body, "reason", "", 500, true));
         }
     }
 
@@ -166,7 +181,7 @@ class WarehouseMaterialRequests {
     @PostMapping("/{materialRequestId}/cancel")
     @Transactional(isolation = Isolation.READ_COMMITTED)
     Detail cancel(@RequestAttribute(PRINCIPAL) Access.Principal principal, @PathVariable UUID materialRequestId, @RequestBody JsonNode body) {
-        var input = Cancellation.read(body);
+        var input = ReasonInput.read(body);
         String id = materialRequestId.toString();
         String actor = principal.userId();
         ledger.lock();
@@ -174,14 +189,64 @@ class WarehouseMaterialRequests {
         var current = find(id, department);
         if (!current.requestedBy().equals(actor)) throw new ApiError(403, "FORBIDDEN", "只有原申请人可以撤单");
         return ledger.replay(actor, "CANCEL_MATERIAL_REQUEST", id, input.requestId(), input, Detail.class).orElseGet(() -> {
-            if (current.version() != input.version()) {
-                throw new ApiError(409, "VERSION_CONFLICT", "领料单已更新，请刷新").with("version", current.version());
-            }
+            requireVersion(current, input.version());
             if (!canCancel(current, actor)) throw new ApiError(409, "REQUEST_NOT_CANCELLABLE", "只有尚未发料的待发单可以撤销");
             db.sql("UPDATE warehouse_material_request SET status = 'CANCELLED', version = version + 1 WHERE id = ?").param(id).update();
             appendEvent(id, "CANCELLED", actor, input.reason());
             return ledger.remember(actor, "CANCEL_MATERIAL_REQUEST", id, input.requestId(), input, detail(find(id, department), actor));
         });
+    }
+
+    @PostMapping("/{materialRequestId}/stop")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail stop(@PathVariable UUID materialRequestId, @RequestAttribute(PRINCIPAL) Access.Principal principal, @RequestBody JsonNode body) {
+        if (!maySubmit(principal)) throw new ApiError(403, "FORBIDDEN", "车间人员或管理员可以申请停止待发");
+        var input = ReasonInput.read(body);
+        String id = materialRequestId.toString();
+        String actor = principal.userId();
+        ledger.lock();
+        String department = scope.department(principal);
+        var order = find(id, department);
+        return ledger.replay(actor, "REQUEST_MATERIAL_STOP", id, input.requestId(), input, Detail.class).orElseGet(() -> {
+            requireVersion(order, input.version());
+            if (order.status() != Status.PARTIALLY_ISSUED) {
+                throw new ApiError(409, "REQUEST_STOP_NOT_ALLOWED", "只有已发过料且仍有待发量的领料单可以申请停止");
+            }
+            changeStopStatus(id, Status.STOP_PENDING, "STOP_REQUESTED", actor, input.reason());
+            return ledger.remember(actor, "REQUEST_MATERIAL_STOP", id, input.requestId(), input, detail(find(id, department), actor));
+        });
+    }
+
+    @PostMapping("/{materialRequestId}/stop/review")
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    Detail reviewStop(@PathVariable UUID materialRequestId, @RequestAttribute(PRINCIPAL) Access.Principal principal, @RequestBody JsonNode body) {
+        var input = StopReviewInput.read(body);
+        String id = materialRequestId.toString();
+        String actor = principal.userId();
+        ledger.lock();
+        return ledger.replay(actor, "REVIEW_MATERIAL_STOP", id, input.requestId(), input, Detail.class).orElseGet(() -> {
+            var order = find(id, null);
+            requireVersion(order, input.version());
+            if (order.status() != Status.STOP_PENDING) {
+                throw new ApiError(409, "REQUEST_STOP_NOT_PENDING", "该领料单没有待处理的停止申请");
+            }
+            if (input.decision() == StopDecision.APPROVE) {
+                db.sql("""
+                        UPDATE warehouse_material_request_line
+                        SET closed_quantity = requested_quantity - issued_quantity WHERE request_id = ?
+                        """).param(id).update();
+                changeStopStatus(id, Status.REMAINDER_CLOSED, "STOP_APPROVED", actor, input.reason());
+            } else {
+                changeStopStatus(id, Status.PARTIALLY_ISSUED, "STOP_REJECTED", actor, input.reason());
+            }
+            return ledger.remember(actor, "REVIEW_MATERIAL_STOP", id, input.requestId(), input, detail(find(id, null), actor));
+        });
+    }
+
+    private void changeStopStatus(String id, Status status, String event, String actor, String reason) {
+        db.sql("UPDATE warehouse_material_request SET status = ?, version = version + 1 WHERE id = ?")
+                .params(status.name(), id).update();
+        appendEvent(id, event, actor, reason);
     }
 
     @GetMapping("/{materialRequestId}/issue-stock")
@@ -216,9 +281,7 @@ class WarehouseMaterialRequests {
         ledger.lock();
         return ledger.replay(actor, action, id, input.requestId().toString(), input, Detail.class).orElseGet(() -> {
             var order = find(id, null);
-            if (order.version() != input.version()) {
-                throw new ApiError(409, "VERSION_CONFLICT", "领料单已更新，请刷新").with("version", order.version());
-            }
+            requireVersion(order, input.version());
             requireIssuable(order);
             String issueId = UUID.randomUUID().toString();
             db.sql("INSERT INTO warehouse_material_issue(id, request_id, actor_id, occurred_at) VALUES (?, ?, ?, UTC_TIMESTAMP(6))")
@@ -258,8 +321,17 @@ class WarehouseMaterialRequests {
     }
 
     private static void requireIssuable(Request order) {
+        if (order.status() == Status.STOP_PENDING) {
+            throw new ApiError(409, "REQUEST_STOP_PENDING", "停止待发申请正在处理，发料已暂停");
+        }
         if (order.status() != Status.PENDING_ISSUE && order.status() != Status.PARTIALLY_ISSUED) {
             throw new ApiError(409, "REQUEST_NOT_ISSUABLE", "此领料单没有可继续发料的余量");
+        }
+    }
+
+    private static void requireVersion(Request order, long version) {
+        if (order.version() != version) {
+            throw new ApiError(409, "VERSION_CONFLICT", "领料单已更新，请刷新").with("version", order.version());
         }
     }
 

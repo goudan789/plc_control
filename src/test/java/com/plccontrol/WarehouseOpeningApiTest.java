@@ -292,6 +292,126 @@ class WarehouseOpeningApiTest {
         }
     }
 
+    @Test
+    void warehouseStopRemainderApprovesTwoTonnesWithoutPostingStock() {
+        var flow = partiallyIssued();
+        var peer = login("press2");
+        var stop = stopRequest(2, "生产计划减量");
+        var pending = api(POST, flow.path() + "/stop", peer, stop, 200);
+        assertThat(pending.at("/request/status").asText()).isEqualTo("STOP_PENDING");
+        assertThat(pending.at("/lines/0/pendingQuantity").asText()).isEqualTo("2.000");
+        assertThat(pending.at("/history/2/actorName").asText()).isEqualTo("press2");
+        assertThat(api(POST, flow.path() + "/stop", peer, stop, 200)).isEqualTo(pending);
+        assertThat(api(GET, "/warehouse/material-requests?status=STOP_PENDING&keyword=" + pending.at("/request/number").asText(),
+                keeper, null, 200).path("total").asInt()).isOne();
+        assertThat(api(POST, flow.path() + "/issues", keeper, remainingIssue(flow, 3), 409).path("code").asText())
+                .isEqualTo("REQUEST_STOP_PENDING");
+        var review = stopReview(3, "APPROVE", "确认车间无需余料");
+        api(POST, flow.path() + "/stop/review", peer, review, 403);
+        var closed = api(POST, flow.path() + "/stop/review", keeper, review, 200);
+        assertThat(closed.at("/request/status").asText()).isEqualTo("REMAINDER_CLOSED");
+        assertThat(closed.at("/lines/0/issuedQuantity").asText()).isEqualTo("8.000");
+        assertThat(closed.at("/lines/0/closedQuantity").asText()).isEqualTo("2.000");
+        assertThat(closed.at("/lines/0/pendingQuantity").asText()).isEqualTo("0.000");
+        assertThat(closed.at("/history/3/reason").asText()).isEqualTo("确认车间无需余料");
+        assertThat(closed.at("/history/3/action").asText()).isEqualTo("STOP_APPROVED");
+        assertThat(closed.at("/issues/0")).isEqualTo(pending.at("/issues/0"));
+        assertThat(api(POST, flow.path() + "/stop/review", keeper, review, 200)).isEqualTo(closed);
+        assertThat(api(GET, flow.path(), peer, null, 200)).isEqualTo(closed);
+        api(POST, flow.path() + "/stop", peer, stopRequest(4, "重复要求"), 409);
+        assertThat(api(GET, "/warehouse/stocks/summary?materialCode=" + flow.code(), keeper, null, 200)
+                .at("/items/0/availableQuantity").asText()).isEqualTo("2.000");
+    }
+
+    @Test
+    void warehouseStopRemainderRejectionRequiresAReasonAndRestoresIssuance() {
+        var flow = partiallyIssued();
+        var offDepartment = login("machining1");
+        var neverIssued = requestMaterial(flow.requester(), flow.opening(), "1");
+        api(POST, neverIssued + "/stop", flow.requester(), stopRequest(1, "尚未发料"), 409);
+        api(POST, flow.path() + "/stop", keeper, stopRequest(2, "替车间申请"), 403);
+        api(POST, flow.path() + "/stop", offDepartment, stopRequest(2, "跨车间申请"), 404);
+        api(POST, flow.path() + "/stop", flow.requester(), action(2), 400);
+        api(POST, flow.path() + "/stop", flow.requester(), stopRequest(2, "暂不用料"), 200);
+        api(POST, flow.path() + "/stop", flow.requester(), stopRequest(3, "已有待处理申请"), 409);
+        api(POST, flow.path() + "/stop/review", keeper, stopReview(3, "REJECT", "   "), 400);
+        assertThat(api(GET, flow.path(), keeper, null, 200).at("/request/status").asText()).isEqualTo("STOP_PENDING");
+        var rejected = api(POST, flow.path() + "/stop/review", keeper, stopReview(3, "REJECT", "生产仍需补料"), 200);
+        assertThat(rejected.at("/request/status").asText()).isEqualTo("PARTIALLY_ISSUED");
+        assertThat(rejected.at("/lines/0/pendingQuantity").asText()).isEqualTo("2.000");
+        assertThat(rejected.at("/lines/0/closedQuantity").asText()).isEqualTo("0.000");
+        assertThat(rejected.at("/history/3/action").asText()).isEqualTo("STOP_REJECTED");
+        assertThat(rejected.at("/history/3/reason").asText()).isEqualTo("生产仍需补料");
+        var completed = api(POST, flow.path() + "/issues", keeper, remainingIssue(flow, 4), 201);
+        assertThat(completed.at("/request/status").asText()).isEqualTo("COMPLETED");
+        assertThat(completed.at("/lines/0/issuedQuantity").asText()).isEqualTo("10.000");
+        api(POST, flow.path() + "/stop", flow.requester(), stopRequest(5, "已经发完"), 409);
+    }
+
+    @Test
+    void warehouseStopRemainderAndIssuanceSerializeForTheSameRequest() throws Exception {
+        var flow = partiallyIssued();
+        var start = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var stop = workers.submit(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return exchange(POST, flow.path() + "/stop", flow.requester(), stopRequest(2, "车间调整"));
+            });
+            var issue = workers.submit(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return exchange(POST, flow.path() + "/issues", keeper, remainingIssue(flow, 2));
+            });
+            int stopStatus = stop.get(15, TimeUnit.SECONDS).getStatusCode().value();
+            int issueStatus = issue.get(15, TimeUnit.SECONDS).getStatusCode().value();
+            var current = api(GET, flow.path(), flow.requester(), null, 200);
+            if (stopStatus == 200) {
+                assertThat(issueStatus).isEqualTo(409);
+                assertThat(current.at("/request/status").asText()).isEqualTo("STOP_PENDING");
+                assertThat(current.at("/lines/0/issuedQuantity").asText()).isEqualTo("8.000");
+                assertThat(current.at("/lines/0/pendingQuantity").asText()).isEqualTo("2.000");
+                assertThat(current.path("issues").size()).isOne();
+            } else {
+                assertThat(stopStatus).isEqualTo(409);
+                assertThat(issueStatus).isEqualTo(201);
+                assertThat(current.at("/request/status").asText()).isEqualTo("COMPLETED");
+                assertThat(current.at("/lines/0/issuedQuantity").asText()).isEqualTo("10.000");
+                assertThat(current.at("/lines/0/pendingQuantity").asText()).isEqualTo("0.000");
+                assertThat(current.path("issues").size()).isEqualTo(2);
+            }
+            assertThat(current.at("/lines/0/closedQuantity").asText()).isEqualTo("0.000");
+            assertThat(current.at("/request/version").asInt()).isEqualTo(3);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private record PartialIssue(String path, String line, JsonNode opening, String bin, String code, String requester) {}
+
+    private PartialIssue partiallyIssued() {
+        String bin = location();
+        String code = "STOP-" + UUID.randomUUID();
+        var opening = issueStock(bin, code, "10");
+        var requester = login("press1");
+        String path = requestMaterial(requester, opening, "10");
+        String line = api(GET, path, requester, null, 200).at("/lines/0/requestLineId").asText();
+        api(POST, path + "/issues", keeper, issueCommand(line, opening, bin, "8"), 201);
+        return new PartialIssue(path, line, opening, bin, code, requester);
+    }
+
+    private Map<String, Object> stopReview(int version, String decision, String reason) {
+        return Map.of("version", version, "requestId", UUID.randomUUID(), "decision", decision, "reason", reason);
+    }
+
+    private Map<String, Object> stopRequest(int version, String reason) {
+        return Map.of("version", version, "requestId", UUID.randomUUID(), "reason", reason);
+    }
+
+    private Map<String, Object> remainingIssue(PartialIssue flow, int version) {
+        return Map.of("version", version, "requestId", UUID.randomUUID(), "allocations",
+                List.of(allocate(flow.line(), flow.opening(), flow.bin(), "2")));
+    }
+
     private Map<String, Object> issueCommand(String line, JsonNode opening, String bin, String quantity) {
         return Map.of("version", 1, "requestId", UUID.randomUUID(), "allocations", List.of(allocate(line, opening, bin, quantity)));
     }

@@ -3,7 +3,7 @@ import { computed, h, onMounted, ref, watch } from 'vue';
 import { NButton, NTag } from 'naive-ui';
 import type { DataTableColumns } from 'naive-ui';
 import { RouterLink, useRoute } from 'vue-router';
-import { confirmMaterialIssue, fetchMaterialRequestByIssue } from '@/service/api/warehouse';
+import { confirmMaterialIssue, fetchMaterialRequestByIssue, reviewMaterialStop, stopMaterialRequest } from '@/service/api/warehouse';
 import type { IssueAllocation } from '@/service/api/warehouse';
 import { cancelMaterialRequest, fetchMaterialRequest, fetchMaterialRequests, fetchRequestDepartments, fetchRequestStock, submitMaterialRequest } from '@/service/api/warehouse';
 import type { MaterialRequest, MaterialRequestDetail, MaterialRequestDraft, MaterialRequestStatus, RegisteredMaterial } from '@/service/api/warehouse';
@@ -16,9 +16,20 @@ const auth = useAuthStore();
 const route = useRoute();
 const canIssue = auth.userInfo.roles.includes('WAREHOUSE_KEEPER');
 const statusLabels: Record<MaterialRequestStatus, string> = {
-  PENDING_ISSUE: '待发料', PARTIALLY_ISSUED: '部分已发', COMPLETED: '全部完成', CANCELLED: '已撤销'
+  PENDING_ISSUE: '待发料', PARTIALLY_ISSUED: '部分已发', STOP_PENDING: '停止待审核', REMAINDER_CLOSED: '余量已结清',
+  COMPLETED: '全部完成', CANCELLED: '已撤销'
 };
-const historyLabels = { SUBMITTED: '提交申请', ISSUED: '确认发料', CANCELLED: '撤销申请' } as const;
+const historyLabels = {
+  SUBMITTED: '提交申请', ISSUED: '确认发料', CANCELLED: '撤销申请',
+  STOP_REQUESTED: '申请停止待发', STOP_APPROVED: '确认结清余量', STOP_REJECTED: '驳回停止申请'
+} as const;
+const reasonActions = {
+  cancel: { title: '撤销领料申请', label: '撤销原因', button: '确认撤单', type: 'error' },
+  stop: { title: '申请停止待发余量', label: '停止原因', button: '提交停止申请', type: 'primary' },
+  approve: { title: '确认结清待发余量', label: '结清原因', button: '确认结清', type: 'primary' },
+  reject: { title: '驳回停止申请', label: '驳回原因', button: '确认驳回', type: 'error' }
+} as const;
+type ReasonAction = keyof typeof reasonActions;
 const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({ value, label }));
 const departments = ref<string[]>([]);
 const canSubmit = ref(false);
@@ -45,10 +56,11 @@ const selectedId = ref<string>();
 const detail = ref<MaterialRequestDetail>();
 const detailLoading = ref(false);
 const detailError = ref('');
-const cancellation = ref<MaterialRequest>();
-const cancelling = ref(false);
+const reasonAction = ref<{ order: MaterialRequest; action: ReasonAction }>();
+const reasonDialog = computed(() => reasonAction.value ? reasonActions[reasonAction.value.action] : undefined);
+const reasonBusy = ref(false);
 const reason = ref('');
-const cancelError = ref('');
+const reasonError = ref('');
 const ids = requestIds();
 const issuing = ref<MaterialRequestDetail>();
 const issueBusy = ref(false);
@@ -190,36 +202,56 @@ async function submit(draft: MaterialRequestDraft) {
   }
 }
 
-function askCancel() {
-  if (!detail.value?.canCancel) return;
-  cancellation.value = detail.value.request;
+function openReasonDialog(action: ReasonAction) {
+  if (!detail.value) return;
+  reasonAction.value = { order: detail.value.request, action };
   reason.value = '';
-  cancelError.value = '';
+  reasonError.value = '';
 }
 
-async function confirmCancel() {
-  const current = cancellation.value;
+async function confirmReasonAction() {
+  const current = reasonAction.value;
   const explanation = reason.value.trim();
-  if (cancelling.value || !current || !explanation) return;
-  if (selectedId.value !== current.materialRequestId || detail.value?.request.version !== current.version) {
-    cancelError.value = '当前领料单已切换或更新，请重新打开撤单。';
+  if (reasonBusy.value || !current || !explanation) return;
+  const { materialRequestId: id, version } = current.order;
+  if (selectedId.value !== id || detail.value?.request.version !== version) {
+    reasonError.value = '当前领料单已切换或更新，请重新打开操作。';
     return;
   }
-  const input = { version: current.version, reason: explanation };
-  cancelError.value = '';
-  cancelling.value = true;
+  const input = { version, reason: explanation };
+  const actionKey = current.action + '-' + id;
+  const command = { ...input, requestId: ids.for(actionKey, input) };
+  reasonError.value = '';
+  reasonBusy.value = true;
   try {
-    const result = await cancelMaterialRequest(current.materialRequestId, { ...input, requestId: ids.for(current.materialRequestId, input) });
+    const result = await (() => {
+      switch (current.action) {
+        case 'cancel': return cancelMaterialRequest(id, command);
+        case 'stop': return stopMaterialRequest(id, command);
+        case 'approve': return reviewMaterialStop(id, { ...command, decision: 'APPROVE' });
+        case 'reject': return reviewMaterialStop(id, { ...command, decision: 'REJECT' });
+      }
+    })();
     if (result.data) {
-      ids.acknowledge(current.materialRequestId, input);
+      ids.acknowledge(actionKey, input);
       detail.value = result.data;
-      cancellation.value = undefined;
+      reasonAction.value = undefined;
       refresh.value++;
     } else {
-      cancelError.value = result.error?.response?.data?.message || '未收到撤单结果，可按原内容重试。';
+      const failure = result.error?.response?.data;
+      reasonError.value = failure?.message || '未收到操作结果，可按原内容重试。';
+      if (failure?.code === 'VERSION_CONFLICT') {
+        const latest = await fetchMaterialRequest(id, new AbortController().signal);
+        if (selectedId.value === id && latest.data) {
+          detail.value = latest.data;
+          refresh.value++;
+          detailError.value = '领料单已更新，请核对最新状态后操作。';
+          reasonAction.value = undefined;
+        }
+      }
     }
   } finally {
-    cancelling.value = false;
+    reasonBusy.value = false;
   }
 }
 
@@ -231,8 +263,8 @@ const requestColumns: DataTableColumns<MaterialRequest> = [
   { title: '生产工单号', key: 'productionOrderNo', minWidth: 135, render: row => row.productionOrderNo ?? '—' },
   { title: '申请人', key: 'requestedByName', minWidth: 95 },
   { title: '申请时间', key: 'requestedAt', minWidth: 145, render: row => warehouseTime(row.requestedAt) },
-  { title: '状态', key: 'status', width: 95, render: row =>
-    h(NTag, { type: row.status === 'PENDING_ISSUE' ? 'warning' : 'default', size: 'small' }, () => statusLabels[row.status]) }
+  { title: '状态', key: 'status', width: 115, render: row =>
+    h(NTag, { type: ['PENDING_ISSUE', 'STOP_PENDING'].includes(row.status) ? 'warning' : 'default', size: 'small' }, () => statusLabels[row.status]) }
 ];
 
 const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
@@ -264,6 +296,9 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
         </NFormItem>
         <NFormItem label="状态"><NSelect v-model:value="search.status" class="min-w-130px" clearable :options="statusOptions" /></NFormItem>
         <NFormItem><NButton type="primary" attr-type="submit">查询</NButton></NFormItem>
+        <NFormItem v-if="canIssue">
+          <NButton secondary @click="search.status = 'STOP_PENDING'; applyRequests()">待处理停止申请</NButton>
+        </NFormItem>
       </NForm>
       <NDataTable class="mt-16px" :columns="requestColumns" :data="requests" :loading="loading" :scroll-x="875" />
     </template>
@@ -289,9 +324,9 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
       @submit="submit" @close="creating = false" />
   </NModal>
 
-  <NDrawer :show="Boolean(selectedId)" width="min(850px, 100vw)" :mask-closable="!cancelling && !issueBusy" :close-on-esc="!cancelling && !issueBusy"
-    @update:show="show => { if (!show && !cancelling && !issueBusy) { selectedId = undefined; cancellation = undefined; } }">
-    <NDrawerContent title="领料单详情" :closable="!cancelling && !issueBusy">
+  <NDrawer :show="Boolean(selectedId)" width="min(850px, 100vw)" :mask-closable="!reasonBusy && !issueBusy" :close-on-esc="!reasonBusy && !issueBusy"
+    @update:show="show => { if (!show && !reasonBusy && !issueBusy) { selectedId = undefined; reasonAction = undefined; } }">
+    <NDrawerContent title="领料单详情" :closable="!reasonBusy && !issueBusy">
       <NAlert v-if="detailError" type="error">{{ detailError }}</NAlert>
       <NSpin :show="detailLoading">
         <template v-if="detail">
@@ -304,15 +339,18 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
             <NDescriptionsItem label="申请人">{{ detail.request.requestedByName }}</NDescriptionsItem>
             <NDescriptionsItem label="申请时间">{{ warehouseTime(detail.request.requestedAt) }}</NDescriptionsItem>
           </NDescriptions>
+          <NAlert v-if="detail.request.status === 'STOP_PENDING'" class="mb-16px" type="warning">
+            停止申请待仓管处理，剩余物料已暂停发放。
+          </NAlert>
           <div class="overflow-x-auto">
             <NTable size="small" class="min-w-580px">
-              <thead><tr><th>物料</th><th>规格</th><th>单位</th><th>申请量</th><th>已发量</th><th>待发量</th></tr></thead>
+              <thead><tr><th>物料</th><th>规格</th><th>单位</th><th>申请量</th><th>已发量</th><th>待发量</th><th>结清量</th></tr></thead>
               <tbody>
                 <tr v-for="line in detail.lines" :key="line.requestLineId">
                   <td>{{ line.specification.materialCode }} · {{ line.specification.materialName }}</td>
                   <td>{{ specificationLabel(line.specification) }}</td>
                   <td>{{ line.specification.unit }}</td><td>{{ line.requestedQuantity }}</td>
-                  <td>{{ line.issuedQuantity }}</td><td>{{ line.pendingQuantity }}</td>
+                  <td>{{ line.issuedQuantity }}</td><td>{{ line.pendingQuantity }}</td><td>{{ line.closedQuantity }}</td>
                 </tr>
               </tbody>
             </NTable>
@@ -347,11 +385,16 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
               :title="historyLabels[record.action]" :time="warehouseTime(record.occurredAt)"
               :content="record.actorName + (record.reason ? ' · ' + record.reason : '')" />
           </NTimeline>
-          <div v-if="detail.canCancel" class="mt-16px flex justify-end">
-            <NButton secondary type="error" @click="askCancel">撤销申请</NButton>
-          </div>
-          <div v-if="canIssue && ['PENDING_ISSUE', 'PARTIALLY_ISSUED'].includes(detail.request.status)" class="mt-16px flex justify-end">
-            <NButton type="primary" @click="issueError = ''; issuing = detail">登记实际发料</NButton>
+          <div class="mt-16px flex flex-wrap justify-end gap-8px">
+            <NButton v-if="detail.canCancel" secondary type="error" @click="openReasonDialog('cancel')">撤销申请</NButton>
+            <NButton v-if="canSubmit && detail.request.status === 'PARTIALLY_ISSUED'" secondary type="warning"
+              @click="openReasonDialog('stop')">申请停止待发</NButton>
+            <NButton v-if="canIssue && ['PENDING_ISSUE', 'PARTIALLY_ISSUED'].includes(detail.request.status)" type="primary"
+              @click="issueError = ''; issuing = detail">登记实际发料</NButton>
+            <template v-if="canIssue && detail.request.status === 'STOP_PENDING'">
+              <NButton secondary type="error" @click="openReasonDialog('reject')">驳回停止申请</NButton>
+              <NButton type="primary" @click="openReasonDialog('approve')">结清待发余量</NButton>
+            </template>
           </div>
         </template>
       </NSpin>
@@ -364,17 +407,17 @@ const stockColumns = computed<DataTableColumns<RegisteredMaterial>>(() => [
     <IssueForm v-if="issuing" :order="issuing" :busy="issueBusy" @confirm="postIssue" @close="issuing = undefined" />
   </NModal>
 
-  <NModal :show="Boolean(cancellation)" preset="card" title="撤销领料申请" class="max-w-[min(500px,calc(100vw-32px))]"
-    :closable="!cancelling" :mask-closable="!cancelling" :close-on-esc="!cancelling"
-    @update:show="show => { if (!show && !cancelling) cancellation = undefined; }">
-    <NAlert v-if="cancelError" type="error" class="mb-16px">{{ cancelError }}</NAlert>
-    <NForm :disabled="cancelling" @submit.prevent="confirmCancel">
-      <NFormItem label="撤销原因" required>
-        <NInput v-model:value="reason" type="textarea" :maxlength="500" :input-props="{ 'aria-label': '撤销原因' }" />
+  <NModal :show="Boolean(reasonAction)" preset="card" :title="reasonDialog?.title" class="max-w-[min(500px,calc(100vw-32px))]"
+    :closable="!reasonBusy" :mask-closable="!reasonBusy" :close-on-esc="!reasonBusy"
+    @update:show="show => { if (!show && !reasonBusy) reasonAction = undefined; }">
+    <NAlert v-if="reasonError" type="error" class="mb-16px">{{ reasonError }}</NAlert>
+    <NForm v-if="reasonDialog" :disabled="reasonBusy" @submit.prevent="confirmReasonAction">
+      <NFormItem :label="reasonDialog.label" required>
+        <NInput v-model:value="reason" type="textarea" :maxlength="500" :input-props="{ 'aria-label': reasonDialog.label }" />
       </NFormItem>
       <div class="flex justify-end gap-8px">
-        <NButton :disabled="cancelling" @click="cancellation = undefined">返回</NButton>
-        <NButton type="error" attr-type="submit" :loading="cancelling" :disabled="!reason.trim()">确认撤单</NButton>
+        <NButton :disabled="reasonBusy" @click="reasonAction = undefined">返回</NButton>
+        <NButton :type="reasonDialog.type" attr-type="submit" :loading="reasonBusy" :disabled="!reason.trim()">{{ reasonDialog.button }}</NButton>
       </div>
     </NForm>
   </NModal>

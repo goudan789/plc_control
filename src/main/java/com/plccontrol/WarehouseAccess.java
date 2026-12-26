@@ -64,6 +64,7 @@ class WarehouseAccess implements WebMvcConfigurer, HandlerInterceptor {
             return (MATERIAL_REQUESTS + "/{materialRequestId}").equals(pattern)
                     || (MATERIAL_REQUESTS + "/departments").equals(pattern);
         }
-        return (MATERIAL_REQUESTS + "/{materialRequestId}/cancel").equals(pattern);
+        return (MATERIAL_REQUESTS + "/{materialRequestId}/cancel").equals(pattern)
+                || (MATERIAL_REQUESTS + "/{materialRequestId}/stop").equals(pattern);
     }
 }
