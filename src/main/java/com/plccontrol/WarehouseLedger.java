@@ -54,10 +54,10 @@ class WarehouseLedger {
             )
             """;
     private static final String STOCK_ROWS = "FROM stock " + STOCK_JOINS;
-    private static final String AVAILABLE_SUM = "SUM(CASE WHEN l.frozen THEN 0 ELSE stock.balance END)";
+    private static final String AVAILABLE_SUM = "SUM(CASE WHEN l.frozen THEN 0 ELSE %s END)";
     private static final String SUMMARY_ROWS = "SELECT " + SPEC_KEY + """
                  AS spec_key, MIN(b.material_name) AS material_name, SUM(stock.balance) AS on_hand,
-                """ + AVAILABLE_SUM + """
+                """ + AVAILABLE_SUM.formatted("stock.balance") + """
                  AS available,
                 SUM(CASE WHEN opening.id IS NULL THEN 0 ELSE stock.balance END) AS opening_quantity
             """ + STOCK_ROWS + FILTER + " GROUP BY spec_key";
@@ -71,7 +71,7 @@ class WarehouseLedger {
     record Location(String locationId, String code, String name, long version, boolean frozen) {}
     record Filters(String materialCode, String unit, String locationId, String batchId, String deliveryNo, String specificationKey) {}
     record Page<T>(List<T> items, int page, int size, long total) {}
-    record RegisteredSpecification(String specificationId, MaterialSpecification specification, String availableQuantity) {}
+    record RegisteredSpecification(String specificationId, MaterialSpecification specification, String specificationKey, String availableQuantity) {}
     record MaterialSpecification(String materialName, String materialCode, String material, String grade, String unit,
                                  String widthMm, String thicknessMm, String widthToleranceMm, String thicknessToleranceMm) {
         MaterialSpecification(String name, ContractAllocations.Specification identity) {
@@ -326,30 +326,47 @@ class WarehouseLedger {
         return new MaterialSpecification(row.getString("material_name"), read(row.getString(column), ContractAllocations.Specification.class));
     }
 
-    Page<RegisteredSpecification> registeredSpecifications(String keyword, String materialCode, String unit, int page, int size) {
+    Page<RegisteredSpecification> registeredSpecifications(String keyword, Filters filter, int page, int size) {
         String candidates = """
-                SELECT MIN(b.id) AS specification_id FROM warehouse_batch b
+                SELECT MIN(b.id) AS specification_id,
+                """ + SPEC_KEY + """
+                 AS spec_key FROM warehouse_batch b
                 WHERE (:keyword IS NULL OR LOCATE(:keyword, b.material_name) > 0
                     OR LOCATE(:keyword, b.specification->>'$.materialCode') > 0)
                     AND (:materialCode IS NULL OR LOCATE(:materialCode, b.specification->>'$.materialCode') > 0)
                     AND (:unit IS NULL OR (b.specification->>'$.unit') COLLATE utf8mb4_bin = :unit)
-                GROUP BY
-                """ + " " + SPEC_KEY;
-        long total = db.sql("SELECT COUNT(*) FROM (" + candidates + ") candidates")
-                .param("keyword", keyword).param("materialCode", materialCode).param("unit", unit).query(Long.class).single();
-        String available = "SELECT " + SPEC_KEY + " AS spec_key, " + AVAILABLE_SUM + " AS quantity "
-                + STOCK_ROWS + " GROUP BY spec_key";
-        var items = paginate(db.sql(BALANCES + ", availability AS (" + available + ") " + """
-                SELECT b.id, b.material_name, b.specification, COALESCE(a.quantity, 0) AS available
-                FROM (
-                """ + candidates + """
-                ) candidates JOIN warehouse_batch b ON b.id = candidates.specification_id
-                LEFT JOIN availability a ON a.spec_key =
-                """ + SPEC_KEY + " ORDER BY b.material_name, b.id")
-                .param("keyword", keyword).param("materialCode", materialCode).param("unit", unit), page, size)
+                    AND (:specificationKey IS NULL OR :specificationKey =
+                """ + SPEC_KEY + ") GROUP BY spec_key";
+        long total = specificationQuery("SELECT COUNT(*) FROM (" + candidates + ") candidates", keyword, filter)
+                .query(Long.class).single();
+        String inventory = "WITH candidates AS (" + candidates + "), " + """
+                selection AS (
+                    SELECT b.id, b.material_name, b.specification, candidates.spec_key
+                    FROM candidates JOIN warehouse_batch b ON b.id = candidates.specification_id
+                    ORDER BY b.material_name, b.id LIMIT :size OFFSET :offset
+                ), availability AS (
+                    SELECT selection.id,
+                """ + AVAILABLE_SUM.formatted("m.quantity") + """
+                     AS quantity
+                    FROM selection JOIN warehouse_batch b ON selection.spec_key =
+                """ + SPEC_KEY + """
+                    JOIN warehouse_stock_movement m ON m.batch_id = b.id
+                    JOIN warehouse_location l ON l.id = m.location_id
+                    GROUP BY selection.id
+                )
+                SELECT selection.*, COALESCE(a.quantity, 0) AS available
+                FROM selection LEFT JOIN availability a ON a.id = selection.id
+                ORDER BY selection.material_name, selection.id
+                """;
+        var items = paginate(specificationQuery(inventory, keyword, filter), page, size)
                 .query((row, index) -> new RegisteredSpecification(row.getString("id"), specification(row, "specification"),
-                        quantity(row.getBigDecimal("available")))).list();
+                        row.getString("spec_key"), quantity(row.getBigDecimal("available")))).list();
         return new Page<>(items, page, size, total);
+    }
+
+    private JdbcClient.StatementSpec specificationQuery(String sql, String keyword, Filters filter) {
+        return db.sql(sql).param("keyword", keyword).param("materialCode", filter.materialCode())
+                .param("unit", filter.unit()).param("specificationKey", filter.specificationKey());
     }
 
     Optional<MaterialSpecification> registeredSpecification(UUID id) {

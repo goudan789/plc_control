@@ -18,12 +18,16 @@ export function specificationLabel(spec: MaterialSpecification) {
 
 export function requestIds() {
   const pending = new Map<string, string>();
+  const keyFor = (action: string, body: object) => action + JSON.stringify(body);
   return {
     for(action: string, body: object) {
-      const key = action + JSON.stringify(body);
+      const key = keyFor(action, body);
       const id = pending.get(key) ?? crypto.randomUUID();
       pending.set(key, id);
       return id;
+    },
+    acknowledge(action: string, body: object) {
+      pending.delete(keyFor(action, body));
     },
     clear() {
       pending.clear();

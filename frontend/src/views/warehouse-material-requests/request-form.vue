@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
-import { fetchRegisteredSpecifications } from '@/service/api/warehouse';
+import { fetchRequestStock } from '@/service/api/warehouse';
 import type { MaterialRequestDraft, RegisteredMaterial } from '@/service/api/warehouse';
 import { specificationLabel } from '../warehouse-shared';
 
@@ -12,19 +12,28 @@ const orderNumber = ref('');
 const newLine = (material?: RegisteredMaterial) => ({ key: crypto.randomUUID(), material, quantity: '' });
 const lines = ref([newLine(props.initialMaterial)]);
 const keyword = ref('');
+const specificationPage = ref(1);
+const specificationPageSize = 20;
+const specificationTotal = ref(0);
 const matches = ref<RegisteredMaterial[]>([]);
 const error = ref('');
 const searchError = ref('');
 const searching = ref(false);
 
-watch(keyword, async (value, _previous, onCleanup) => {
+function updateKeyword(value: string) {
+  specificationPage.value = 1;
+  keyword.value = value;
+}
+
+watch([keyword, specificationPage], async ([value, page], _previous, onCleanup) => {
   const controller = new AbortController();
   onCleanup(() => controller.abort());
   searching.value = true;
   searchError.value = '';
-  const result = await fetchRegisteredSpecifications(value.trim(), controller.signal);
+  const result = await fetchRequestStock({ keyword: value.trim(), page, size: specificationPageSize }, controller.signal);
   if (controller.signal.aborted) return;
   matches.value = result.data?.items ?? [];
+  specificationTotal.value = result.data?.total ?? 0;
   if (result.error) searchError.value = '读取物料规格失败，请重试。';
   searching.value = false;
 }, { immediate: true });
@@ -75,11 +84,16 @@ function submit() {
     <NFormItem label="用途" required>
       <NInput v-model:value="purpose" type="textarea" :maxlength="500" :input-props="{ 'aria-label': '领料用途' }" />
     </NFormItem>
+    <NFormItem label="搜索物料规格">
+      <NInput :value="keyword" clearable placeholder="物料编码或名称" :input-props="{ 'aria-label': '搜索物料规格' }"
+        @update:value="updateKeyword" />
+    </NFormItem>
+    <NPagination v-if="specificationTotal > specificationPageSize" v-model:page="specificationPage"
+      class="mb-12px" :item-count="specificationTotal" :page-size="specificationPageSize" />
     <div v-for="(line, index) in lines" :key="line.key" class="mb-8px flex flex-wrap items-start gap-x-12px sm:flex-nowrap">
       <NFormItem :label="'物料规格 ' + (index + 1)" required class="min-w-220px flex-1">
         <NSelect :id="'material-request-spec-' + (index + 1)" :value="line.material?.specificationId ?? null"
-          filterable remote clearable placeholder="搜索物料编码或名称" :options="options(line.material)" :loading="searching"
-          @search="keyword = $event"
+          clearable placeholder="选择物料规格" :options="options(line.material)" :loading="searching"
           @update:value="id => { if (id !== line.material?.specificationId) line.material = matches.find(row => row.specificationId === id); }" />
       </NFormItem>
       <NFormItem :label="line.material ? '申请数量（' + line.material.specification.unit + '）' : '申请数量'" required class="w-140px">

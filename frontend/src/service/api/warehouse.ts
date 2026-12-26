@@ -30,6 +30,7 @@ export interface MaterialSpecification {
 export interface RegisteredMaterial {
   specificationId: string;
   specification: MaterialSpecification;
+  specificationKey: string;
   availableQuantity: string;
 }
 

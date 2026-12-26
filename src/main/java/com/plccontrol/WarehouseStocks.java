@@ -18,7 +18,9 @@ import java.util.UUID;
 
 import static com.plccontrol.WarehouseAccess.ACTOR;
 import static com.plccontrol.WarehouseAccess.API_PATH;
+import static com.plccontrol.WarehouseAccess.MATERIAL_SPECIFICATIONS;
 import static com.plccontrol.WarehouseAccess.PRINCIPAL;
+import static com.plccontrol.WarehouseAccess.STOCK_SUMMARY;
 import static com.plccontrol.WarehouseLedger.*;
 
 @RestController
@@ -82,15 +84,15 @@ class WarehouseStocks {
         });
     }
 
-    @GetMapping("/material-specs")
+    @GetMapping(MATERIAL_SPECIFICATIONS)
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Page<RegisteredSpecification> materialSpecs(@RequestParam(required = false) String keyword, @RequestParam(required = false) String unit,
                                                 @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
         validatePage(page, size);
-        return ledger.registeredSpecifications(filterText("keyword", keyword, 120), null, filterText("unit", unit, 20), page, size);
+        return ledger.registeredSpecifications(filterText("keyword", keyword, 120), filters(null, unit, null, null, null, null), page, size);
     }
 
-    @GetMapping("/stocks/summary")
+    @GetMapping(STOCK_SUMMARY)
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     Page<?> summaries(@RequestAttribute(PRINCIPAL) Access.Principal principal,
                                  @RequestParam(required = false) String materialCode, @RequestParam(required = false) String unit,
@@ -98,13 +100,10 @@ class WarehouseStocks {
                                  @RequestParam(required = false) String specificationKey,
                                  @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "20") int size) {
         validatePage(page, size);
-        if (!principal.hasRole(Access.WAREHOUSE_KEEPER)) {
-            if (locationId != null || deliveryNo != null || specificationKey != null) {
-                throw new ApiError(403, "FORBIDDEN", "车间只能按物料编码和单位查看全仓可发汇总");
-            }
-            return ledger.registeredSpecifications(null, filterText("materialCode", materialCode, 64), filterText("unit", unit, 20), page, size);
-        }
-        return ledger.summaries(filters(materialCode, unit, locationId, null, deliveryNo, specificationKey), page, size);
+        var stockFilters = filters(materialCode, unit, locationId, null, deliveryNo, specificationKey);
+        if (principal.hasRole(Access.WAREHOUSE_KEEPER)) return ledger.summaries(stockFilters, page, size);
+        if (locationId != null || deliveryNo != null) throw new ApiError(403, "FORBIDDEN", "车间只能查看全仓可发汇总");
+        return ledger.registeredSpecifications(null, stockFilters, page, size);
     }
 
     @GetMapping("/stocks/details")

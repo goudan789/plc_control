@@ -117,7 +117,7 @@ async function submit(draft: MaterialRequestDraft) {
   try {
     const result = await submitMaterialRequest({ ...draft, requestId: ids.for('submit', draft) });
     if (result.data) {
-      ids.clear();
+      ids.acknowledge('submit', draft);
       creating.value = false;
       changeTab('requests');
       refresh.value++;
@@ -151,7 +151,7 @@ async function confirmCancel() {
   try {
     const result = await cancelMaterialRequest(current.materialRequestId, { ...input, requestId: ids.for(current.materialRequestId, input) });
     if (result.data) {
-      ids.clear();
+      ids.acknowledge(current.materialRequestId, input);
       detail.value = result.data;
       cancellation.value = undefined;
       refresh.value++;

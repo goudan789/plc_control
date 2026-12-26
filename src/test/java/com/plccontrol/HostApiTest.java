@@ -2917,6 +2917,42 @@ class HostApiTest {
         assertThat(request(HttpMethod.GET, endpoint + "?keyword=" + failed, keeper, null, 200).path("total").asInt()).isZero();
     }
 
+    @Test
+    void warehouseMaterialRequestsCanSelectAnExactSpecificationBeyondTheFirstPage() {
+        var press = login("press1");
+        var keeper = login("keeper");
+        String code = "VARIANT-" + UUID.randomUUID();
+        var bin = warehouseLocation(keeper, "VARIANTS");
+        var count = request(HttpMethod.POST, "/warehouse/counts", keeper, Map.of("locationId", bin.path("locationId").asText(),
+                "requestId", UUID.randomUUID()), 201);
+        String countPath = "/warehouse/counts/" + count.at("/count/countId").asText();
+        var variants = java.util.stream.IntStream.rangeClosed(1, 22).mapToObj(grade ->
+                Map.of("specification", Map.of("materialCode", code, "materialName", "同编码钢卷", "unit", "T", "grade", "G" + grade),
+                        "actualQuantity", "1", "reason", "验收多个牌号")).toList();
+        request(HttpMethod.PUT, countPath, keeper, Map.of("version", 1, "requestId", UUID.randomUUID(), "extraLines", variants), 200);
+        request(HttpMethod.POST, countPath + "/submit", keeper, receiptAction(2), 200);
+        request(HttpMethod.POST, countPath + "/review", login("count-reviewer"), countReview(3, "APPROVE", null), 200);
+        var secondPage = request(HttpMethod.GET, "/warehouse/material-specs?keyword=" + code + "&page=2&size=20", press, null, 200);
+        assertThat(secondPage.path("total").asInt()).isEqualTo(22);
+        assertThat(secondPage.path("items").size()).isEqualTo(2);
+        var specification = secondPage.at("/items/0");
+        var uri = org.springframework.web.util.UriComponentsBuilder.fromUriString(client.getRootUri())
+                .path("/api/v1/warehouse/stocks/summary").queryParam("specificationKey", "{key}")
+                .encode().buildAndExpand(specification.path("specificationKey").asText()).toUri();
+        var headers = new HttpHeaders();
+        headers.setBearerAuth(press);
+        var exact = client.exchange(uri, HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class);
+        assertThat(exact.getStatusCode().value()).isEqualTo(200);
+        assertThat(exact.getBody().path("total").asInt()).isOne();
+        assertThat(exact.getBody().at("/items/0")).isEqualTo(specification);
+        var input = materialRequestInput("冲压车间", specification.path("specificationId").asText(), "1");
+        input.put("lines", List.of(Map.of("specificationId", specification.path("specificationId").asText(), "quantity", "1"),
+                Map.of("specificationId", secondPage.at("/items/1/specificationId").asText(), "quantity", "1")));
+        var result = request(HttpMethod.POST, "/warehouse/material-requests", press, input, 201);
+        assertThat(result.path("lines").findValuesAsText("specificationId"))
+                .containsExactly(specification.path("specificationId").asText(), secondPage.at("/items/1/specificationId").asText());
+    }
+
     private JsonNode stockedRequestMaterial(String keeper, String code) {
         String buyer = login("buyer");
         var plan = request(HttpMethod.POST, "/purchase/plans", buyer, Map.of("department", "冲压车间", "purpose", "车间领料验收",
