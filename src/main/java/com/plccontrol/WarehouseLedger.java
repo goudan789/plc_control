@@ -345,11 +345,19 @@ class WarehouseLedger {
     }
 
     List<Movement> inboundMovements(List<String> inboundIds) {
+        return inboundHistory(inboundIds, List.of(INBOUND, INBOUND_REVERSAL));
+    }
+
+    List<Movement> originalInboundMovements(String inboundId) {
+        return inboundHistory(List.of(inboundId), List.of(INBOUND));
+    }
+
+    private List<Movement> inboundHistory(List<String> inboundIds, List<String> sourceTypes) {
         if (inboundIds.isEmpty()) return List.of();
         return db.sql(movementSelect() + MOVEMENT_TABLES + """
                 WHERE stock.source_type IN (:types) AND stock.source_id IN (:ids)
                 ORDER BY stock.occurred_at, stock.source_type DESC, stock.id
-                """).param("types", List.of(INBOUND, INBOUND_REVERSAL)).param("ids", inboundIds).query(this::mapMovement).list();
+                """).param("types", sourceTypes).param("ids", inboundIds).query(this::mapMovement).list();
     }
 
     List<Movement> countAdjustments(String countId) {

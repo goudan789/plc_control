@@ -30,11 +30,17 @@ const hasAdjustments = computed(() => props.items.some(item => item.reason));
           <td>{{ movement.specification.materialName }}</td>
           <td>
             <template v-if="movement.sourceType === 'PURCHASE_INBOUND' || movement.sourceType === 'INBOUND_REVERSAL'">
-              <RouterLink v-if="inspectSource" class="text-primary"
-                :to="{ path: '/warehouse-inbounds', query: { id: movement.sourceId } }">
-                {{ movement.sourceType === 'INBOUND_REVERSAL' ? '入库冲销' : '采购入库' }}
-              </RouterLink>
-              <span v-else>{{ movement.sourceType === 'INBOUND_REVERSAL' ? '入库冲销' : '采购入库' }}</span>
+              <div class="flex flex-wrap items-center gap-x-8px">
+                <RouterLink v-if="inspectSource" class="text-primary"
+                  :to="{ path: '/warehouse-inbounds', query: { id: movement.sourceId } }">
+                  {{ movement.sourceType === 'INBOUND_REVERSAL' ? '入库冲销' : '采购入库' }}
+                </RouterLink>
+                <span v-else>{{ movement.sourceType === 'INBOUND_REVERSAL' ? '入库冲销' : '采购入库' }}</span>
+                <NButton v-if="inspectSource && movement.receiptId" text type="primary" @click="emit('receipt', movement.receiptId)">
+                  {{ movement.deliveryNo }}
+                </NButton>
+                <span v-else-if="movement.deliveryNo">{{ movement.deliveryNo }}</span>
+              </div>
             </template>
             <RouterLink v-else-if="movement.sourceType === 'MATERIAL_ISSUE' && inspectSource" class="text-primary"
               :to="{ path: '/warehouse-material-requests', query: { issue: movement.sourceId, movement: movement.movementId } }">

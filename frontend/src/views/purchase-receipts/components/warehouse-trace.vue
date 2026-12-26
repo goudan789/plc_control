@@ -37,7 +37,9 @@ watch([() => props.receiptId, () => props.receiptVersion, page], async ([id, _ve
     <NSpin :show="loading">
       <div v-for="doc in documents" :key="doc.inbound.inboundId" class="mb-12px last:mb-0">
         <div class="mb-6px flex flex-wrap items-center gap-8px text-sm">
-          <NTag size="small" :type="doc.reversal ? 'warning' : 'success'">{{ doc.reversal ? '已冲销' : '已入库' }}</NTag>
+          <NTag size="small" :type="doc.inbound.status === 'REVERSED' ? 'warning' : 'success'">
+            {{ doc.inbound.status === 'REVERSED' ? '已冲销' : '已入库' }}
+          </NTag>
           <span>入库单 {{ doc.inbound.inboundId.slice(0, 8).toUpperCase() }}</span>
           <span v-if="doc.reversal">{{ doc.reversal.reason }} · {{ doc.reversal.actorName }} · {{ warehouseTime(doc.reversal.occurredAt) }}</span>
         </div>

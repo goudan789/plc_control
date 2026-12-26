@@ -52,6 +52,7 @@ class WarehouseInbounds {
                 JOIN purchase_contract c ON c.id = r.contract_id
                 LEFT JOIN workshop_user actor ON actor.id = i.confirmed_by
             """;
+    private static final String TRACEABLE_INBOUNDS = " WHERE i.receipt_id = :receiptId AND i.status IN ('CONFIRMED', 'REVERSED')";
 
     record Receipt(String receiptId, long sourceVersion, String status, String deliveryNo, String contractNumber,
                    String contractStatus, String supplierName, String arrivedAt) {}
@@ -193,11 +194,10 @@ class WarehouseInbounds {
                               @RequestParam(defaultValue = "20") int size) {
         validatePage(page, size);
         String id = receipt(receiptId.toString()).receiptId();
-        long total = db.sql("SELECT COUNT(*) FROM warehouse_inbound WHERE receipt_id = ? AND status IN ('CONFIRMED', 'REVERSED')")
-                .param(id).query(Long.class).single();
-        var items = paginate(db.sql(INBOUND_SELECT + """
-                WHERE i.receipt_id = :id AND i.status IN ('CONFIRMED', 'REVERSED') ORDER BY i.confirmed_at DESC, i.id
-                """).param("id", id), page, size).query(this::mapInbound).list();
+        long total = db.sql("SELECT COUNT(*) FROM warehouse_inbound i" + TRACEABLE_INBOUNDS)
+                .param("receiptId", id).query(Long.class).single();
+        var items = paginate(db.sql(INBOUND_SELECT + TRACEABLE_INBOUNDS + " ORDER BY i.confirmed_at DESC, i.id")
+                .param("receiptId", id), page, size).query(this::mapInbound).list();
         var inboundIds = items.stream().map(Inbound::inboundId).toList();
         var movements = ledger.inboundMovements(inboundIds).stream()
                 .collect(Collectors.groupingBy(Movement::sourceId));
@@ -300,7 +300,10 @@ class WarehouseInbounds {
                 throw new ApiError(409, "VERSION_CONFLICT", "入库单已更新，请刷新").with("version", current.version());
             }
             requireFormalVersion(current.receiptId(), current.sourceVersion());
-            var originals = ledger.inboundMovements(List.of(id));
+            var originals = ledger.originalInboundMovements(id);
+            if (originals.isEmpty()) {
+                throw new ApiError(409, "INBOUND_MOVEMENTS_MISSING", "找不到原入库流水，请核对入库单");
+            }
             for (var original : originals) ledger.reverseInbound(original, actor);
             db.sql("""
                     INSERT INTO warehouse_inbound_reversal(inbound_id, reason, actor_id, occurred_at)
@@ -346,10 +349,14 @@ class WarehouseInbounds {
 
     private void requireFormalVersion(String receiptId, long version) {
         var receipt = receipt(receiptId);
-        if (!"POSTED".equals(receipt.status()) || receipt.sourceVersion() != version) {
+        if (!isFormalVersion(receipt, version)) {
             throw new ApiError(409, "SOURCE_VERSION_MISMATCH", "请选择当前有效的正式到货版本")
                     .with("sourceVersion", receipt.sourceVersion()).with("receiptStatus", receipt.status());
         }
+    }
+
+    private static boolean isFormalVersion(Receipt receipt, long version) {
+        return "POSTED".equals(receipt.status()) && receipt.sourceVersion() == version;
     }
 
     private void validateLines(List<Line> lines, Map<String, ReceiptLine> source) {
@@ -390,7 +397,7 @@ class WarehouseInbounds {
     private InboundDetail detail(Inbound inbound) {
         var receipt = receipt(inbound.receiptId());
         var ids = List.of(inbound.inboundId());
-        var currentLines = "POSTED".equals(receipt.status()) && receipt.sourceVersion() == inbound.sourceVersion()
+        var currentLines = isFormalVersion(receipt, inbound.sourceVersion())
                 ? receiptLines(inbound.receiptId()) : List.<ReceiptLine>of();
         return new InboundDetail(inbound, lines(inbound.inboundId()), ledger.inboundMovements(ids), currentLines,
                 "REVERSED".equals(inbound.status()) ? reversals(ids).get(inbound.inboundId()) : null);
