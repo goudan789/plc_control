@@ -152,10 +152,25 @@ class PurchaseReceipts {
         if (keyword != null && keyword.length() > 120) throw ApiError.field("keyword", "关键字最多 120 字符");
         if (page < 1) throw ApiError.field("page", "页码必须大于零");
         if (size < 1 || size > 100) throw ApiError.field("size", "每页条数须为 1 到 100");
-        var items = filter(HEADERS + FILTER + " ORDER BY r.arrived_at DESC, r.id DESC LIMIT :size OFFSET :offset",
-                keyword, contractId, status).param("size", size).param("offset", (long) (page - 1) * size)
-                .query(this::mapHeader).list();
-        long total = filter("SELECT COUNT(*) " + TABLES + FILTER, keyword, contractId, status).query(Long.class).single();
+        long offset = (long) (page - 1) * size;
+        List<Header> items;
+        long total;
+        if (keyword == null) {
+            String conditions = (contractId == null ? "" : " AND contract_id = :contract")
+                    + (status == null ? "" : " AND status = :status");
+            String receipts = " FROM purchase_receipt WHERE TRUE" + conditions;
+            items = receiptPageFilter(HEADERS + """
+                    JOIN (SELECT id, arrived_at
+                    """ + receipts + "\n" + """
+                    ORDER BY arrived_at DESC, id DESC LIMIT :size OFFSET :offset) page_rows ON page_rows.id = r.id
+                    ORDER BY page_rows.arrived_at DESC, page_rows.id DESC
+                    """, contractId, status).param("size", size).param("offset", offset).query(this::mapHeader).list();
+            total = receiptPageFilter("SELECT COUNT(*)" + receipts, contractId, status).query(Long.class).single();
+        } else {
+            items = filter(HEADERS + FILTER + " ORDER BY r.arrived_at DESC, r.id DESC LIMIT :size OFFSET :offset",
+                    keyword, contractId, status).param("size", size).param("offset", offset).query(this::mapHeader).list();
+            total = filter("SELECT COUNT(*) " + TABLES + FILTER, keyword, contractId, status).query(Long.class).single();
+        }
         var quantities = receiptTotals.batchQuantities(items.stream().map(Header::receiptId).toList());
         var rows = items.stream().map(header -> new ListItem(header, quantities.getOrDefault(header.receiptId(), List.of()))).toList();
         return new Page(rows, page, size, total);
@@ -573,6 +588,13 @@ class PurchaseReceipts {
     private JdbcClient.StatementSpec filter(String sql, String keyword, UUID contract, Status status) {
         return db.sql(sql).param("keyword", keyword).param("contract", contract == null ? null : contract.toString())
                 .param("status", status == null ? null : status.name());
+    }
+
+    private JdbcClient.StatementSpec receiptPageFilter(String sql, UUID contract, Status status) {
+        var query = db.sql(sql);
+        if (contract != null) query.param("contract", contract.toString());
+        if (status != null) query.param("status", status.name());
+        return query;
     }
 
     private static String time(ResultSet row, String column) throws SQLException {

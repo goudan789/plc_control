@@ -174,8 +174,17 @@ CREATE TABLE IF NOT EXISTS purchase_receipt (
     UNIQUE (contract_id, delivery_no),
     INDEX (contract_id, arrived_at, id),
     INDEX (status, arrived_at, id),
+    INDEX ix_purchase_receipt_arrival (arrived_at, id),
     FOREIGN KEY (contract_id) REFERENCES purchase_contract(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+SET @purchase_receipt_arrival_upgrade = IF(EXISTS(
+    SELECT 1 FROM information_schema.statistics
+    WHERE table_schema = DATABASE() AND table_name = 'purchase_receipt' AND index_name = 'ix_purchase_receipt_arrival'
+), 'DO 0', 'ALTER TABLE purchase_receipt ADD INDEX ix_purchase_receipt_arrival (arrived_at, id)');
+PREPARE purchase_receipt_arrival_upgrade FROM @purchase_receipt_arrival_upgrade;
+EXECUTE purchase_receipt_arrival_upgrade;
+DEALLOCATE PREPARE purchase_receipt_arrival_upgrade;
 
 CREATE TABLE IF NOT EXISTS warehouse_receipt_preparation (
     id CHAR(36) PRIMARY KEY,
