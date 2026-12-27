@@ -15,15 +15,15 @@ const background = computed(() => mixColor('#ffffff', theme.themeColor, theme.da
     <NCard :bordered="false" class="relative z-4 max-w-450px rd-12px">
       <header class="flex-y-center justify-between gap-16px">
         <SystemLogo class="size-48px shrink-0" />
-        <h1 class="text-26px font-600 lt-sm:text-21px">车间运维</h1>
+        <h1 class="min-w-0 flex-1 text-22px font-600 leading-snug lt-sm:text-18px">{{ $t('system.title') }}</h1>
         <ThemeSchemaSwitch
           :theme-schema="theme.themeScheme"
           :show-tooltip="false"
-          class="text-20px"
+          class="shrink-0 text-20px"
           @switch="theme.toggleThemeScheme"
         />
       </header>
-      <h2 class="mb-16px mt-24px text-18px text-primary font-500">登录工控机监测</h2>
+      <h2 class="mb-16px mt-24px text-18px text-primary font-500">登录平台</h2>
       <PwdLogin />
     </NCard>
   </main>

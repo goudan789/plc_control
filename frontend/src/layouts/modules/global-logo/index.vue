@@ -16,9 +16,9 @@ withDefaults(defineProps<Props>(), {
 </script>
 
 <template>
-  <RouterLink to="/" class="w-full flex-center nowrap-hidden">
-    <SystemLogo class="size-32px" />
-    <h2 v-show="showTitle" class="pl-8px text-16px text-primary font-bold transition duration-300 ease-in-out">
+  <RouterLink to="/" class="w-full flex-center gap-8px px-8px">
+    <SystemLogo class="size-32px shrink-0" />
+    <h2 v-show="showTitle" class="min-w-0 text-14px text-primary font-bold leading-tight">
       {{ $t('system.title') }}
     </h2>
   </RouterLink>
