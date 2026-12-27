@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -131,15 +132,17 @@ class PurchaseReceipts {
     private final ReceiptTotals receiptTotals;
     private final WarehouseLedger warehouse;
     private final ReceiptCorrectionPreparations preparations;
+    private final PostedReceiptCache postedReceiptCache;
     private final ObjectMapper json;
 
     PurchaseReceipts(JdbcClient db, PurchaseContracts contracts, ReceiptTotals receiptTotals, WarehouseLedger warehouse,
-                     ReceiptCorrectionPreparations preparations, ObjectMapper json) {
+                     ReceiptCorrectionPreparations preparations, PostedReceiptCache postedReceiptCache, ObjectMapper json) {
         this.db = db;
         this.contracts = contracts;
         this.receiptTotals = receiptTotals;
         this.warehouse = warehouse;
         this.preparations = preparations;
+        this.postedReceiptCache = postedReceiptCache;
         this.json = json;
     }
 
@@ -178,11 +181,16 @@ class PurchaseReceipts {
 
     @GetMapping(API_PATH + "/{receiptId}")
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    Detail get(@PathVariable UUID receiptId) {
-        var data = snapshot(header(receiptId.toString()));
+    ResponseEntity<?> get(@PathVariable UUID receiptId) {
+        var current = header(receiptId.toString());
+        return postedReceiptCache.read(current, () -> currentDetail(current));
+    }
+
+    private Detail currentDetail(Header current) {
+        var data = snapshot(current);
         if (data.receipt().status() == Status.PENDING_REVIEW) {
-            var current = reviewContext(data.lines(), contracts.receiptProgress(data.receipt().contractId()));
-            data = new Snapshot(data.receipt(), data.lines(), current, null, false, null);
+            var review = reviewContext(data.lines(), contracts.receiptProgress(data.receipt().contractId()));
+            data = new Snapshot(data.receipt(), data.lines(), review, null, false, null);
         }
         return detail(data);
     }

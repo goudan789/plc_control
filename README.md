@@ -106,3 +106,9 @@ java -jar target/workshop-0.1.0.jar monitor
 当原维修员无法继续时，用 `duty` 打开处理中工单，点「退回待认领」，填入原因并确认。用另一位维修员账号从「待认领」列表打开原单并接手。在「处理记录」可以核对原认领、退回原因、再次认领以及最终结单。原告警的恢复证据随同一张工单保留。
 
 结束演示后执行 `& .\scripts\local-mysql.ps1 -Stop` 关闭项目专用的 MySQL 实例。下次启动时会复用本地数据。
+
+## 正式到货详情缓存
+
+缓存默认关闭。连接 Redis 后，在启动应用前设置 `WORKSHOP_POSTED_RECEIPT_CACHE_ENABLED=true`，并按实例地址设置 `SPRING_DATA_REDIS_HOST` 和 `SPRING_DATA_REDIS_PORT`。多个使用不同 MySQL 数据库的实例共用 Redis 时，为每套数据设置独立的 `WORKSHOP_POSTED_RECEIPT_CACHE_PREFIX`。
+
+读取详情时先从 MySQL 确认磅单状态和版本。正式到货详情使用 90–120 秒随机过期时间，Redis 不可用时继续从 MySQL 读取。
